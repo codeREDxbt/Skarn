@@ -449,7 +449,8 @@ pub(crate) fn workspace_cwd(root: &Path) -> Result<std::path::PathBuf, ProtocolE
         retryable: false,
         ..Default::default()
     })?;
-    if !canonical.is_dir() {
+    let clean = skarn_fs::strip_verbatim_path(&canonical);
+    if !clean.is_dir() {
         return Err(ProtocolErrorDto {
             code: "terminal_cwd_unavailable".into(),
             message: "The workspace root is not a directory.".into(),
@@ -457,7 +458,7 @@ pub(crate) fn workspace_cwd(root: &Path) -> Result<std::path::PathBuf, ProtocolE
             ..Default::default()
         });
     }
-    Ok(canonical)
+    Ok(clean)
 }
 
 // ---------------------------------------------------------------------------
@@ -1577,7 +1578,9 @@ mod tests {
         assert!(!created.shell.is_empty());
         assert_eq!(
             PathBuf::from(&created.cwd),
-            std::fs::canonicalize(workspace.path()).expect("canonical workspace")
+            skarn_fs::strip_verbatim_path(
+                &std::fs::canonicalize(workspace.path()).expect("canonical workspace")
+            )
         );
         manager
             .input(&created.terminal_id, "echo skarn-unix-echo-ok\n")
@@ -1751,7 +1754,9 @@ mod tests {
         assert!(created.shell == "pwsh" || created.shell == "powershell");
         assert_eq!(
             PathBuf::from(&created.cwd),
-            std::fs::canonicalize(workspace.path()).expect("canonical workspace")
+            skarn_fs::strip_verbatim_path(
+                &std::fs::canonicalize(workspace.path()).expect("canonical workspace")
+            )
         );
         // The first event is Created, before any output.
         {

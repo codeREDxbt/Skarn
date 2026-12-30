@@ -184,6 +184,11 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane_install_root: Option<String>,
 
+    /// Last-selected ready execution plane id persisted across restarts
+    /// (`None` = default to `native_skarn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_execution_plane: Option<String>,
+
     /// Pass H1: Most recently opened project folders (newest first).
     #[serde(default)]
     pub recent_projects: Vec<RecentProject>,
@@ -353,6 +358,13 @@ impl Default for DecisionProviderSettings {
 pub fn sanitize_plane_install_root(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Normalize a persisted execution plane id, converting blank or invalid ids to `None`.
+pub fn sanitize_last_execution_plane(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && skarn_protocol::validate_stable_id(s).is_ok())
         .map(str::to_owned)
 }
 
@@ -801,6 +813,7 @@ impl Default for Settings {
             decision_providers: DecisionProviderSettings::default(),
             plane_binaries: PlaneBinaryOverrides::default(),
             plane_install_root: None,
+            last_execution_plane: None,
             recent_projects: Vec::new(),
             trusted_workspaces: Vec::new(),
             startup_mode: StartupMode::default(),
@@ -1071,6 +1084,8 @@ impl Settings {
         settings.plane_binaries.sanitize();
         settings.plane_install_root =
             sanitize_plane_install_root(settings.plane_install_root.as_deref());
+        settings.last_execution_plane =
+            sanitize_last_execution_plane(settings.last_execution_plane.as_deref());
         Ok(settings)
     }
 
@@ -1160,6 +1175,11 @@ fn load_from_readonly(path: &Path) -> Result<Option<Settings>, SkarnError> {
     let mut settings: Settings = serde_json::from_value(value)
         .map_err(|e| SkarnError::Config(format!("settings file does not match the schema: {e}")))?;
     settings.sanitize_scoped_grants();
+    settings.plane_binaries.sanitize();
+    settings.plane_install_root =
+        sanitize_plane_install_root(settings.plane_install_root.as_deref());
+    settings.last_execution_plane =
+        sanitize_last_execution_plane(settings.last_execution_plane.as_deref());
     Ok(Some(settings))
 }
 
@@ -2390,7 +2410,9 @@ pub(crate) mod tests {
         assert_eq!(StartupMode::default(), StartupMode::EditorSplit);
         for (variant, expected_json) in [
             (StartupMode::AgentsStandalone, r#""agents_standalone""#),
+            (StartupMode::EditorOnly, r#""editor_only""#),
             (StartupMode::EditorSplit, r#""editor_split""#),
+            (StartupMode::Both, r#""both""#),
             (StartupMode::RestoreLast, r#""restore_last""#),
         ] {
             let serialized = serde_json::to_string(&variant).expect("serialize StartupMode");
@@ -2541,5 +2563,42 @@ pub(crate) mod tests {
         ws.save_to(&path).expect("save ws settings");
         let reloaded = Settings::load_from(&path).expect("reload ws settings");
         assert_eq!(reloaded.plane_install_root, None);
+    }
+
+    #[test]
+    fn last_execution_plane_is_backward_compatible_and_round_trips() {
+        // Legacy settings.json omitting `last_execution_plane` loads as None without reset.
+        let legacy: Settings = serde_json::from_str(r#"{"_v": 1}"#).expect("legacy json");
+        assert_eq!(legacy.last_execution_plane, None);
+        assert_eq!(legacy.version, SCHEMA_VERSION);
+
+        // Default serialization omits `last_execution_plane`.
+        let empty_json = serde_json::to_value(Settings::default()).expect("serialize default");
+        assert!(empty_json.get("last_execution_plane").is_none());
+
+        // Round-trip via disk trims whitespace.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let s = Settings {
+            last_execution_plane: Some("  antigravity_acp  ".into()),
+            ..Default::default()
+        };
+        s.save_to(&path).expect("save settings");
+        let loaded = Settings::load_from(&path).expect("reload settings");
+        assert_eq!(
+            loaded.last_execution_plane.as_deref(),
+            Some("antigravity_acp")
+        );
+
+        // Blank or invalid control-char ids sanitize to None without wiping the file.
+        for bad in ["   ", "bad\nid"] {
+            let invalid = Settings {
+                last_execution_plane: Some(bad.into()),
+                ..Default::default()
+            };
+            invalid.save_to(&path).expect("save bad plane");
+            let reloaded = Settings::load_from(&path).expect("reload bad plane");
+            assert_eq!(reloaded.last_execution_plane, None);
+        }
     }
 }

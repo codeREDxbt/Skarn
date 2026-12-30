@@ -626,6 +626,7 @@ mod tests {
                 resolved_path: None,
                 auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
                 models: Vec::new(),
+                slash_commands: Vec::new(),
                 account_label: None,
             }
         }
@@ -702,6 +703,7 @@ mod tests {
                 resolved_path: None,
                 auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                 models: Vec::new(),
+                slash_commands: Vec::new(),
                 account_label: None,
             }
         }
@@ -1073,6 +1075,9 @@ mod tests {
             payload: FrontendCommand::CreateSession {
                 isolation: skarn_protocol::WorkspaceIsolation::Worktree,
                 base_ref: None,
+                plane_id: None,
+                model_id: None,
+                reasoning_effort: None,
             },
         };
         let created = match runtime
@@ -1289,6 +1294,9 @@ mod tests {
             payload: FrontendCommand::CreateSession {
                 isolation: skarn_protocol::WorkspaceIsolation::Worktree,
                 base_ref: None,
+                plane_id: None,
+                model_id: None,
+                reasoning_effort: None,
             },
         };
         let err = runtime

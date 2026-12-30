@@ -11,11 +11,14 @@ use gpui::{
     SharedString, Window,
 };
 use skarn_protocol::{
-    PlaneDescriptor, PlaneId, PlaneInstallState, PlaneKind, PlaneUpdateInfoDto, PlaneUpdateState,
+    PlaneAuthState, PlaneDescriptor, PlaneId, PlaneInstallState, PlaneKind, PlaneLoginFlowState,
+    PlaneUpdateState,
 };
 
 use crate::composer::PERMISSION_MODE_OPTIONS;
-use crate::runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface, TranscriptViewMode};
+use crate::runtime_bridge::{
+    MergedPlaneView, RuntimeBridge, SettingsTab, StartupSurface, TranscriptViewMode,
+};
 use crate::theme::{
     concentric_radius, lh_ui, mono_label, mono_metric, tabular_nums, StudioTheme, ThemeVariant,
     CONTROL_H_SM, CONTROL_H_XS, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX,
@@ -51,6 +54,49 @@ fn plane_settings_label(plane: &PlaneDescriptor) -> &str {
         PlaneKind::CodexAppServer => "Codex",
         PlaneKind::GeminiCliAcp => "Gemini CLI",
         _ => plane.display_name.as_str(),
+    }
+}
+
+fn plane_auth_action_label(merged: &MergedPlaneView) -> &'static str {
+    if merged.is_authenticated() {
+        "Switch account"
+    } else {
+        "Sign in"
+    }
+}
+
+fn plane_status_badge(
+    merged: &MergedPlaneView,
+    is_installing: bool,
+    is_uninstalling: bool,
+    login_flow: &PlaneLoginFlowState,
+    t: StudioTheme,
+) -> (&'static str, gpui::Rgba, gpui::Rgba) {
+    if is_installing {
+        ("Installing…", t.tint_accent, t.pyrite)
+    } else if is_uninstalling {
+        ("Uninstalling…", t.err_well, t.err)
+    } else if matches!(login_flow, PlaneLoginFlowState::Starting { .. }) {
+        ("Signing in…", t.tint_accent, t.pyrite)
+    } else if matches!(login_flow, PlaneLoginFlowState::AwaitingCode { .. }) {
+        ("Awaiting code", t.tint_accent, t.pyrite)
+    } else if matches!(login_flow, PlaneLoginFlowState::Verifying { .. }) {
+        ("Verifying…", t.tint_accent, t.pyrite)
+    } else if matches!(login_flow, PlaneLoginFlowState::Failed { .. }) {
+        ("Sign-in failed", t.err_well, t.err)
+    } else if !merged.is_installed() {
+        ("Not installed", t.surface_3, t.ink_muted)
+    } else if merged.is_auth_required() {
+        ("Sign-in required", t.warn_well, t.warn)
+    } else if merged.update_state == PlaneUpdateState::Updating {
+        ("Updating…", t.tint_accent, t.pyrite)
+    } else if merged.update_state == PlaneUpdateState::UpdateAvailable {
+        ("Update available", t.tint_accent, t.pyrite)
+    } else if !merged.is_authenticated() && merged.descriptor.auth_state == PlaneAuthState::Unknown
+    {
+        ("Checking…", t.surface_3, t.ink_secondary)
+    } else {
+        ("Ready", t.ok_well, t.ok)
     }
 }
 
@@ -149,6 +195,16 @@ pub(crate) struct SettingsBoundsCapture {
     pub(crate) tab_rail: Option<gpui::Bounds<gpui::Pixels>>,
     pub(crate) content_viewport: Option<gpui::Bounds<gpui::Pixels>>,
     pub(crate) cards: Vec<(String, gpui::Bounds<gpui::Pixels>)>,
+    pub(crate) labels: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+fn record_probe_label(
+    sink: &std::rc::Rc<std::cell::RefCell<SettingsBoundsCapture>>,
+    key: String,
+    label: impl Into<String>,
+) {
+    sink.borrow_mut().labels.push((key, label.into()));
 }
 
 #[cfg(test)]
@@ -191,6 +247,11 @@ pub struct SettingsModalView {
     api_key_input: Entity<StudioTextInput>,
     model_filter_input: Entity<StudioTextInput>,
     plane_path_inputs: BTreeMap<PlaneId, Entity<StudioTextInput>>,
+    antigravity_login_code_input: Entity<StudioTextInput>,
+    antigravity_login_code_empty: bool,
+    antigravity_login_validation_err: Option<String>,
+    was_settings_open: bool,
+    last_antigravity_login_active: bool,
     expanded_planes: HashSet<PlaneId>,
     expanded_manual_planes: HashSet<PlaneId>,
     expanded_install_errors: HashSet<PlaneId>,
@@ -207,15 +268,25 @@ pub struct SettingsModalView {
 
 impl SettingsModalView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
-        let (theme, current_url, overrides, initial_focused_plane) =
-            bridge.read_with(cx, |b, _| {
-                (
-                    b.theme(),
-                    b.api_key_status().base_url,
-                    b.plane_binary_overrides(),
-                    b.settings_focused_plane.clone(),
-                )
-            });
+        let (
+            theme,
+            current_url,
+            overrides,
+            initial_focused_plane,
+            initial_settings_open,
+            initial_agy_flow,
+        ) = bridge.read_with(cx, |b, _| {
+            (
+                b.theme(),
+                b.api_key_status().base_url,
+                b.plane_binary_overrides(),
+                b.settings_focused_plane.clone(),
+                b.settings_open,
+                b.merged_plane(&PlaneId::antigravity_acp())
+                    .map(|m| m.login_flow)
+                    .unwrap_or_default(),
+            )
+        });
         let bridge_url = bridge.clone();
         let base_url_input = cx.new(|cx| {
             StudioTextInput::new(
@@ -271,6 +342,34 @@ impl SettingsModalView {
             plane_path_inputs.insert(pid, input);
         }
 
+        let weak_for_code_change = cx.entity().downgrade();
+        let weak_for_code_submit = cx.entity().downgrade();
+        let antigravity_login_code_input = cx.new(|cx| {
+            StudioTextInput::new(
+                "settings-antigravity-login-code-input",
+                "Paste code or redirect URL…",
+                theme,
+                cx,
+            )
+            .with_compact(true)
+            .with_monospace(true)
+            .on_change(move |val, _, cx| {
+                let is_empty = val.trim().is_empty();
+                let _ = weak_for_code_change.update(cx, |this, cx| {
+                    this.antigravity_login_code_empty = is_empty;
+                    if !is_empty {
+                        this.antigravity_login_validation_err = None;
+                    }
+                    cx.notify();
+                });
+            })
+            .on_submit(move |_, _, cx| {
+                let _ = weak_for_code_submit.update(cx, |this, cx| {
+                    this.submit_antigravity_login_code(cx);
+                });
+            })
+        });
+
         let mut expanded_planes = HashSet::new();
         if let Some(pid) = initial_focused_plane {
             expanded_planes.insert(pid);
@@ -278,17 +377,31 @@ impl SettingsModalView {
                 let _ = b.take_settings_focused_plane();
             });
         }
+        let initial_agy_login_active = !matches!(initial_agy_flow, PlaneLoginFlowState::Idle);
+        if initial_agy_login_active {
+            expanded_planes.insert(PlaneId::antigravity_acp());
+        }
 
         let initial_observer_key = bridge.read(cx).settings_observer_key();
         let initial_theme_variant = theme.variant;
         cx.observe(&bridge, |this, bridge, cx| {
-            let (key, t, focused) = bridge.read_with(cx, |b, _| {
+            let (key, t, focused, settings_open, agy_flow) = bridge.read_with(cx, |b, _| {
                 (
                     b.settings_observer_key(),
                     b.theme(),
                     b.settings_focused_plane.clone(),
+                    b.settings_open,
+                    b.merged_plane(&PlaneId::antigravity_acp())
+                        .map(|m| m.login_flow)
+                        .unwrap_or_default(),
                 )
             });
+            let closed_modal = this.was_settings_open && !settings_open;
+            if closed_modal {
+                this.clear_antigravity_login_input(cx);
+            }
+            this.was_settings_open = settings_open;
+
             let had_focus = if let Some(pid) = focused {
                 this.expanded_planes.insert(pid);
                 bridge.update(cx, |b, _| {
@@ -298,6 +411,16 @@ impl SettingsModalView {
             } else {
                 false
             };
+
+            let agy_active = !matches!(agy_flow, PlaneLoginFlowState::Idle);
+            let agy_transition = agy_active != this.last_antigravity_login_active;
+            if agy_active && !this.last_antigravity_login_active {
+                this.expanded_planes.insert(PlaneId::antigravity_acp());
+            } else if !agy_active && this.last_antigravity_login_active {
+                this.clear_antigravity_login_input(cx);
+            }
+            this.last_antigravity_login_active = agy_active;
+
             if t.variant != this.last_theme_variant {
                 this.last_theme_variant = t.variant;
                 this.base_url_input
@@ -306,11 +429,13 @@ impl SettingsModalView {
                     .update(cx, |inp, cx| inp.set_theme(t, cx));
                 this.model_filter_input
                     .update(cx, |inp, cx| inp.set_theme(t, cx));
+                this.antigravity_login_code_input
+                    .update(cx, |inp, cx| inp.set_theme(t, cx));
                 for inp in this.plane_path_inputs.values() {
                     inp.update(cx, |i, cx| i.set_theme(t, cx));
                 }
             }
-            if !had_focus && key == this.last_observer_key {
+            if !had_focus && !closed_modal && !agy_transition && key == this.last_observer_key {
                 return;
             }
             this.last_observer_key = key;
@@ -324,6 +449,11 @@ impl SettingsModalView {
             api_key_input,
             model_filter_input,
             plane_path_inputs,
+            antigravity_login_code_input,
+            antigravity_login_code_empty: true,
+            antigravity_login_validation_err: None,
+            was_settings_open: initial_settings_open,
+            last_antigravity_login_active: initial_agy_login_active,
             expanded_planes,
             expanded_manual_planes: HashSet::new(),
             expanded_install_errors: HashSet::new(),
@@ -361,6 +491,483 @@ impl SettingsModalView {
         if self.base_url_input.read(cx).value().is_empty() && !url.is_empty() {
             self.base_url_input
                 .update(cx, |inp, cx| inp.set_value(url, cx));
+        }
+    }
+
+    fn clear_antigravity_login_input(&mut self, cx: &mut Context<Self>) {
+        if !self
+            .antigravity_login_code_input
+            .read(cx)
+            .value()
+            .is_empty()
+        {
+            self.antigravity_login_code_input
+                .update(cx, |inp, cx| inp.set_value("", cx));
+        }
+        self.antigravity_login_code_empty = true;
+        self.antigravity_login_validation_err = None;
+    }
+
+    fn submit_antigravity_login_code(&mut self, cx: &mut Context<Self>) {
+        let flow = self.bridge.read_with(cx, |b, _| {
+            b.merged_plane(&PlaneId::antigravity_acp())
+                .map(|m| m.login_flow)
+                .unwrap_or_default()
+        });
+        if !matches!(flow, PlaneLoginFlowState::AwaitingCode { .. }) {
+            return;
+        }
+        let code = self
+            .antigravity_login_code_input
+            .read(cx)
+            .value()
+            .to_string();
+        if code.trim().is_empty() {
+            self.clear_antigravity_login_input(cx);
+            self.antigravity_login_validation_err =
+                Some("Paste the authorization code or redirect URL first.".to_owned());
+            cx.notify();
+            return;
+        }
+        // Clear the input buffer immediately after submit; never log or persist `code`.
+        self.clear_antigravity_login_input(cx);
+        let res = self.bridge.update(cx, |b, cx| {
+            b.submit_plane_login_code_with_cx(PlaneId::antigravity_acp(), code, cx)
+        });
+        if let Err(err) = res {
+            self.antigravity_login_validation_err = Some(err.message);
+        }
+        cx.notify();
+    }
+
+    fn cancel_antigravity_login(&mut self, cx: &mut Context<Self>) {
+        self.clear_antigravity_login_input(cx);
+        let _ = self.bridge.update(cx, |b, cx| {
+            b.cancel_plane_login_with_cx(PlaneId::antigravity_acp(), cx)
+        });
+        cx.notify();
+    }
+
+    fn retry_antigravity_login(&mut self, cx: &mut Context<Self>) {
+        self.clear_antigravity_login_input(cx);
+        self.expanded_planes.insert(PlaneId::antigravity_acp());
+        let _ = self.bridge.update(cx, |b, cx| {
+            b.login_plane_cli_with_cx(PlaneId::antigravity_acp(), cx)
+        });
+        cx.notify();
+    }
+
+    fn render_antigravity_login_strip(
+        &mut self,
+        flow: &PlaneLoginFlowState,
+        local_only: bool,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let inner_radius = concentric_radius(RADIUS_SM, SPACE_1);
+
+        match flow {
+            PlaneLoginFlowState::Idle => div().into_any_element(),
+            PlaneLoginFlowState::Starting { .. } => div()
+                .debug_selector(|| "settings-agy-login-strip".to_owned())
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .id("settings-agy-login-starting")
+                        .debug_selector(|| "settings-agy-login-starting".to_owned())
+                        .w_full()
+                        .min_w_0()
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .rounded(px(inner_radius))
+                        .bg(t.well)
+                        .border_1()
+                        .border_color(t.grid_minor)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(160.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_2))
+                                .child(spinner_icon(
+                                    "settings-agy-login-starting-spin",
+                                    ICON_XS,
+                                    t.pyrite,
+                                    true,
+                                    cx.reduce_motion(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(TYPE_UI))
+                                        .text_color(t.ink_secondary)
+                                        .child("Starting Antigravity sign-in…"),
+                                ),
+                        )
+                        .child(
+                            StudioButton::new(
+                                "settings-agy-login-cancel-btn",
+                                "Cancel",
+                                t,
+                                ButtonVariant::Ghost,
+                                None,
+                                false,
+                            )
+                            .debug_selector(|| "settings-agy-login-cancel-btn".to_owned())
+                            .h(px(CONTROL_H_XS))
+                            .px(px(SPACE_2))
+                            .text_size(px(TYPE_META))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_antigravity_login(cx);
+                            })),
+                        ),
+                )
+                .into_any_element(),
+            PlaneLoginFlowState::AwaitingCode { auth_url, message } => {
+                let url_for_open = auth_url.clone();
+                let runtime_err = {
+                    let lower = message.to_ascii_lowercase();
+                    (lower.contains("first")
+                        || lower.contains("empty")
+                        || lower.contains("invalid"))
+                    .then(|| message.clone())
+                };
+                let validation_err = self
+                    .antigravity_login_validation_err
+                    .clone()
+                    .or(runtime_err);
+                let connect_disabled = self.antigravity_login_code_empty || local_only;
+                div()
+                    .debug_selector(|| "settings-agy-login-strip".to_owned())
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("settings-agy-login-awaiting")
+                            .debug_selector(|| "settings-agy-login-awaiting".to_owned())
+                            .w_full()
+                            .min_w_0()
+                            .px(px(SPACE_3))
+                            .py(px(SPACE_2))
+                            .rounded(px(inner_radius))
+                            .bg(t.well)
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_2))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(160.0))
+                                            .text_size(px(TYPE_UI))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.ink_primary)
+                                            .child("Paste authorization code or redirect URL"),
+                                    )
+                                    .child(
+                                        StudioButton::new(
+                                            "settings-agy-login-open-btn",
+                                            "Open login page",
+                                            t,
+                                            ButtonVariant::Ghost,
+                                            Some(StudioIcon::PopOut),
+                                            auth_url.trim().is_empty(),
+                                        )
+                                        .debug_selector(|| "settings-agy-login-open-btn".to_owned())
+                                        .h(px(CONTROL_H_XS))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .on_click(
+                                            cx.listener(move |_, _, _, cx| {
+                                                let url = url_for_open.clone();
+                                                cx.defer(move |cx| {
+                                                    cx.open_url(&url);
+                                                });
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(SPACE_1))
+                                    .child(
+                                        div()
+                                            .debug_selector(|| {
+                                                "settings-agy-login-input-wrap".to_owned()
+                                            })
+                                            .flex_1()
+                                            .min_w(px(180.0))
+                                            .overflow_hidden()
+                                            .child(self.antigravity_login_code_input.clone()),
+                                    )
+                                    .child(
+                                        StudioButton::new(
+                                            "settings-agy-login-connect-btn",
+                                            "Connect",
+                                            t,
+                                            ButtonVariant::Accent,
+                                            None,
+                                            connect_disabled,
+                                        )
+                                        .debug_selector(|| {
+                                            "settings-agy-login-connect-btn".to_owned()
+                                        })
+                                        .h(px(CONTROL_H_SM))
+                                        .px(px(SPACE_3))
+                                        .text_size(px(TYPE_META))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.antigravity_login_code_empty || local_only {
+                                                    return;
+                                                }
+                                                this.submit_antigravity_login_code(cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        StudioButton::new(
+                                            "settings-agy-login-cancel-btn",
+                                            "Cancel",
+                                            t,
+                                            ButtonVariant::Ghost,
+                                            None,
+                                            false,
+                                        )
+                                        .debug_selector(|| {
+                                            "settings-agy-login-cancel-btn".to_owned()
+                                        })
+                                        .h(px(CONTROL_H_SM))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.cancel_antigravity_login(cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .when_some(validation_err, |col, err_msg| {
+                                col.child(
+                                    div()
+                                        .debug_selector(|| {
+                                            "settings-agy-login-validation-error".to_owned()
+                                        })
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(px(TYPE_BADGE))
+                                        .text_color(t.err)
+                                        .child(err_msg),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+            PlaneLoginFlowState::Verifying { .. } => div()
+                .debug_selector(|| "settings-agy-login-strip".to_owned())
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .id("settings-agy-login-verifying")
+                        .debug_selector(|| "settings-agy-login-verifying".to_owned())
+                        .w_full()
+                        .min_w_0()
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .rounded(px(inner_radius))
+                        .bg(t.well)
+                        .border_1()
+                        .border_color(t.grid_minor)
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_2))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_2))
+                                .child(spinner_icon(
+                                    "settings-agy-login-verifying-spin",
+                                    ICON_XS,
+                                    t.pyrite,
+                                    true,
+                                    cx.reduce_motion(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(TYPE_UI))
+                                        .text_color(t.ink_secondary)
+                                        .child("Completing sign-in & loading models…"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .h(px(CONTROL_H_SM))
+                                        .px(px(SPACE_2))
+                                        .rounded(px(RADIUS_2))
+                                        .bg(t.surface)
+                                        .border_1()
+                                        .border_color(t.grid_minor)
+                                        .opacity(0.55)
+                                        .flex()
+                                        .items_center()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(TYPE_UI))
+                                        .text_color(t.ink_disabled)
+                                        .child("Verifying code…"),
+                                )
+                                .child(
+                                    StudioButton::new(
+                                        "settings-agy-login-connect-btn",
+                                        "Connect",
+                                        t,
+                                        ButtonVariant::Accent,
+                                        None,
+                                        true,
+                                    )
+                                    .h(px(CONTROL_H_SM))
+                                    .px(px(SPACE_3))
+                                    .text_size(px(TYPE_META)),
+                                )
+                                .child(
+                                    StudioButton::new(
+                                        "settings-agy-login-cancel-btn",
+                                        "Cancel",
+                                        t,
+                                        ButtonVariant::Ghost,
+                                        None,
+                                        true,
+                                    )
+                                    .h(px(CONTROL_H_SM))
+                                    .px(px(SPACE_2))
+                                    .text_size(px(TYPE_META)),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+            PlaneLoginFlowState::Failed { message } => {
+                let err_text = if message.trim().is_empty() {
+                    "Antigravity sign-in failed.".to_owned()
+                } else {
+                    message.clone()
+                };
+                div()
+                    .debug_selector(|| "settings-agy-login-strip".to_owned())
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("settings-agy-login-failed")
+                            .debug_selector(|| "settings-agy-login-failed".to_owned())
+                            .w_full()
+                            .min_w_0()
+                            .px(px(SPACE_3))
+                            .py(px(SPACE_2))
+                            .rounded(px(inner_radius))
+                            .bg(t.err_well)
+                            .border_1()
+                            .border_color(t.err.alpha(0.35))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .text_size(px(TYPE_UI))
+                                    .text_color(t.err)
+                                    .child(err_text),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_1))
+                                    .child(
+                                        StudioButton::new(
+                                            "settings-agy-login-retry-btn",
+                                            "Try again",
+                                            t,
+                                            ButtonVariant::Hairline,
+                                            None,
+                                            local_only,
+                                        )
+                                        .debug_selector(|| {
+                                            "settings-agy-login-retry-btn".to_owned()
+                                        })
+                                        .h(px(CONTROL_H_XS))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if local_only {
+                                                    return;
+                                                }
+                                                this.retry_antigravity_login(cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        StudioButton::new(
+                                            "settings-agy-login-dismiss-btn",
+                                            "Dismiss",
+                                            t,
+                                            ButtonVariant::Ghost,
+                                            None,
+                                            false,
+                                        )
+                                        .debug_selector(|| {
+                                            "settings-agy-login-dismiss-btn".to_owned()
+                                        })
+                                        .h(px(CONTROL_H_XS))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.cancel_antigravity_login(cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
         }
     }
 
@@ -466,45 +1073,27 @@ impl SettingsModalView {
         let (
             planes,
             overrides,
-            plane_updates,
-            plane_installs,
             is_redetecting,
-            auth_set,
             streaming_set,
-            login_pending_set,
             local_only,
             custom_install_root,
             effective_install_root,
         ) = self.bridge.read_with(cx, |b, _| {
-            let coding: Vec<PlaneDescriptor> = b
-                .available_planes()
+            let coding: Vec<MergedPlaneView> = b
+                .merged_planes()
                 .into_iter()
-                .filter(|p| !p.id.is_native_skarn())
-                .collect();
-            let auth_set: HashSet<PlaneId> = coding
-                .iter()
-                .filter(|p| b.is_plane_auth_required(&p.id))
-                .map(|p| p.id.clone())
+                .filter(|p| !p.descriptor.id.is_native_skarn())
                 .collect();
             let streaming_set: HashSet<PlaneId> = coding
                 .iter()
-                .filter(|p| b.is_plane_streaming(&p.id))
-                .map(|p| p.id.clone())
-                .collect();
-            let login_pending_set: HashSet<PlaneId> = coding
-                .iter()
-                .filter(|p| b.is_plane_login_pending(&p.id))
-                .map(|p| p.id.clone())
+                .filter(|p| b.is_plane_streaming(&p.descriptor.id))
+                .map(|p| p.descriptor.id.clone())
                 .collect();
             (
                 coding,
                 b.plane_binary_overrides(),
-                b.plane_updates.clone(),
-                b.plane_installs.clone(),
                 b.is_plane_redetecting(),
-                auth_set,
                 streaming_set,
-                login_pending_set,
                 b.local_only,
                 b.plane_install_root().map(str::to_owned),
                 b.effective_plane_install_root(),
@@ -552,10 +1141,15 @@ impl SettingsModalView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(if has_custom_root {
-                                install_root_display
-                            } else {
-                                format!("{install_root_display} (default)")
+                            .child({
+                                let sep = std::path::MAIN_SEPARATOR;
+                                let trimmed = install_root_display
+                                    .trim_end_matches(['\\', '/']);
+                                if has_custom_root {
+                                    format!("{trimmed}{sep}<plane>{sep}")
+                                } else {
+                                    format!("{install_root_display} (default)")
+                                }
                             }),
                     ),
             )
@@ -579,7 +1173,7 @@ impl SettingsModalView {
                         .text_size(px(TYPE_META))
                         .tooltip(studio_tooltip(
                             t,
-                            "Choose the folder where one-click CLI installs are stored (e.g. X:\\skarn-tools)",
+                            "Choose the parent folder; each CLI installs into a <plane> subfolder inside it",
                         ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| {
@@ -683,7 +1277,8 @@ impl SettingsModalView {
                 })),
             );
 
-        let rows = planes.into_iter().map(|plane| {
+        let rows = planes.into_iter().map(|merged| {
+            let plane = &merged.descriptor;
             let pid = plane.id.clone();
             let pid_toggle = pid.clone();
             let pid_manual_toggle = pid.clone();
@@ -694,17 +1289,15 @@ impl SettingsModalView {
             let pid_install = pid.clone();
             let pid_login = pid.clone();
             let pid_browse = pid.clone();
-            let label = plane_settings_label(&plane).to_string();
-            let is_auth_req = plane.available
-                && (plane.auth_state == skarn_protocol::PlaneAuthState::AuthRequired
-                    || auth_set.contains(&pid));
-            let is_auth_unknown = plane.available
-                && !is_auth_req
-                && plane.auth_state == skarn_protocol::PlaneAuthState::Unknown;
+            let plane_kind = plane.kind;
+            let label = plane_settings_label(plane).to_string();
+            let is_installed = merged.is_installed();
+            let is_auth_req = merged.is_auth_required();
+            let is_authenticated = merged.is_authenticated();
             let live_model_count = plane.models.len();
             let is_streaming = streaming_set.contains(&pid);
-            let is_login_pending = login_pending_set.contains(&pid);
-            let install_state = plane_installs.get(&pid).cloned();
+            let is_login_pending = merged.login_pending;
+            let install_state = merged.install_state.clone();
             let is_installing = matches!(
                 install_state,
                 Some(PlaneInstallState::Installing { .. })
@@ -720,58 +1313,42 @@ impl SettingsModalView {
                 }) => Some((error.clone(), output_snippet.clone())),
                 _ => None,
             };
-            let update_info = plane_updates.get(&pid).cloned();
-            let is_updating = update_info
-                .as_ref()
-                .is_some_and(|u| u.state == PlaneUpdateState::Updating);
-            let is_models_refreshing = update_info
-                .as_ref()
-                .is_some_and(|u| u.models_refreshing)
-                || self.bridge.read_with(cx, |b, _| b.is_plane_models_refreshing(&pid));
-            let refresh_status_line = self
-                .bridge
-                .read_with(cx, |b, _| b.plane_refresh_status(&pid).map(str::to_owned))
-                .or_else(|| update_info.as_ref().and_then(|u| u.last_refresh_status.clone()));
-            let account_label = plane
-                .account_label
-                .clone()
-                .or_else(|| update_info.as_ref().and_then(|u| u.account_label.clone()));
-            let is_antigravity = plane.kind == PlaneKind::AntigravityAcp;
+            let is_updating = merged.update_state == PlaneUpdateState::Updating;
+            let is_models_refreshing = merged.models_refreshing;
+            let refresh_status_line = merged.refresh_status.clone();
+            let account_label = plane.account_label.clone();
+            let is_antigravity = plane_kind == PlaneKind::AntigravityAcp;
+            let login_flow = if is_antigravity {
+                merged.login_flow.clone()
+            } else {
+                PlaneLoginFlowState::Idle
+            };
+            let is_agy_login_active =
+                is_antigravity && !matches!(login_flow, PlaneLoginFlowState::Idle);
             let uninstall_confirm = self.confirm_uninstall_targets.get(&pid).cloned();
-            let has_update = update_info
-                .as_ref()
-                .is_some_and(|u| u.state == PlaneUpdateState::UpdateAvailable);
-            let can_self_update = update_info
-                .as_ref()
-                .is_some_and(|u| u.can_self_update);
-            let version_label = update_info
-                .as_ref()
-                .and_then(|u| u.installed_version.as_ref())
-                .map(|v| format!("v{v}"));
+            let has_update = merged.update_state == PlaneUpdateState::UpdateAvailable;
+            let can_self_update = merged.can_self_update;
+            let latest_version = merged.latest_version.clone();
+            let manual_update_cmd = (merged.update_state == PlaneUpdateState::ManualRequired)
+                .then(|| merged.manual_command.clone())
+                .flatten();
+            let version_label = merged.installed_version.as_ref().map(|v| format!("v{v}"));
             let override_val = overrides.get_for_plane(&pid).map(str::to_owned);
             let has_override = override_val.as_deref().is_some_and(|s| !s.is_empty());
             let expanded = self.expanded_planes.contains(&pid);
             let manual_expanded = self.expanded_manual_planes.contains(&pid);
             let err_output_expanded = self.expanded_install_errors.contains(&pid);
-            let setup_cmds = skarn_runtime::plane_setup_commands(plane.kind);
+            let setup_cmds = skarn_runtime::plane_setup_commands(plane_kind);
+            let auth_action_label = plane_auth_action_label(&merged);
 
-            let (badge_label, badge_bg, badge_fg) = if is_installing {
-                ("Installing…", t.tint_accent, t.pyrite)
-            } else if is_uninstalling {
-                ("Uninstalling…", t.err_well, t.err)
-            } else if !plane.available {
-                ("Not installed", t.surface_3, t.ink_muted)
-            } else if is_auth_req {
-                ("Auth required", t.warn_well, t.warn)
-            } else if is_updating {
-                ("Updating…", t.tint_accent, t.pyrite)
-            } else if has_update {
-                ("Update available", t.tint_accent, t.pyrite)
-            } else if is_auth_unknown {
-                ("Checking…", t.surface_3, t.ink_secondary)
-            } else {
-                ("Ready", t.ok_well, t.ok)
-            };
+            let (badge_label, badge_bg, badge_fg) =
+                plane_status_badge(&merged, is_installing, is_uninstalling, &login_flow, t);
+            #[cfg(test)]
+            record_probe_label(
+                &self.bounds_capture,
+                format!("settings-plane-badge-{}", pid.as_str()),
+                badge_label,
+            );
 
             let path_line = if let Some(ref resolved) = plane.resolved_path {
                 Some((resolved.clone(), t.ink_muted))
@@ -781,7 +1358,7 @@ impl SettingsModalView {
                 None
             };
 
-            let show_setup_cmds = (!plane.available || is_auth_req) && setup_cmds.is_some() && manual_expanded;
+            let show_setup_cmds = (!is_installed || is_auth_req) && setup_cmds.is_some() && manual_expanded;
             let path_input = self.plane_path_inputs.get(&pid).cloned();
             let path_input_for_save = path_input.clone();
             let path_input_for_clear = path_input.clone();
@@ -825,7 +1402,7 @@ impl SettingsModalView {
                                 .items_center()
                                 .gap(px(SPACE_2))
                                 .child(render_brand_icon(
-                                    brand_for_plane(plane.kind),
+                                    brand_for_plane(plane_kind),
                                     BRAND_MD,
                                     is_dark,
                                 ))
@@ -846,6 +1423,10 @@ impl SettingsModalView {
                                 })
                                 .child(
                                     div()
+                                        .debug_selector({
+                                            let s = pid.as_str().to_owned();
+                                            move || format!("settings-plane-badge-{s}")
+                                        })
                                         .flex_shrink_0()
                                         .px(px(SPACE_2))
                                         .py(px(SPACE_HALF))
@@ -856,7 +1437,13 @@ impl SettingsModalView {
                                         .text_color(badge_fg)
                                         .child(badge_label),
                                 )
-                                .when_some(account_label.clone().filter(|_| plane.available), |row, acct| {
+                                .when_some(account_label.clone().filter(|_| is_installed && !is_auth_req), |row, acct| {
+                                    #[cfg(test)]
+                                    record_probe_label(
+                                        &self.bounds_capture,
+                                        format!("settings-plane-account-{}", pid.as_str()),
+                                        acct.clone(),
+                                    );
                                     row.child(
                                         div()
                                             .debug_selector({
@@ -886,8 +1473,14 @@ impl SettingsModalView {
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(SPACE_1))
-                                .when(!plane.available && !is_installing, |acts| {
+                                .when(!is_installed && !is_installing, |acts| {
                                     let target_dir = custom_target_for_install.clone();
+                                    #[cfg(test)]
+                                    record_probe_label(
+                                        &self.bounds_capture,
+                                        format!("settings-plane-install-{}", pid.as_str()),
+                                        "Install",
+                                    );
                                     acts.child(
                                         StudioButton::new(
                                             SharedString::from(format!(
@@ -900,6 +1493,10 @@ impl SettingsModalView {
                                             Some(StudioIcon::Download),
                                             local_only,
                                         )
+                                        .debug_selector({
+                                            let s = pid.as_str().to_owned();
+                                            move || format!("settings-plane-install-{s}")
+                                        })
                                         .h(px(CONTROL_H_XS))
                                         .px(px(SPACE_2))
                                         .text_size(px(TYPE_META))
@@ -1009,42 +1606,60 @@ impl SettingsModalView {
                                     )
                                 })
                                 .when(
-                                    plane.available
+                                    is_installed
                                         && !is_updating
                                         && !is_installing
-                                        && !is_uninstalling,
+                                        && !is_uninstalling
+                                        && !is_agy_login_active,
                                     |acts| {
+                                        let collapsed_login_label = auth_action_label;
+                                        #[cfg(test)]
+                                        record_probe_label(
+                                            &self.bounds_capture,
+                                            format!("settings-plane-login-{}", pid.as_str()),
+                                            collapsed_login_label,
+                                        );
+                                        let collapsed_login_tooltip = if local_only {
+                                            "Disabled in Local-only privacy mode"
+                                        } else if is_login_pending {
+                                            "Sign-in already open in Terminal"
+                                        } else if is_antigravity && is_authenticated {
+                                            "Switch account inside Skarn's isolated Antigravity profile"
+                                        } else if is_antigravity {
+                                            "Sign in with Google directly in Skarn"
+                                        } else if is_authenticated {
+                                            "Switch account in Terminal"
+                                        } else {
+                                            "Open native browser sign-in flow in Terminal"
+                                        };
                                         acts.child(
                                             StudioButton::new(
                                                 SharedString::from(format!(
                                                     "settings-plane-login-{}",
                                                     pid.as_str()
                                                 )),
-                                                "Sign in",
+                                                collapsed_login_label,
                                                 t,
                                                 if is_auth_req {
                                                     ButtonVariant::Accent
                                                 } else {
                                                     ButtonVariant::Hairline
                                                 },
-                                                Some(StudioIcon::Terminal),
+                                                Some(if is_antigravity {
+                                                    StudioIcon::Globe
+                                                } else {
+                                                    StudioIcon::Terminal
+                                                }),
                                                 local_only || is_login_pending,
                                             )
+                                            .debug_selector({
+                                                let s = pid.as_str().to_owned();
+                                                move || format!("settings-plane-login-{s}")
+                                            })
                                             .h(px(CONTROL_H_XS))
                                             .px(px(SPACE_2))
                                             .text_size(px(TYPE_META))
-                                            .tooltip(studio_tooltip(
-                                                t,
-                                                if local_only {
-                                                    "Disabled in Local-only privacy mode"
-                                                } else if is_login_pending {
-                                                    "Sign-in already open in Terminal"
-                                                } else if is_antigravity {
-                                                    "Sign in using Skarn's isolated Antigravity profile"
-                                                } else {
-                                                    "Open native browser sign-in flow in Terminal"
-                                                },
-                                            ))
+                                            .tooltip(studio_tooltip(t, collapsed_login_tooltip))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if local_only || is_login_pending {
                                                     return;
@@ -1087,9 +1702,8 @@ impl SettingsModalView {
                                     },
                                 )
                                 .when(has_update && can_self_update && !is_updating, |acts| {
-                                    let latest_lbl = update_info
-                                        .as_ref()
-                                        .and_then(|u| u.latest_version.as_deref())
+                                    let latest_lbl = latest_version
+                                        .as_deref()
                                         .map(|v| format!("Update to v{v}"))
                                         .unwrap_or_else(|| "Update".to_string());
                                     let upd_disabled = is_streaming || local_only;
@@ -1153,13 +1767,20 @@ impl SettingsModalView {
                                             .child("Updating…"),
                                     )
                                 })
-                                .child(
+                                .child({
+                                    let toggle_label = if expanded { "Hide" } else { "Configure" };
+                                    #[cfg(test)]
+                                    record_probe_label(
+                                        &self.bounds_capture,
+                                        format!("settings-plane-toggle-{}", pid.as_str()),
+                                        toggle_label,
+                                    );
                                     StudioButton::new(
                                         SharedString::from(format!(
                                             "settings-plane-toggle-{}",
                                             pid.as_str()
                                         )),
-                                        if expanded { "Hide" } else { "Configure" },
+                                        toggle_label,
                                         t,
                                         ButtonVariant::Ghost,
                                         Some(if expanded {
@@ -1169,6 +1790,10 @@ impl SettingsModalView {
                                         }),
                                         false,
                                     )
+                                    .debug_selector({
+                                        let s = pid.as_str().to_owned();
+                                        move || format!("settings-plane-toggle-{s}")
+                                    })
                                     .h(px(CONTROL_H_XS))
                                     .px(px(SPACE_2))
                                     .text_size(px(TYPE_META))
@@ -1177,8 +1802,8 @@ impl SettingsModalView {
                                             this.expanded_planes.insert(pid_toggle.clone());
                                         }
                                         cx.notify();
-                                    })),
-                                ),
+                                    }))
+                                }),
                         ),
                 )
                 .when_some(path_line, |col, (path_str, color)| {
@@ -1189,6 +1814,9 @@ impl SettingsModalView {
                             .truncate()
                             .child(path_str),
                     )
+                })
+                .when(is_agy_login_active, |col| {
+                    col.child(self.render_antigravity_login_strip(&login_flow, local_only, t, cx))
                 })
                 .when_some(install_failed, |col, (err_msg, snippet)| {
                     let has_snippet = snippet.is_some();
@@ -1275,7 +1903,7 @@ impl SettingsModalView {
                     let Some(cmds) = setup_cmds else {
                         return col;
                     };
-                    let cmd_rows: Vec<(&'static str, &'static str, &'static str)> = if !plane.available {
+                    let cmd_rows: Vec<(&'static str, &'static str, &'static str)> = if !is_installed {
                         vec![
                             ("INSTALL", cmds.install_cmd, "Install command copied"),
                             ("SIGN IN", cmds.login_cmd, "Sign-in command copied"),
@@ -1387,10 +2015,7 @@ impl SettingsModalView {
                     )
                 })
                 .when_some(
-                    update_info
-                        .as_ref()
-                        .filter(|u| u.state == PlaneUpdateState::ManualRequired)
-                        .and_then(|u| u.manual_command.clone()),
+                    manual_update_cmd,
                     |col, cmd| {
                         let cmd_copy = cmd.clone();
                         col.child(
@@ -1444,12 +2069,7 @@ impl SettingsModalView {
                     let pid_uninstall_open = pid.clone();
                     let pid_uninstall_confirm = pid.clone();
                     let pid_uninstall_cancel = pid.clone();
-                    let is_ready_auth = plane.available && !is_auth_req && !is_auth_unknown;
-                    let reauth_label = if is_ready_auth {
-                        "Switch account"
-                    } else {
-                        "Sign in / Re-auth"
-                    };
+                    let reauth_label = auth_action_label;
                     let refresh_status_color = refresh_status_line.as_deref().map(|msg| {
                         let lower = msg.to_ascii_lowercase();
                         if is_models_refreshing {
@@ -1468,7 +2088,13 @@ impl SettingsModalView {
                             t.ink_secondary
                         }
                     });
-                    col.when(plane.available, |c| {
+                    col.when(is_installed, |c| {
+                        #[cfg(test)]
+                        record_probe_label(
+                            &self.bounds_capture,
+                            format!("settings-plane-reauth-{}", pid.as_str()),
+                            reauth_label,
+                        );
                         c.child(
                             div()
                                 .w_full()
@@ -1490,6 +2116,7 @@ impl SettingsModalView {
                                         .gap(px(SPACE_2))
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .flex()
                                                 .flex_wrap()
                                                 .items_center()
@@ -1517,6 +2144,9 @@ impl SettingsModalView {
                                                                 "settings-plane-isolated-profile-note"
                                                                     .to_owned()
                                                             })
+                                                            .max_w_full()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .px(px(SPACE_2))
                                                             .py(px(SPACE_HALF))
                                                             .rounded(px(RADIUS_PILL))
@@ -1535,6 +2165,8 @@ impl SettingsModalView {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .max_w_full()
                                                 .flex()
                                                 .flex_wrap()
                                                 .items_center()
@@ -1558,8 +2190,14 @@ impl SettingsModalView {
                                                                 reauth_label,
                                                                 t,
                                                                 ButtonVariant::Hairline,
-                                                                Some(StudioIcon::Terminal),
-                                                                local_only || is_login_pending,
+                                                                Some(if is_antigravity {
+                                                                    StudioIcon::Globe
+                                                                } else {
+                                                                    StudioIcon::Terminal
+                                                                }),
+                                                                local_only
+                                                                    || is_login_pending
+                                                                    || is_agy_login_active,
                                                             )
                                                             .h(px(CONTROL_H_SM))
                                                             .px(px(SPACE_2))
@@ -1568,18 +2206,27 @@ impl SettingsModalView {
                                                                 t,
                                                                 if local_only {
                                                                     "Disabled in Local-only privacy mode"
+                                                                } else if is_agy_login_active {
+                                                                    "Finish or cancel the sign-in flow above"
                                                                 } else if is_login_pending {
                                                                     "Sign-in already open in Terminal"
+                                                                } else if is_antigravity
+                                                                    && is_authenticated
+                                                                {
+                                                                    "Switch account inside Skarn's isolated Antigravity profile"
                                                                 } else if is_antigravity {
-                                                                    "Sign in or switch account inside Skarn's isolated Antigravity profile"
+                                                                    "Sign in inside Skarn's isolated Antigravity profile"
+                                                                } else if is_authenticated {
+                                                                    "Switch account in Terminal"
                                                                 } else {
-                                                                    "Sign in or switch account in Terminal"
+                                                                    "Sign in in Terminal"
                                                                 },
                                                             ))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     if local_only
                                                                         || is_login_pending
+                                                                        || is_agy_login_active
                                                                     {
                                                                         return;
                                                                     }
@@ -1842,7 +2489,7 @@ impl SettingsModalView {
                                     ),
                             ),
                     )
-                    .when(plane.available && !is_installing && !is_uninstalling, |col| {
+                    .when(is_installed && !is_installing && !is_uninstalling, |col| {
                         col.child(
                             div()
                                 .w_full()
@@ -2090,7 +2737,7 @@ impl SettingsModalView {
             #[cfg(test)]
             let card = card.child(probe_card(
                 self.bounds_capture.clone(),
-                match plane.kind {
+                match plane_kind {
                     PlaneKind::AntigravityAcp => "providers.plane.antigravity",
                     PlaneKind::ClaudeAgentCli => "providers.plane.claude_agent",
                     PlaneKind::CodexAppServer => "providers.plane.codex",
@@ -2712,7 +3359,6 @@ impl SettingsModalView {
         let (
             active_theme,
             default_view_mode,
-            startup_surface,
             local_only,
             sound_cues_enabled,
             rich_composer_enabled,
@@ -2721,7 +3367,6 @@ impl SettingsModalView {
             (
                 b.theme_variant,
                 b.default_view_mode,
-                b.startup_surface,
                 b.local_only,
                 b.sound_cues_enabled,
                 b.rich_composer_enabled,
@@ -3072,113 +3717,6 @@ impl SettingsModalView {
                             })),
                     ),
             )
-            // Startup surface selector (Agents | Editor | Both)
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_2))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(px(TYPE_BADGE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.ink_muted)
-                            .child("STARTUP SURFACE"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(SPACE_2))
-                            .children(StartupSurface::ALL.into_iter().map(|surface| {
-                                let selected = surface == startup_surface;
-                                let card = div()
-                                    .id(SharedString::from(format!(
-                                        "startup-surface-{}",
-                                        surface.key()
-                                    )))
-                                    .relative()
-                                    .flex_1()
-                                    .min_w(px(140.0))
-                                    .overflow_hidden()
-                                    .p(px(SPACE_3))
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(if selected {
-                                        t.surface_active
-                                    } else {
-                                        t.surface
-                                    })
-                                    .border_1()
-                                    .border_color(if selected { t.pyrite } else { t.grid_minor })
-                                    .hover(|s| s.border_color(t.grid_intersect))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_HALF))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.bridge.update(cx, |b, cx| {
-                                            b.set_startup_surface(surface, cx);
-                                        });
-                                    }))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(SPACE_2))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .text_size(px(TYPE_UI))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if selected {
-                                                        t.ink_bright
-                                                    } else {
-                                                        t.ink_primary
-                                                    })
-                                                    .child(surface.label()),
-                                            )
-                                            .when(selected, |r| {
-                                                r.child(div().flex_shrink_0().child(icon(
-                                                    StudioIcon::Check,
-                                                    ICON_SM,
-                                                    t.pyrite,
-                                                )))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_size(px(TYPE_BADGE))
-                                            .text_color(t.ink_muted)
-                                            .child(surface.subtitle()),
-                                    );
-                                #[cfg(test)]
-                                let card = card.child(probe_card(
-                                    self.bounds_capture.clone(),
-                                    match surface {
-                                        StartupSurface::Agents => "appearance.startup.agents",
-                                        StartupSurface::Editor => "appearance.startup.editor",
-                                        StartupSurface::Both => "appearance.startup.both",
-                                    },
-                                ));
-                                card
-                            })),
-                    ),
-            )
             // Default transcript view mode
             .child(
                 div()
@@ -3264,13 +3802,14 @@ impl SettingsModalView {
     }
 
     fn render_workspace_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_project, is_scratch, is_trusted, permission_mode) =
+        let (active_project, is_scratch, is_trusted, permission_mode, startup_surface) =
             self.bridge.read_with(cx, |b, _| {
                 (
                     b.active_project(),
                     b.is_scratch_mode(),
                     b.is_active_workspace_trusted(),
                     b.permission_mode,
+                    b.startup_surface,
                 )
             });
         let (project_name, project_path) = match active_project {
@@ -3541,6 +4080,132 @@ impl SettingsModalView {
                     ),
             )
             .child(project_card)
+            .child(
+                div()
+                    .id("settings-workspace-startup-mode-card")
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .p(px(SPACE_3))
+                    .rounded(px(RADIUS_SM))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.grid_minor)
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_HALF))
+                            .child(
+                                div()
+                                    .text_size(px(TYPE_BADGE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_muted)
+                                    .child("STARTUP MODE"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TYPE_META))
+                                    .line_height(lh_ui(TYPE_META))
+                                    .text_color(t.ink_secondary)
+                                    .child(
+                                        "Choose which view opens when Skarn launches. You can still toggle panes anytime from the top bar.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-workspace-startup-mode")
+                            .w_full()
+                            .min_w_0()
+                            .p(px(SPACE_1))
+                            .rounded(px(RADIUS_SM))
+                            .bg(t.well)
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(SPACE_1))
+                            .children(StartupSurface::ALL.into_iter().map(|surface| {
+                                let selected = surface == startup_surface;
+                                let seg_id = format!("startup-mode-{}", surface.key());
+                                let seg = div()
+                                    .id(SharedString::from(seg_id.clone()))
+                                    .debug_selector({
+                                        let id = seg_id.clone();
+                                        move || id.clone()
+                                    })
+                                    .relative()
+                                    .flex_1()
+                                    .min_w(px(108.0))
+                                    .h(px(CONTROL_H_SM))
+                                    .px(px(SPACE_2))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(if selected {
+                                        t.surface_active
+                                    } else {
+                                        t.surface.alpha(0.0)
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        t.pyrite
+                                    } else {
+                                        t.surface.alpha(0.0)
+                                    })
+                                    .when(!selected, |el| el.hover(|s| s.bg(t.surface_hover)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(SPACE_1))
+                                    .tooltip(studio_tooltip(t, surface.subtitle()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.set_startup_surface(surface, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(TYPE_META))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if selected {
+                                                t.ink_bright
+                                            } else {
+                                                t.ink_secondary
+                                            })
+                                            .child(surface.label()),
+                                    );
+                                #[cfg(test)]
+                                record_probe_label(
+                                    &self.bounds_capture,
+                                    format!("workspace.startup.{}", surface.key()),
+                                    surface.label(),
+                                );
+                                #[cfg(test)]
+                                let seg = seg.child(probe_card(
+                                    self.bounds_capture.clone(),
+                                    match surface {
+                                        StartupSurface::Agents => "workspace.startup.agents",
+                                        StartupSurface::Editor => "workspace.startup.editor",
+                                        StartupSurface::Both => "workspace.startup.both",
+                                    },
+                                ));
+                                seg
+                            })),
+                    ),
+            )
             .child(trust_card)
             .child(permissions_card)
     }
@@ -3552,23 +4217,18 @@ impl SettingsModalView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_dark = !t.variant.is_light();
-        let (planes, plane_updates, checking, streaming_set) = self.bridge.read_with(cx, |b, _| {
-            let coding: Vec<PlaneDescriptor> = b
-                .available_planes()
+        let (planes, checking, streaming_set) = self.bridge.read_with(cx, |b, _| {
+            let coding: Vec<MergedPlaneView> = b
+                .merged_planes()
                 .into_iter()
-                .filter(|p| !p.id.is_native_skarn())
+                .filter(|p| !p.descriptor.id.is_native_skarn())
                 .collect();
             let streaming_set: HashSet<PlaneId> = coding
                 .iter()
-                .filter(|p| b.is_plane_streaming(&p.id))
-                .map(|p| p.id.clone())
+                .filter(|p| b.is_plane_streaming(&p.descriptor.id))
+                .map(|p| p.descriptor.id.clone())
                 .collect();
-            (
-                coding,
-                b.plane_updates.clone(),
-                b.is_plane_updates_checking(),
-                streaming_set,
-            )
+            (coding, b.is_plane_updates_checking(), streaming_set)
         });
 
         let check_icon = if checking {
@@ -3654,17 +4314,19 @@ impl SettingsModalView {
                 })),
             );
 
-        let rows = planes.into_iter().map(|plane| {
+        let rows = planes.into_iter().map(|merged| {
+            let plane = &merged.descriptor;
             let pid = plane.id.clone();
             let pid_btn = pid.clone();
-            let label = plane_settings_label(&plane).to_string();
-            let info: Option<&PlaneUpdateInfoDto> = plane_updates.get(&pid);
+            let plane_kind = plane.kind;
+            let is_installed = merged.is_installed();
+            let label = plane_settings_label(plane).to_string();
             let is_streaming = streaming_set.contains(&pid);
 
-            let (status_label, status_bg, status_fg, show_spinner) = if !plane.available {
+            let (status_label, status_bg, status_fg, show_spinner) = if !is_installed {
                 ("Not installed", t.surface_3, t.ink_muted, false)
             } else {
-                match info.map(|u| u.state).unwrap_or(PlaneUpdateState::Unknown) {
+                match merged.update_state {
                     PlaneUpdateState::Checking => ("Checking…", t.surface_3, t.ink_secondary, true),
                     PlaneUpdateState::Updating => ("Updating…", t.tint_accent, t.pyrite, true),
                     PlaneUpdateState::UpToDate | PlaneUpdateState::Updated => {
@@ -3681,12 +4343,12 @@ impl SettingsModalView {
                 }
             };
 
-            let version_text = if !plane.available {
+            let version_text = if !is_installed {
                 "—".to_string()
             } else {
                 match (
-                    info.and_then(|u| u.installed_version.as_deref()),
-                    info.and_then(|u| u.latest_version.as_deref()),
+                    merged.installed_version.as_deref(),
+                    merged.latest_version.as_deref(),
                 ) {
                     (Some(cur), Some(lat)) if cur != lat => format!("v{cur} → v{lat}"),
                     (Some(cur), _) => format!("v{cur}"),
@@ -3695,17 +4357,16 @@ impl SettingsModalView {
                 }
             };
 
-            let can_update = plane.available
-                && info.is_some_and(|u| {
-                    matches!(
-                        u.state,
-                        PlaneUpdateState::UpdateAvailable | PlaneUpdateState::Failed
-                    ) && u.can_self_update
-                });
-            let is_retry = info.is_some_and(|u| u.state == PlaneUpdateState::Failed);
-            let manual_cmd = info
-                .filter(|u| u.state == PlaneUpdateState::ManualRequired)
-                .and_then(|u| u.manual_command.clone());
+            let can_update = is_installed
+                && matches!(
+                    merged.update_state,
+                    PlaneUpdateState::UpdateAvailable | PlaneUpdateState::Failed
+                )
+                && merged.can_self_update;
+            let is_retry = merged.update_state == PlaneUpdateState::Failed;
+            let manual_cmd = (merged.update_state == PlaneUpdateState::ManualRequired)
+                .then(|| merged.manual_command.clone())
+                .flatten();
 
             let card = div()
                 .id(SharedString::from(format!(
@@ -3744,7 +4405,7 @@ impl SettingsModalView {
                                 .items_center()
                                 .gap(px(SPACE_2))
                                 .child(render_brand_icon(
-                                    brand_for_plane(plane.kind),
+                                    brand_for_plane(plane_kind),
                                     BRAND_MD,
                                     is_dark,
                                 ))
@@ -3893,7 +4554,7 @@ impl SettingsModalView {
             #[cfg(test)]
             let card = card.child(probe_card(
                 self.bounds_capture.clone(),
-                match plane.kind {
+                match plane_kind {
                     PlaneKind::AntigravityAcp => "updates.cli.antigravity",
                     PlaneKind::ClaudeAgentCli => "updates.cli.claude_agent",
                     PlaneKind::CodexAppServer => "updates.cli.codex",
@@ -4354,7 +5015,9 @@ impl Render for SettingsModalView {
         let _perf = crate::perf::render_scope(crate::perf::PerfView::SettingsModal);
         #[cfg(test)]
         {
-            self.bounds_capture.borrow_mut().cards.clear();
+            let mut cap = self.bounds_capture.borrow_mut();
+            cap.cards.clear();
+            cap.labels.clear();
         }
         let (t, active_tab) = self
             .bridge
@@ -4541,6 +5204,7 @@ mod tests {
     use super::*;
     use crate::updates::UpdateCheckResult;
     use skarn_ai::updates::ReleaseAsset;
+    use skarn_protocol::PlaneUpdateInfoDto;
 
     #[gpui::test]
     async fn settings_updates_tab_renders_and_respects_local_only_and_prefs(
@@ -5211,6 +5875,11 @@ mod tests {
         let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
             dir.path().join("settings.json"),
         ));
+        let fake_agy_path =
+            skarn_fs::display_path(
+                &dir.path()
+                    .join(if cfg!(windows) { "agy.exe" } else { "agy" }),
+            );
         let bounds = gpui::Bounds {
             origin: gpui::point(px(0.0), px(0.0)),
             size: gpui::size(px(1280.0), px(800.0)),
@@ -5237,14 +5906,7 @@ mod tests {
                                         display_name: "Antigravity".into(),
                                         capabilities: skarn_protocol::PlaneCapabilities::default(),
                                         available: true,
-                                        resolved_path: Some(
-                                            if cfg!(windows) {
-                                                r"X:\skarn-tools\agy\agy.exe"
-                                            } else {
-                                                "/opt/skarn-tools/agy/agy"
-                                            }
-                                            .into(),
-                                        ),
+                                        resolved_path: Some(fake_agy_path),
                                         auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                                         models: vec![skarn_protocol::PlaneModelOptionDto {
                                             id: "gemini-4-hydrogen-high".into(),
@@ -5256,6 +5918,7 @@ mod tests {
                                         account_label: Some(
                                             "alice@example.com (Google OAuth)".into(),
                                         ),
+                                        slash_commands: Vec::new(),
                                     },
                                 ],
                                 cx,
@@ -5335,8 +5998,10 @@ mod tests {
                 auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                 available_models: Vec::new(),
                 account_label: Some("alice@example.com (Google OAuth)".into()),
+                slash_commands: Vec::new(),
                 models_refreshing: true,
                 last_refresh_status: Some("Refreshing…".into()),
+                login_flow: None,
             },
         );
         bridge.update(&mut vcx, |b, cx| {
@@ -5379,12 +6044,38 @@ mod tests {
             "timeout refresh status must return cleanly to 0 idle animations"
         );
 
-        // Settling to Loaded 8 models stops animations cleanly.
+        // Settling to Loaded 8 models on a silent background probe (no manual
+        // refresh and no AuthRequired transition) must stay suppressed.
         let settled = refreshing_map.get_mut(&PlaneId::antigravity_acp()).unwrap();
         settled.models_refreshing = false;
         settled.last_refresh_status = Some("Loaded 8 models".into());
         bridge.update(&mut vcx, |b, cx| {
-            b.set_plane_updates_for_test(refreshing_map, cx);
+            b.set_plane_updates_for_test(refreshing_map.clone(), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx
+            .debug_bounds("settings-plane-refresh-status-antigravity_acp")
+            .is_none());
+        assert!(bridge.read_with(&vcx, |b, _| {
+            !b.is_plane_models_refreshing(&PlaneId::antigravity_acp())
+                && b.plane_refresh_status(&PlaneId::antigravity_acp())
+                    .is_none()
+        }));
+
+        // Explicit manual refresh shows "Loaded 8 models" transiently, survives a
+        // duplicate update event, obeys the generation guard, and auto-clears
+        // after PLANE_REFRESH_SUCCESS_TTL with 0 idle animations.
+        bridge.update(&mut vcx, |b, _| {
+            b.mark_manual_model_refresh_for_test(PlaneId::antigravity_acp());
+        });
+        let settled_manual = refreshing_map.get_mut(&PlaneId::antigravity_acp()).unwrap();
+        settled_manual.models_refreshing = false;
+        settled_manual.last_refresh_status = Some("Loaded 8 models".into());
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(refreshing_map.clone(), cx);
         });
         vcx.update(|window, cx| {
             window.refresh();
@@ -5394,8 +6085,64 @@ mod tests {
             .debug_bounds("settings-plane-refresh-status-antigravity_acp")
             .is_some());
         assert!(bridge.read_with(&vcx, |b, _| {
+            b.plane_refresh_status(&PlaneId::antigravity_acp()) == Some("Loaded 8 models")
+        }));
+
+        // Duplicate PlaneUpdatesChanged (e.g. version check completing) keeps it visible.
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_millis(1000));
+        vcx.run_until_parked();
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(refreshing_map.clone(), cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| {
+                b.plane_refresh_status(&PlaneId::antigravity_acp())
+                    .map(str::to_owned)
+            }),
+            Some("Loaded 8 models".into())
+        );
+
+        // Second manual refresh before the first timer expires replaces it with a new generation.
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_millis(1000));
+        vcx.run_until_parked();
+        bridge.update(&mut vcx, |b, _| {
+            b.mark_manual_model_refresh_for_test(PlaneId::antigravity_acp());
+        });
+        refreshing_map
+            .get_mut(&PlaneId::antigravity_acp())
+            .unwrap()
+            .last_refresh_status = Some("Loaded 9 models".into());
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(refreshing_map, cx);
+        });
+        // Past the FIRST timer deadline (3.6s from first notice, 1.6s from second): still visible.
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_millis(1600));
+        vcx.run_until_parked();
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| {
+                b.plane_refresh_status(&PlaneId::antigravity_acp())
+                    .map(str::to_owned)
+            }),
+            Some("Loaded 9 models".into())
+        );
+        // Past the SECOND timer deadline: auto-cleared cleanly with 0 idle animations.
+        vcx.background_executor
+            .advance_clock(crate::runtime_bridge::PLANE_REFRESH_SUCCESS_TTL);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx
+            .debug_bounds("settings-plane-refresh-status-antigravity_acp")
+            .is_none());
+        assert!(bridge.read_with(&vcx, |b, _| {
             !b.is_plane_models_refreshing(&PlaneId::antigravity_acp())
-                && b.plane_refresh_status(&PlaneId::antigravity_acp()) == Some("Loaded 8 models")
+                && b.plane_refresh_status(&PlaneId::antigravity_acp())
+                    .is_none()
         }));
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
@@ -5427,6 +6174,842 @@ mod tests {
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0,
             "inline Uninstall confirmation strip must keep 0 idle animations"
+        );
+    }
+
+    #[gpui::test]
+    async fn settings_antigravity_inline_login_states_dedup_clear_and_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let fake_agy_path =
+            skarn_fs::display_path(
+                &dir.path()
+                    .join(if cfg!(windows) { "agy.exe" } else { "agy" }),
+            );
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(960.0), px(720.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let b = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        b.update(cx, |b, cx| {
+                            b.open_settings(SettingsTab::Providers, cx);
+                            b.set_cached_planes_for_test(
+                                vec![
+                                    PlaneDescriptor::native_skarn(),
+                                    PlaneDescriptor {
+                                        id: PlaneId::antigravity_acp(),
+                                        kind: PlaneKind::AntigravityAcp,
+                                        display_name: "Antigravity".into(),
+                                        capabilities: skarn_protocol::PlaneCapabilities::default(),
+                                        available: true,
+                                        resolved_path: Some(fake_agy_path),
+                                        auth_state: skarn_protocol::PlaneAuthState::AuthRequired,
+                                        models: Vec::new(),
+                                        account_label: None,
+                                        slash_commands: Vec::new(),
+                                    },
+                                ],
+                                cx,
+                            );
+                        });
+                        cx.new(|cx| SettingsModalView::new(b, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open settings login flow window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let modal = window.root(&mut vcx).expect("modal root");
+        let bridge = modal.read_with(&vcx, |m, _| m.bridge.clone());
+
+        let make_updates = |login_flow: Option<PlaneLoginFlowState>| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                PlaneId::antigravity_acp(),
+                PlaneUpdateInfoDto {
+                    plane_id: PlaneId::antigravity_acp(),
+                    installed_version: Some("1.6.4".into()),
+                    latest_version: Some("1.6.4".into()),
+                    state: PlaneUpdateState::UpToDate,
+                    can_self_update: true,
+                    manual_command: None,
+                    message: None,
+                    checked_at_epoch_secs: Some(60_000),
+                    auth_state: skarn_protocol::PlaneAuthState::AuthRequired,
+                    available_models: Vec::new(),
+                    account_label: None,
+                    slash_commands: Vec::new(),
+                    models_refreshing: false,
+                    last_refresh_status: Some("Sign-in required".into()),
+                    login_flow,
+                },
+            );
+            map
+        };
+
+        // 1. Idle: no strip, 0 active animations, no browser URLs opened.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(make_updates(Some(PlaneLoginFlowState::Idle)), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("settings-agy-login-strip").is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+        assert!(bridge.read_with(&vcx, |b, _| b.login_url_open_history.is_empty()));
+
+        // 2. Starting: auto-expands Antigravity card, shows Starting strip & Cancel, keeps modal open.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(
+                make_updates(Some(PlaneLoginFlowState::Starting {
+                    message: "Opening Google sign-in…".into(),
+                })),
+                cx,
+            );
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(bridge.read_with(&vcx, |b, _| b.settings_open));
+        assert!(modal.read_with(&vcx, |m, _| {
+            m.is_plane_expanded(&PlaneId::antigravity_acp())
+        }));
+        assert!(vcx.debug_bounds("settings-agy-login-starting").is_some());
+        assert!(vcx.debug_bounds("settings-agy-login-cancel-btn").is_some());
+        assert!(bridge.read_with(&vcx, |b, _| b.login_url_open_history.is_empty()));
+
+        // 3. AwaitingCode: opens browser URL once, stays deduped across re-renders & empty rejection.
+        let url1 = "https://accounts.google.com/o/oauth2/auth?state=test-state-1".to_owned();
+        let url2 = "https://accounts.google.com/o/oauth2/auth?state=test-state-2".to_owned();
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(
+                make_updates(Some(PlaneLoginFlowState::AwaitingCode {
+                    auth_url: url1.clone(),
+                    message: "Paste the authorization code or callback URL from your browser."
+                        .into(),
+                })),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(bridge.read_with(&vcx, |b, _| b.settings_open));
+        assert!(vcx.debug_bounds("settings-agy-login-awaiting").is_some());
+        assert!(vcx.debug_bounds("settings-agy-login-open-btn").is_some());
+        assert!(vcx.debug_bounds("settings-agy-login-input-wrap").is_some());
+        assert!(vcx.debug_bounds("settings-agy-login-connect-btn").is_some());
+        assert!(vcx.debug_bounds("settings-agy-login-cancel-btn").is_some());
+        assert!(vcx
+            .debug_bounds("settings-agy-login-validation-error")
+            .is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "AwaitingCode must keep 0 idle animations"
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.login_url_open_history.clone()),
+            vec![url1.clone()]
+        );
+
+        // Re-render does not duplicate browser open.
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.login_url_open_history.len()),
+            1
+        );
+
+        // Runtime rejecting empty input (same auth_url, updated error message) shows inline error
+        // without opening another browser tab.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(
+                make_updates(Some(PlaneLoginFlowState::AwaitingCode {
+                    auth_url: url1.clone(),
+                    message: "Paste the authorization code or callback URL first.".into(),
+                })),
+                cx,
+            );
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx
+            .debug_bounds("settings-agy-login-validation-error")
+            .is_some());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.login_url_open_history.len()),
+            1
+        );
+
+        // New auth_url opens a new browser tab.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(
+                make_updates(Some(PlaneLoginFlowState::AwaitingCode {
+                    auth_url: url2.clone(),
+                    message: "Paste the authorization code or callback URL from your browser."
+                        .into(),
+                })),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.login_url_open_history.clone()),
+            vec![url1.clone(), url2]
+        );
+
+        // Local empty submit sets inline validation error.
+        modal.update(&mut vcx, |m, cx| {
+            m.submit_antigravity_login_code(cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(modal.read_with(&vcx, |m, _| m.antigravity_login_validation_err.is_some()));
+        assert!(vcx
+            .debug_bounds("settings-agy-login-validation-error")
+            .is_some());
+
+        // Non-empty submit clears the input buffer immediately.
+        modal.update(&mut vcx, |m, cx| {
+            m.antigravity_login_code_input
+                .update(cx, |inp, cx| inp.set_value("synthetic-code-123", cx));
+            m.antigravity_login_code_empty = false;
+            m.submit_antigravity_login_code(cx);
+        });
+        assert!(modal.read_with(&vcx, |m, cx| {
+            m.antigravity_login_code_input.read(cx).value().is_empty()
+                && m.antigravity_login_code_empty
+        }));
+
+        // 4. Verifying: shows spinner strip, disables input/buttons (no live input wrap).
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(
+                make_updates(Some(PlaneLoginFlowState::Verifying {
+                    message: "Completing sign-in & loading models…".into(),
+                })),
+                cx,
+            );
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("settings-agy-login-verifying").is_some());
+        assert!(vcx.debug_bounds("settings-agy-login-input-wrap").is_none());
+
+        // 5. Failed: error strip with Try again + Dismiss, 0 active animations, dedup reset.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(
+                make_updates(Some(PlaneLoginFlowState::Failed {
+                    message: "Sign-in expired.".into(),
+                })),
+                cx,
+            );
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("settings-agy-login-failed").is_some());
+        assert!(vcx.debug_bounds("settings-agy-login-retry-btn").is_some());
+        assert!(vcx.debug_bounds("settings-agy-login-dismiss-btn").is_some());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "Failed state must keep 0 idle animations"
+        );
+        assert!(bridge.read_with(&vcx, |b, _| b.opened_plane_login_urls.is_empty()));
+
+        // Cancel clears input buffer and dedup map.
+        modal.update(&mut vcx, |m, cx| {
+            m.antigravity_login_code_input
+                .update(cx, |inp, cx| inp.set_value("synthetic-draft-456", cx));
+            m.antigravity_login_code_empty = false;
+            m.cancel_antigravity_login(cx);
+        });
+        assert!(modal.read_with(&vcx, |m, cx| {
+            m.antigravity_login_code_input.read(cx).value().is_empty()
+                && m.antigravity_login_code_empty
+        }));
+
+        // Closing modal clears input buffer.
+        modal.update(&mut vcx, |m, cx| {
+            m.antigravity_login_code_input
+                .update(cx, |inp, cx| inp.set_value("synthetic-draft-789", cx));
+            m.antigravity_login_code_empty = false;
+        });
+        bridge.update(&mut vcx, |b, cx| {
+            b.close_settings(cx);
+        });
+        vcx.run_until_parked();
+        assert!(modal.read_with(&vcx, |m, cx| {
+            m.antigravity_login_code_input.read(cx).value().is_empty()
+                && m.antigravity_login_code_empty
+        }));
+
+        // After returning to Idle, reopening with url1 triggers a fresh browser open.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(make_updates(None), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("settings-agy-login-strip").is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(
+                make_updates(Some(PlaneLoginFlowState::AwaitingCode {
+                    auth_url: url1.clone(),
+                    message: "Paste the authorization code or callback URL from your browser."
+                        .into(),
+                })),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.login_url_open_history.len()),
+            3,
+            "returning to Idle must reset auth_url dedup so a fresh login opens the browser again"
+        );
+    }
+
+    fn captured_label<'a>(cap: &'a SettingsBoundsCapture, key: &str) -> Option<&'a str> {
+        cap.labels
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[gpui::test]
+    async fn settings_plane_auth_transition_renders_switch_account_in_both_header_and_drawer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{
+            CoreInstanceId, EventEnvelope, FrontendEvent, PlaneAuthState, PlaneModelOptionDto,
+            PROTOCOL_VERSION,
+        };
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let fake_agy_path =
+            skarn_fs::display_path(
+                &dir.path()
+                    .join(if cfg!(windows) { "agy.exe" } else { "agy" }),
+            );
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(960.0), px(720.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let b = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        b.update(cx, |b, cx| {
+                            b.open_settings(SettingsTab::Providers, cx);
+                            b.set_cached_planes_for_test(
+                                vec![
+                                    PlaneDescriptor::native_skarn(),
+                                    PlaneDescriptor {
+                                        id: PlaneId::antigravity_acp(),
+                                        kind: PlaneKind::AntigravityAcp,
+                                        display_name: "Antigravity".into(),
+                                        capabilities: skarn_protocol::PlaneCapabilities::default(),
+                                        available: true,
+                                        resolved_path: Some(fake_agy_path.clone()),
+                                        auth_state: PlaneAuthState::AuthRequired,
+                                        models: Vec::new(),
+                                        account_label: None,
+                                        slash_commands: Vec::new(),
+                                    },
+                                ],
+                                cx,
+                            );
+                            let mut installs = BTreeMap::new();
+                            installs.insert(
+                                PlaneId::antigravity_acp(),
+                                PlaneInstallState::Installed {
+                                    resolved_path: fake_agy_path,
+                                },
+                            );
+                            b.set_plane_installs_for_test(installs, cx);
+                        });
+                        cx.new(|cx| SettingsModalView::new(b, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open settings auth transition window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let modal = window.root(&mut vcx).expect("modal root");
+        let bridge = modal.read_with(&vcx, |m, _| m.bridge.clone());
+
+        // Initially collapsed AuthRequired: amber "Sign-in required" + "Sign in" button.
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let cap = modal.read_with(&vcx, |m, _| m.bounds_snapshot());
+        assert_eq!(
+            captured_label(&cap, "settings-plane-badge-antigravity_acp"),
+            Some("Sign-in required")
+        );
+        assert_eq!(
+            captured_label(&cap, "settings-plane-login-antigravity_acp"),
+            Some("Sign in")
+        );
+        assert!(captured_label(&cap, "settings-plane-account-antigravity_acp").is_none());
+
+        // Emit real PlaneUpdatesChanged transitioning Antigravity to Authenticated.
+        let mut updates = BTreeMap::new();
+        updates.insert(
+            PlaneId::antigravity_acp(),
+            PlaneUpdateInfoDto {
+                plane_id: PlaneId::antigravity_acp(),
+                installed_version: Some("1.6.5".into()),
+                latest_version: Some("1.6.5".into()),
+                state: PlaneUpdateState::UpToDate,
+                can_self_update: true,
+                manual_command: None,
+                message: None,
+                checked_at_epoch_secs: Some(60_000),
+                auth_state: PlaneAuthState::Authenticated,
+                available_models: vec![PlaneModelOptionDto {
+                    id: "gemini-4-helium-high".into(),
+                    display_name: "Gemini 4 Helium".into(),
+                    description: None,
+                    base_id: Some("gemini-4-helium".into()),
+                    effort: Some("high".into()),
+                }],
+                account_label: Some("user@example.com (Google OAuth)".into()),
+                slash_commands: Vec::new(),
+                models_refreshing: false,
+                last_refresh_status: Some("Loaded 1 models".into()),
+                login_flow: Some(PlaneLoginFlowState::Idle),
+            },
+        );
+        bridge.update(&mut vcx, |b, cx| {
+            let changed = b.apply_runtime_events(
+                vec![RuntimeEvent::Protocol {
+                    envelope: EventEnvelope {
+                        protocol_version: PROTOCOL_VERSION,
+                        workspace_id: None,
+                        core_instance_id: CoreInstanceId::new("core_settings_auth_test").unwrap(),
+                        sequence: 1,
+                        request_id: None,
+                        session_id: None,
+                        payload: FrontendEvent::PlaneUpdatesChanged { updates },
+                    },
+                }],
+                cx,
+            );
+            if changed {
+                cx.notify();
+            }
+        });
+
+        // Collapsed card must now show "Ready", "Switch account", and muted account_label.
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let cap_collapsed = modal.read_with(&vcx, |m, _| m.bounds_snapshot());
+        assert_eq!(
+            captured_label(&cap_collapsed, "settings-plane-badge-antigravity_acp"),
+            Some("Ready")
+        );
+        assert_eq!(
+            captured_label(&cap_collapsed, "settings-plane-login-antigravity_acp"),
+            Some("Switch account")
+        );
+        assert_eq!(
+            captured_label(&cap_collapsed, "settings-plane-account-antigravity_acp"),
+            Some("user@example.com (Google OAuth)")
+        );
+        assert!(vcx
+            .debug_bounds("settings-plane-login-antigravity_acp")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("settings-plane-account-antigravity_acp")
+            .is_some());
+
+        // Expanding ACCOUNT & MODELS must also render "Switch account" (never "Sign in" or "Sign in / Re-auth").
+        modal.update(&mut vcx, |m, cx| {
+            m.expanded_planes.insert(PlaneId::antigravity_acp());
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let cap_expanded = modal.read_with(&vcx, |m, _| m.bounds_snapshot());
+        assert_eq!(
+            captured_label(&cap_expanded, "settings-plane-login-antigravity_acp"),
+            Some("Switch account")
+        );
+        assert_eq!(
+            captured_label(&cap_expanded, "settings-plane-reauth-antigravity_acp"),
+            Some("Switch account")
+        );
+        assert!(cap_expanded
+            .labels
+            .iter()
+            .filter(|(k, _)| k.contains("antigravity_acp"))
+            .all(|(_, v)| v != "Sign in" && v != "Sign in / Re-auth"));
+        assert_eq!(
+            captured_label(&cap_expanded, "settings-plane-account-antigravity_acp"),
+            Some("user@example.com (Google OAuth)")
+        );
+        assert!(vcx
+            .debug_bounds("settings-plane-reauth-antigravity_acp")
+            .is_some());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "Authenticated plane card and drawer must keep 0 idle animations"
+        );
+        // Fresh AuthRequired -> Authenticated transition shows "Loaded 1 models" transiently
+        // and auto-clears after PLANE_REFRESH_SUCCESS_TTL.
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| {
+                b.plane_refresh_status(&PlaneId::antigravity_acp())
+                    .map(str::to_owned)
+            }),
+            Some("Loaded 1 models".into())
+        );
+        assert!(vcx
+            .debug_bounds("settings-plane-refresh-status-antigravity_acp")
+            .is_some());
+        vcx.background_executor
+            .advance_clock(crate::runtime_bridge::PLANE_REFRESH_SUCCESS_TTL);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(bridge.read_with(&vcx, |b, _| {
+            b.plane_refresh_status(&PlaneId::antigravity_acp())
+                .is_none()
+        }));
+        assert!(vcx
+            .debug_bounds("settings-plane-refresh-status-antigravity_acp")
+            .is_none());
+    }
+
+    #[gpui::test]
+    async fn settings_plane_not_installed_and_auth_required_labels(cx: &mut gpui::TestAppContext) {
+        use skarn_protocol::PlaneAuthState;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let fake_agy_path =
+            skarn_fs::display_path(
+                &dir.path()
+                    .join(if cfg!(windows) { "agy.exe" } else { "agy" }),
+            );
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(960.0), px(720.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let b = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        b.update(cx, |b, cx| {
+                            b.open_settings(SettingsTab::Providers, cx);
+                            b.set_cached_planes_for_test(
+                                vec![
+                                    PlaneDescriptor::native_skarn(),
+                                    PlaneDescriptor {
+                                        id: PlaneId::codex_app_server(),
+                                        kind: PlaneKind::CodexAppServer,
+                                        display_name: "Codex".into(),
+                                        capabilities: skarn_protocol::PlaneCapabilities::default(),
+                                        available: false,
+                                        resolved_path: None,
+                                        auth_state: PlaneAuthState::NotInstalled,
+                                        models: Vec::new(),
+                                        account_label: None,
+                                        slash_commands: Vec::new(),
+                                    },
+                                    PlaneDescriptor {
+                                        id: PlaneId::antigravity_acp(),
+                                        kind: PlaneKind::AntigravityAcp,
+                                        display_name: "Antigravity".into(),
+                                        capabilities: skarn_protocol::PlaneCapabilities::default(),
+                                        available: true,
+                                        resolved_path: Some(fake_agy_path),
+                                        auth_state: PlaneAuthState::AuthRequired,
+                                        models: Vec::new(),
+                                        account_label: None,
+                                        slash_commands: Vec::new(),
+                                    },
+                                ],
+                                cx,
+                            );
+                        });
+                        cx.new(|cx| {
+                            let mut view = SettingsModalView::new(b, cx);
+                            view.expanded_planes.insert(PlaneId::antigravity_acp());
+                            view
+                        })
+                    },
+                )
+            })
+            .await
+            .expect("open settings labels window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let modal = window.root(&mut vcx).expect("modal root");
+        let bridge = modal.read_with(&vcx, |m, _| m.bridge.clone());
+        let theme = bridge.read_with(&vcx, |b, _| b.theme());
+
+        // Check badge tones directly against theme amber / muted tokens.
+        let (codex_merged, agy_merged) = bridge.read_with(&vcx, |b, _| {
+            (
+                b.merged_plane(&PlaneId::codex_app_server())
+                    .expect("codex merged"),
+                b.merged_plane(&PlaneId::antigravity_acp())
+                    .expect("agy merged"),
+            )
+        });
+        assert_eq!(
+            plane_status_badge(
+                &codex_merged,
+                false,
+                false,
+                &PlaneLoginFlowState::Idle,
+                theme
+            ),
+            ("Not installed", theme.surface_3, theme.ink_muted)
+        );
+        assert_eq!(
+            plane_status_badge(&agy_merged, false, false, &PlaneLoginFlowState::Idle, theme),
+            ("Sign-in required", theme.warn_well, theme.warn)
+        );
+
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let cap = modal.read_with(&vcx, |m, _| m.bounds_snapshot());
+
+        // NotInstalled -> "Install" + "Configure" + "Not installed" badge, no login/reauth.
+        assert_eq!(
+            captured_label(&cap, "settings-plane-badge-codex_app_server"),
+            Some("Not installed")
+        );
+        assert_eq!(
+            captured_label(&cap, "settings-plane-install-codex_app_server"),
+            Some("Install")
+        );
+        assert_eq!(
+            captured_label(&cap, "settings-plane-toggle-codex_app_server"),
+            Some("Configure")
+        );
+        assert!(vcx
+            .debug_bounds("settings-plane-install-codex_app_server")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("settings-plane-login-codex_app_server")
+            .is_none());
+
+        // Installed + AuthRequired -> amber "Sign-in required" + "Sign in" in BOTH header and drawer.
+        assert_eq!(
+            captured_label(&cap, "settings-plane-badge-antigravity_acp"),
+            Some("Sign-in required")
+        );
+        assert_eq!(
+            captured_label(&cap, "settings-plane-login-antigravity_acp"),
+            Some("Sign in")
+        );
+        assert_eq!(
+            captured_label(&cap, "settings-plane-reauth-antigravity_acp"),
+            Some("Sign in")
+        );
+        assert!(cap
+            .labels
+            .iter()
+            .all(|(_, v)| v != "Sign in / Re-auth" && v != "Auth required"));
+        assert!(vcx
+            .debug_bounds("settings-plane-badge-antigravity_acp")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("settings-plane-login-antigravity_acp")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("settings-plane-reauth-antigravity_acp")
+            .is_some());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "NotInstalled and AuthRequired cards must keep 0 idle animations"
+        );
+    }
+
+    #[gpui::test]
+    async fn settings_workspace_startup_mode_segmented_control_persists(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_path.clone(),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(960.0), px(720.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let b = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        b.update(cx, |b, cx| {
+                            b.open_settings(SettingsTab::Workspace, cx);
+                        });
+                        cx.new(|cx| SettingsModalView::new(b, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open settings workspace window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let modal = window.root(&mut vcx).expect("modal root");
+        let bridge = modal.read_with(&vcx, |m, _| m.bridge.clone());
+
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let cap = modal.read_with(&vcx, |m, _| m.bounds_snapshot());
+        assert_eq!(
+            captured_label(&cap, "workspace.startup.agents"),
+            Some("Agent only")
+        );
+        assert_eq!(
+            captured_label(&cap, "workspace.startup.editor"),
+            Some("Editor only")
+        );
+        assert_eq!(captured_label(&cap, "workspace.startup.both"), Some("Both"));
+        assert!(vcx.debug_bounds("startup-mode-agents").is_some());
+        assert!(vcx.debug_bounds("startup-mode-editor").is_some());
+        assert!(vcx.debug_bounds("startup-mode-both").is_some());
+
+        for (surface, expected_mode) in [
+            (
+                StartupSurface::Agents,
+                skarn_protocol::StartupMode::AgentsStandalone,
+            ),
+            (
+                StartupSurface::Editor,
+                skarn_protocol::StartupMode::EditorOnly,
+            ),
+            (StartupSurface::Both, skarn_protocol::StartupMode::Both),
+        ] {
+            bridge.update(&mut vcx, |b, cx| {
+                b.set_startup_surface(surface, cx);
+            });
+            vcx.run_until_parked();
+            assert_eq!(
+                bridge.read_with(&vcx, |b, _| b.preferred_startup_surface()),
+                surface
+            );
+            let persisted =
+                skarn_settings::Settings::load_from(&settings_path).expect("reload settings");
+            assert_eq!(persisted.startup_mode, expected_mode);
+        }
+
+        // Re-check fresh boot honors saved StartupMode::EditorOnly with closed inline dock.
+        let reloaded_rt = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_path,
+        ));
+        reloaded_rt
+            .dispatch(skarn_protocol::RequestEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                request_id: skarn_protocol::RequestId::new("req-editor-only").unwrap(),
+                core_instance_id: Some(reloaded_rt.core_instance_id()),
+                workspace_id: None,
+                session_id: None,
+                payload: skarn_protocol::FrontendCommand::SetStartupMode {
+                    mode: skarn_protocol::StartupMode::EditorOnly,
+                },
+            })
+            .expect("persist EditorOnly");
+        let fresh_bridge =
+            vcx.update(|_, cx| cx.new(|cx| RuntimeBridge::with_runtime(reloaded_rt, false, cx)));
+        assert_eq!(
+            fresh_bridge.read_with(&vcx, |b, _| b.preferred_startup_surface()),
+            StartupSurface::Editor
+        );
+        assert!(
+            !fresh_bridge.read_with(&vcx, |b, _| b.editor_right_dock_open),
+            "EditorOnly startup mode must open Editor window without the inline Agent dock"
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "Workspace startup mode segmented control must keep 0 idle animations"
         );
     }
 }

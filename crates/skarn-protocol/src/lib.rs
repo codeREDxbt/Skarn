@@ -217,6 +217,16 @@ pub struct PlaneModelOptionDto {
     pub effort: Option<String>,
 }
 
+/// Shell-safe slash command advertised by an external execution plane (e.g. ACP `available_commands_update`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlaneSlashCommand {
+    /// Plain command name without leading `/` (e.g. `"swarm"`).
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hint: Option<String>,
+}
+
 /// Shell-safe description of a registered execution plane.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlaneDescriptor {
@@ -238,6 +248,9 @@ pub struct PlaneDescriptor {
     /// Live models discovered from the plane CLI or ACP `availableModels`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<PlaneModelOptionDto>,
+    /// Live slash commands advertised by the plane (e.g. ACP `available_commands_update`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slash_commands: Vec<PlaneSlashCommand>,
     /// Safe, non-secret display identity of the signed-in account (email, org/tier, or auth mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
@@ -254,6 +267,7 @@ impl PlaneDescriptor {
             resolved_path: None,
             auth_state: PlaneAuthState::Authenticated,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         }
     }
@@ -445,6 +459,9 @@ pub struct PlaneUpdateInfoDto {
     pub auth_state: PlaneAuthState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_models: Vec<PlaneModelOptionDto>,
+    /// Live slash commands advertised by the plane (e.g. ACP `available_commands_update`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slash_commands: Vec<PlaneSlashCommand>,
     /// Safe, non-secret display identity of the signed-in account (email, org/tier, or auth mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
@@ -454,6 +471,30 @@ pub struct PlaneUpdateInfoDto {
     /// Honest outcome of the latest model refresh (`"Loaded 8 models"`, `"Model refresh timed out after 20s"`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_status: Option<String>,
+    /// Active interactive in-app sign-in flow state, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_flow: Option<PlaneLoginFlowState>,
+}
+
+/// Lifecycle state of an interactive in-app sign-in flow for an external execution plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PlaneLoginFlowState {
+    #[default]
+    Idle,
+    Starting {
+        message: String,
+    },
+    AwaitingCode {
+        auth_url: String,
+        message: String,
+    },
+    Verifying {
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 /// Lifecycle state of an explicit user-triggered one-click CLI install or uninstall for an external plane.
@@ -1053,10 +1094,17 @@ pub struct SettingsPatchDto {
     /// Optional per-plane CLI binary path overrides (`Some` replaces all 4 slots).
     #[serde(default)]
     pub plane_binaries: Option<PlaneBinaryOverridesDto>,
+    /// Optional boot startup mode (`agents_standalone`, `editor_only`, `editor_split`, `both`, `restore_last`).
+    #[serde(default)]
+    pub startup_mode: Option<StartupMode>,
     /// Optional custom root folder for one-click Coding Plane CLI installs.
     /// `Some("")` clears back to Skarn's default `<app_data>/tools`.
     #[serde(default)]
     pub plane_install_root: Option<String>,
+    /// Optional persisted last-selected ready execution plane id.
+    /// `Some("")` clears back to `None` (`native_skarn`); `None` leaves untouched.
+    #[serde(default)]
+    pub last_execution_plane: Option<String>,
 }
 
 /// Default history page size for `GitLog` when the caller omits `limit`.
@@ -1070,9 +1118,13 @@ fn default_git_log_limit() -> u32 {
 pub enum StartupMode {
     /// Boot directly into the Standalone Agents Window without spawning the Code Editor.
     AgentsStandalone,
-    /// Boot into the Code Editor.
+    /// Boot into the Code Editor without the inline Agent dock.
+    EditorOnly,
+    /// Boot into the Code Editor (existing default).
     #[default]
     EditorSplit,
+    /// Open both Agents and Editor peer windows together.
+    Both,
     /// Reopen whichever surface (`editor` or `agents`) was last focused.
     RestoreLast,
 }
@@ -1188,6 +1240,16 @@ pub enum FrontendCommand {
         session_id: SessionId,
         message_id: MessageId,
     },
+    /// Rewind a session to the named user message (dropping that message and
+    /// everything after it from the conversation while leaving files on disk
+    /// untouched) and immediately re-send the edited prompt.
+    EditMessage {
+        session_id: SessionId,
+        message_id: MessageId,
+        content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentDto>,
+    },
     SwitchSession {
         session_id: SessionId,
     },
@@ -1203,12 +1265,19 @@ pub enum FrontendCommand {
         force_worktree: bool,
     },
     NewSession,
-    /// Opt-in session creation supporting Git worktree isolation (defaults to `Direct`).
+    /// Opt-in session creation supporting Git worktree isolation (defaults to `Direct`)
+    /// and optional explicit execution plane, model, and reasoning effort for turn 1.
     CreateSession {
         #[serde(default)]
         isolation: WorkspaceIsolation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane_id: Option<PlaneId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
     },
     /// Safely remove a session's Skarn-managed Git worktree (returns
     /// `dirty_worktree` when dirty and `force == false`).
@@ -1502,6 +1571,13 @@ pub enum FrontendCommand {
         target_dir: Option<String>,
     },
     LoginPlaneCli {
+        plane_id: PlaneId,
+    },
+    SubmitPlaneLoginCode {
+        plane_id: PlaneId,
+        code: String,
+    },
+    CancelPlaneLogin {
         plane_id: PlaneId,
     },
     UninstallPlaneCli {
@@ -2338,6 +2414,9 @@ pub struct SettingsViewDto {
     /// Stage 4: secret-free keyring presence flags for BYOK decision providers.
     #[serde(default)]
     pub jev_key_configured: bool,
+    /// Boot startup mode (`editor_split` default for backward compatibility).
+    #[serde(default)]
+    pub startup_mode: StartupMode,
     #[serde(default)]
     pub gemini_key_configured: bool,
     #[serde(default)]
@@ -2359,6 +2438,10 @@ pub struct SettingsViewDto {
     /// displays the real path when `plane_install_root` is unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_plane_install_root: Option<String>,
+    /// Last-selected ready execution plane id persisted in `settings.json`
+    /// (`None` = default to `native_skarn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_execution_plane: Option<String>,
 }
 /// Phase Z2 serde defaults (§5.1 / §4.2): every field is defaulted so a
 /// partial or pre-Z2 `LayoutDto` JSON deserializes — the values are §1.1's
@@ -4451,6 +4534,8 @@ mod tests {
                 plane_binaries: PlaneBinaryOverridesDto::default(),
                 plane_install_root: None,
                 default_plane_install_root: None,
+                last_execution_plane: None,
+                startup_mode: StartupMode::EditorSplit,
             },
             // §1.1: the Z1 stub values (280/220, agent dock open) were
             // diagnostic placeholders — Z2's fixture carries the table's
@@ -5091,6 +5176,16 @@ mod tests {
             })
             .unwrap(),
             r#"{"type":"stop_chat","payload":{"request_id":"request-1"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&FrontendCommand::EditMessage {
+                session_id: sid("session-1"),
+                message_id: MessageId::new("msg-2").unwrap(),
+                content: "edited prompt".into(),
+                attachments: vec![],
+            })
+            .unwrap(),
+            r#"{"type":"edit_message","payload":{"session_id":"session-1","message_id":"msg-2","content":"edited prompt"}}"#
         );
         assert_eq!(
             serde_json::to_string(&FrontendCommand::SendAgent {
@@ -6839,12 +6934,22 @@ mod tests {
         assert_eq!(StartupMode::default(), StartupMode::EditorSplit);
         for (mode, wire) in [
             (StartupMode::AgentsStandalone, r#""agents_standalone""#),
+            (StartupMode::EditorOnly, r#""editor_only""#),
             (StartupMode::EditorSplit, r#""editor_split""#),
+            (StartupMode::Both, r#""both""#),
             (StartupMode::RestoreLast, r#""restore_last""#),
         ] {
             assert_eq!(serde_json::to_string(&mode).unwrap(), wire);
             assert_eq!(serde_json::from_str::<StartupMode>(wire).unwrap(), mode);
         }
+
+        let legacy_view: SettingsViewDto =
+            serde_json::from_str(r#"{"reduced_motion":false,"theme":"skarn-dark"}"#)
+                .expect("legacy SettingsViewDto without startup_mode parses");
+        assert_eq!(legacy_view.startup_mode, StartupMode::EditorSplit);
+        let patch_both: SettingsPatchDto =
+            serde_json::from_str(r#"{"startup_mode":"both"}"#).expect("startup_mode patch parses");
+        assert_eq!(patch_both.startup_mode, Some(StartupMode::Both));
 
         let open_editor = FrontendCommand::OpenEditorWindow {
             project_path: Some("E:/repo".into()),
@@ -7199,9 +7304,11 @@ mod tests {
                 base_id: Some("gemini-4-hydrogen".into()),
                 effort: Some("high".into()),
             }],
+            slash_commands: Vec::new(),
             account_label: Some("alice@example.com (Google OAuth)".into()),
             models_refreshing: false,
             last_refresh_status: Some("Loaded 1 model".into()),
+            login_flow: None,
         };
         let info_json = serde_json::to_string(&info).unwrap();
         assert!(info_json.contains("update_available"));
@@ -7348,5 +7455,213 @@ mod tests {
         val.as_object_mut().unwrap().remove("plane_installs");
         let decoded: BootstrapState = serde_json::from_value(val).unwrap();
         assert!(decoded.plane_installs.is_empty());
+    }
+
+    #[test]
+    fn plane_login_flow_state_and_commands_round_trip_and_backward_compat() {
+        for state in [
+            PlaneLoginFlowState::Idle,
+            PlaneLoginFlowState::Starting {
+                message: "Starting Antigravity sign-in…".into(),
+            },
+            PlaneLoginFlowState::AwaitingCode {
+                auth_url: "https://example.invalid/oauth".into(),
+                message: "Paste authorization code or redirect URL".into(),
+            },
+            PlaneLoginFlowState::Verifying {
+                message: "Completing sign-in & loading models…".into(),
+            },
+            PlaneLoginFlowState::Failed {
+                message: "Sign-in failed".into(),
+            },
+        ] {
+            let encoded = serde_json::to_string(&state).unwrap();
+            assert_eq!(
+                serde_json::from_str::<PlaneLoginFlowState>(&encoded).unwrap(),
+                state
+            );
+        }
+        assert_eq!(PlaneLoginFlowState::default(), PlaneLoginFlowState::Idle);
+        assert_eq!(
+            serde_json::to_string(&PlaneLoginFlowState::Idle).unwrap(),
+            r#"{"state":"idle"}"#
+        );
+
+        let info_with_flow = PlaneUpdateInfoDto {
+            plane_id: PlaneId::antigravity_acp(),
+            installed_version: Some("1.6.3".into()),
+            latest_version: None,
+            state: PlaneUpdateState::UpToDate,
+            can_self_update: false,
+            manual_command: None,
+            message: None,
+            checked_at_epoch_secs: None,
+            auth_state: PlaneAuthState::AuthRequired,
+            available_models: Vec::new(),
+            slash_commands: Vec::new(),
+            account_label: None,
+            models_refreshing: false,
+            last_refresh_status: None,
+            login_flow: Some(PlaneLoginFlowState::AwaitingCode {
+                auth_url: "https://example.invalid/oauth".into(),
+                message: "Paste code".into(),
+            }),
+        };
+        let encoded_with = serde_json::to_value(&info_with_flow).unwrap();
+        assert!(encoded_with.get("login_flow").is_some());
+        assert_eq!(
+            serde_json::from_value::<PlaneUpdateInfoDto>(encoded_with.clone()).unwrap(),
+            info_with_flow
+        );
+
+        // Backward compat: omitting `login_flow` deserializes cleanly to `None`,
+        // and `None` is omitted on serialization.
+        let mut legacy = encoded_with;
+        legacy.as_object_mut().unwrap().remove("login_flow");
+        let decoded_legacy: PlaneUpdateInfoDto = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded_legacy.login_flow, None);
+        let reencoded_legacy = serde_json::to_value(&decoded_legacy).unwrap();
+        assert!(reencoded_legacy.get("login_flow").is_none());
+
+        let submit_cmd = FrontendCommand::SubmitPlaneLoginCode {
+            plane_id: PlaneId::antigravity_acp(),
+            code: "test-auth-code-placeholder".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&serde_json::to_string(&submit_cmd).unwrap())
+                .unwrap(),
+            submit_cmd
+        );
+
+        let cancel_cmd = FrontendCommand::CancelPlaneLogin {
+            plane_id: PlaneId::antigravity_acp(),
+        };
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&serde_json::to_string(&cancel_cmd).unwrap())
+                .unwrap(),
+            cancel_cmd
+        );
+    }
+
+    #[test]
+    fn last_execution_plane_and_create_session_options_backward_compat() {
+        let legacy_create: FrontendCommand =
+            serde_json::from_str(r#"{"type":"create_session","payload":{"isolation":"direct"}}"#)
+                .expect("legacy create_session");
+        assert_eq!(
+            legacy_create,
+            FrontendCommand::CreateSession {
+                isolation: WorkspaceIsolation::Direct,
+                base_ref: None,
+                plane_id: None,
+                model_id: None,
+                reasoning_effort: None,
+            }
+        );
+
+        let full_create = FrontendCommand::CreateSession {
+            isolation: WorkspaceIsolation::Worktree,
+            base_ref: Some("main".into()),
+            plane_id: Some(PlaneId::antigravity_acp()),
+            model_id: Some("gemini-4-hydrogen-high".into()),
+            reasoning_effort: Some("high".into()),
+        };
+        let encoded_create = serde_json::to_string(&full_create).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&encoded_create).unwrap(),
+            full_create
+        );
+
+        let empty_patch: SettingsPatchDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty_patch.last_execution_plane, None);
+
+        let patch = SettingsPatchDto {
+            last_execution_plane: Some("antigravity_acp".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::from_str::<SettingsPatchDto>(&serde_json::to_string(&patch).unwrap())
+                .unwrap(),
+            patch
+        );
+
+        let mut view = sample().settings;
+        view.last_execution_plane = None;
+        let view_json = serde_json::to_value(&view).unwrap();
+        assert!(view_json.get("last_execution_plane").is_none());
+        let decoded_view: SettingsViewDto = serde_json::from_value(view_json).unwrap();
+        assert_eq!(decoded_view.last_execution_plane, None);
+    }
+
+    #[test]
+    fn plane_slash_command_serde_round_trip_and_backward_compat() {
+        let cmd = PlaneSlashCommand {
+            name: "swarm".into(),
+            description: "Run parallel agents on a task.".into(),
+            input_hint: Some("<goal>".into()),
+        };
+        let encoded = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PlaneSlashCommand>(encoded).unwrap(),
+            cmd
+        );
+
+        let no_hint = PlaneSlashCommand {
+            name: "boost".into(),
+            description: "Invoke multi-agent orchestrator.".into(),
+            input_hint: None,
+        };
+        let no_hint_val = serde_json::to_value(&no_hint).unwrap();
+        assert!(no_hint_val.get("input_hint").is_none());
+        assert_eq!(
+            serde_json::from_value::<PlaneSlashCommand>(no_hint_val).unwrap(),
+            no_hint
+        );
+
+        let mut desc = PlaneDescriptor::native_skarn();
+        desc.slash_commands = vec![cmd.clone()];
+        let desc_json = serde_json::to_value(&desc).unwrap();
+        assert!(desc_json.get("slash_commands").is_some());
+        let mut legacy_desc = desc_json;
+        legacy_desc
+            .as_object_mut()
+            .unwrap()
+            .remove("slash_commands");
+        let decoded_desc: PlaneDescriptor = serde_json::from_value(legacy_desc).unwrap();
+        assert!(decoded_desc.slash_commands.is_empty());
+
+        let update = PlaneUpdateInfoDto {
+            plane_id: PlaneId::antigravity_acp(),
+            installed_version: Some("1.6.5".into()),
+            latest_version: None,
+            state: PlaneUpdateState::UpToDate,
+            can_self_update: false,
+            manual_command: None,
+            message: None,
+            checked_at_epoch_secs: None,
+            auth_state: PlaneAuthState::Authenticated,
+            available_models: Vec::new(),
+            slash_commands: vec![cmd],
+            account_label: None,
+            models_refreshing: false,
+            last_refresh_status: None,
+            login_flow: None,
+        };
+        let mut update_json = serde_json::to_value(&update).unwrap();
+        assert!(update_json.get("slash_commands").is_some());
+        assert_eq!(
+            serde_json::from_value::<PlaneUpdateInfoDto>(update_json.clone()).unwrap(),
+            update
+        );
+        update_json
+            .as_object_mut()
+            .unwrap()
+            .remove("slash_commands");
+        let decoded_update: PlaneUpdateInfoDto = serde_json::from_value(update_json).unwrap();
+        assert!(decoded_update.slash_commands.is_empty());
+        assert!(serde_json::to_value(&decoded_update)
+            .unwrap()
+            .get("slash_commands")
+            .is_none());
     }
 }

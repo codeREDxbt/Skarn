@@ -1101,26 +1101,61 @@ impl StartupSurface {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Agents => "Agents",
-            Self::Editor => "Editor",
+            Self::Agents => "Agent only",
+            Self::Editor => "Editor only",
             Self::Both => "Both",
         }
     }
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Agents => "Standalone Agents only",
-            Self::Editor => "Code Editor + inline Agent dock",
-            Self::Both => "Open both peer windows together",
+            Self::Agents => "Standalone Agents chat without spawning the Code Editor",
+            Self::Editor => "Code Editor workspace without the inline Agent dock",
+            Self::Both => "Open both Agents and Editor peer windows together",
         }
     }
 
     pub fn from_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "agents" | "agents_standalone" => Some(Self::Agents),
-            "editor" | "editor_split" => Some(Self::Editor),
+            "agents" | "agent_only" | "agents_standalone" => Some(Self::Agents),
+            "editor" | "editor_only" | "editor_split" => Some(Self::Editor),
             "both" => Some(Self::Both),
             _ => None,
+        }
+    }
+
+    pub const fn to_startup_mode(self) -> StartupMode {
+        match self {
+            Self::Agents => StartupMode::AgentsStandalone,
+            Self::Editor => StartupMode::EditorOnly,
+            Self::Both => StartupMode::Both,
+        }
+    }
+
+    pub fn from_startup_mode(mode: StartupMode, last_active_surface: &str) -> Self {
+        match mode {
+            StartupMode::AgentsStandalone => Self::Agents,
+            StartupMode::EditorOnly | StartupMode::EditorSplit => Self::Editor,
+            StartupMode::Both => Self::Both,
+            StartupMode::RestoreLast => match AppSurface::from_persisted(last_active_surface) {
+                AppSurface::Editor => Self::Editor,
+                AppSurface::Agents => Self::Agents,
+            },
+        }
+    }
+
+    /// Resolve initial `editor_right_dock_open` for app boot. Explicit
+    /// `StartupMode::EditorOnly` starts with the inline Agent dock closed so
+    /// the editor workspace opens clean while staying manually toggleable.
+    pub const fn resolve_initial_editor_right_dock_open(
+        surface: Self,
+        mode: StartupMode,
+        saved_editor_right_dock_open: bool,
+    ) -> bool {
+        if matches!((surface, mode), (Self::Editor, StartupMode::EditorOnly)) {
+            false
+        } else {
+            saved_editor_right_dock_open
         }
     }
 
@@ -1176,6 +1211,22 @@ fn default_true() -> bool {
 
 /// Coalescing window for high-frequency token streaming deltas (~60 Hz pacing).
 pub const STREAM_COALESCE_MS: u64 = 16;
+
+/// Duration a transient `"Loaded N model(s)"` success notice stays visible
+/// after explicit manual refresh or fresh sign-in before auto-clearing.
+pub const PLANE_REFRESH_SUCCESS_TTL: Duration = Duration::from_millis(3500);
+
+/// Stale threshold (seconds) for cached active quota snapshots; matches
+/// `skarn_runtime::plane_usage::USAGE_CACHE_TTL` (60s).
+pub const PLANE_USAGE_STALE_AFTER_SECS: i64 =
+    skarn_runtime::plane_usage::USAGE_CACHE_TTL.as_secs() as i64;
+
+/// Returns `true` for transient model-load success notices (`"Loaded 1 model"`,
+/// `"Loaded 8 models"`, etc.). Errors, warnings, and `"Refreshing…"` return `false`.
+pub fn is_transient_model_load_status(status: &str) -> bool {
+    let lower = status.trim().to_ascii_lowercase();
+    lower.starts_with("loaded ") && lower.contains("model")
+}
 
 fn default_inspector_width_px() -> f32 {
     INSPECTOR_DEFAULT_WIDTH_PX
@@ -2935,6 +2986,14 @@ pub fn format_reply_quote_block(full_text: &str) -> String {
     out.trim_end().to_string()
 }
 
+/// Target sent user message loaded into the composer for rewind-and-resend editing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComposerEditTarget {
+    pub session_id: SessionId,
+    pub message_id: skarn_protocol::MessageId,
+    pub original_text: String,
+}
+
 /// Quoted assistant response attached above the composer textarea while drafting a reply.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComposerReplyTarget {
@@ -3399,6 +3458,13 @@ pub struct RuntimeBridge {
     pub is_provider_connecting: bool,
     pub provider_feedback: Option<Result<String, String>>,
     pub selected_model_id: Option<String>,
+    /// Draft execution plane selected while `active_session_id == None` (empty welcome screen).
+    /// Always validated against live merged plane readiness on read.
+    pub draft_plane_id: Option<skarn_protocol::PlaneId>,
+    /// Draft model id selected while `active_session_id == None`.
+    pub draft_model_id: Option<String>,
+    /// Draft reasoning effort selected while `active_session_id == None`.
+    pub draft_reasoning_effort: Option<String>,
     pub permission_mode: AgentModeDto,
     pub work_mode: ComposerWorkMode,
     pub approved_plan_ids: HashSet<String>,
@@ -3422,8 +3488,18 @@ pub struct RuntimeBridge {
     pub plane_updates_checking: bool,
     pub plane_installs: BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneInstallState>,
     pub plane_login_pending: HashSet<skarn_protocol::PlaneId>,
+    /// Tracks the last auto-opened OAuth URL per plane across all windows so
+    /// re-renders and dual `SettingsModalView` instances never open duplicate tabs.
+    pub opened_plane_login_urls: BTreeMap<skarn_protocol::PlaneId, String>,
+    #[cfg(test)]
+    pub(crate) login_url_open_history: Vec<String>,
     pub plane_models_refreshing: HashSet<skarn_protocol::PlaneId>,
     pub plane_refresh_status: BTreeMap<skarn_protocol::PlaneId, String>,
+    manual_model_refresh_pending: HashSet<skarn_protocol::PlaneId>,
+    plane_awaiting_first_auth_notice: HashSet<skarn_protocol::PlaneId>,
+    plane_refresh_notice_gen: BTreeMap<skarn_protocol::PlaneId, u64>,
+    next_plane_refresh_notice_gen: u64,
+    plane_refresh_notice_tasks: BTreeMap<skarn_protocol::PlaneId, Task<()>>,
     pub plane_redetecting: bool,
     pub plane_auth_required: HashSet<skarn_protocol::PlaneId>,
     pub git_op_in_flight: bool,
@@ -3507,6 +3583,8 @@ pub struct RuntimeBridge {
     pub live_browser_open: bool,
     pub pending_composer_context: Option<String>,
     pub reply_target: Option<ComposerReplyTarget>,
+    pub edit_target: Option<ComposerEditTarget>,
+    pending_edit_load: Option<ComposerEditTarget>,
     pub pending_composer_focus: bool,
     #[cfg(test)]
     pub(crate) dispatched_prompts: Vec<String>,
@@ -3538,6 +3616,54 @@ pub struct RuntimeBridge {
     _update_task: Task<()>,
     _turn_timer_task: Task<()>,
     _stream_flush_task: Task<()>,
+}
+
+/// Canonical merged view of an execution plane combining `cached_planes`,
+/// `plane_updates`, `plane_installs`, `plane_usage`, `plane_auth_required`,
+/// `plane_login_pending`, `plane_models_refreshing`, and `plane_refresh_status`.
+///
+/// Serves as the single source of truth across `composer.rs` and `settings_modal.rs`
+/// so auth state, account identity, models, availability, and versions never diverge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MergedPlaneView {
+    pub descriptor: skarn_protocol::PlaneDescriptor,
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_state: skarn_protocol::PlaneUpdateState,
+    pub can_self_update: bool,
+    pub manual_command: Option<String>,
+    pub update_message: Option<String>,
+    pub update_info: Option<skarn_protocol::PlaneUpdateInfoDto>,
+    pub install_state: Option<skarn_protocol::PlaneInstallState>,
+    pub login_flow: skarn_protocol::PlaneLoginFlowState,
+    pub login_pending: bool,
+    pub models_refreshing: bool,
+    pub refresh_status: Option<String>,
+}
+
+impl MergedPlaneView {
+    pub fn is_installed(&self) -> bool {
+        self.descriptor.available
+    }
+
+    pub fn is_auth_required(&self) -> bool {
+        self.descriptor.available
+            && self.descriptor.auth_state == skarn_protocol::PlaneAuthState::AuthRequired
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.descriptor.available
+            && self.descriptor.auth_state == skarn_protocol::PlaneAuthState::Authenticated
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.descriptor.available
+            && !matches!(
+                self.descriptor.auth_state,
+                skarn_protocol::PlaneAuthState::AuthRequired
+                    | skarn_protocol::PlaneAuthState::NotInstalled
+            )
+    }
 }
 
 impl RuntimeBridge {
@@ -3618,18 +3744,17 @@ impl RuntimeBridge {
         let theme_variant = ThemeVariant::from_settings_key(&bootstrap.settings.theme);
         let local_only = bootstrap.settings.local_only;
         let default_view_mode = TranscriptViewMode::from_key(&loaded_prefs.default_view_mode);
-        let startup_surface = StartupSurface::from_key(&loaded_prefs.startup_surface)
-            .unwrap_or_else(|| match runtime.startup_mode() {
-                StartupMode::EditorSplit => StartupSurface::Editor,
-                StartupMode::RestoreLast => {
-                    match AppSurface::from_persisted(&runtime.last_active_surface()) {
-                        AppSurface::Editor => StartupSurface::Editor,
-                        AppSurface::Agents => StartupSurface::Agents,
-                    }
-                }
-                StartupMode::AgentsStandalone => StartupSurface::Agents,
-            });
-        let editor_right_dock_open = loaded_prefs.editor_right_dock_open;
+        let startup_mode = runtime.startup_mode();
+        let startup_surface = match startup_mode {
+            StartupMode::EditorSplit => StartupSurface::from_key(&loaded_prefs.startup_surface)
+                .unwrap_or(StartupSurface::Editor),
+            other => StartupSurface::from_startup_mode(other, &runtime.last_active_surface()),
+        };
+        let editor_right_dock_open = StartupSurface::resolve_initial_editor_right_dock_open(
+            startup_surface,
+            startup_mode,
+            loaded_prefs.editor_right_dock_open,
+        );
         let sound_cues_enabled = loaded_prefs.sound_cues_enabled;
         let rich_composer_enabled = loaded_prefs.rich_composer;
         let auto_open_task_list = loaded_prefs.auto_open_task_list;
@@ -3848,7 +3973,7 @@ impl RuntimeBridge {
         let cached_planes = runtime.available_planes();
         let frame_telemetry = Arc::new(crate::ui::motion::FrameTelemetry::new());
         crate::perf::register_telemetry(&frame_telemetry);
-        Self {
+        let mut bridge = Self {
             runtime,
             gpui_prefs_path,
             bootstrap,
@@ -3873,6 +3998,9 @@ impl RuntimeBridge {
             is_provider_connecting: false,
             provider_feedback: None,
             selected_model_id,
+            draft_plane_id: None,
+            draft_model_id: None,
+            draft_reasoning_effort: None,
             permission_mode,
             work_mode: ComposerWorkMode::Build,
             approved_plan_ids: HashSet::new(),
@@ -3894,8 +4022,16 @@ impl RuntimeBridge {
             plane_updates_checking: false,
             plane_installs: initial_plane_installs,
             plane_login_pending: HashSet::new(),
+            opened_plane_login_urls: BTreeMap::new(),
+            #[cfg(test)]
+            login_url_open_history: Vec::new(),
             plane_models_refreshing: HashSet::new(),
             plane_refresh_status: BTreeMap::new(),
+            manual_model_refresh_pending: HashSet::new(),
+            plane_awaiting_first_auth_notice: HashSet::new(),
+            plane_refresh_notice_gen: BTreeMap::new(),
+            next_plane_refresh_notice_gen: 0,
+            plane_refresh_notice_tasks: BTreeMap::new(),
             plane_redetecting: false,
             plane_auth_required: HashSet::new(),
             git_op_in_flight: false,
@@ -3982,6 +4118,8 @@ impl RuntimeBridge {
             live_browser_open: false,
             pending_composer_context: None,
             reply_target: None,
+            edit_target: None,
+            pending_edit_load: None,
             pending_composer_focus: false,
             #[cfg(test)]
             dispatched_prompts: Vec::new(),
@@ -4007,7 +4145,14 @@ impl RuntimeBridge {
             _update_task: startup_update_task,
             _turn_timer_task: Task::ready(()),
             _stream_flush_task: Task::ready(()),
-        }
+        };
+        let initial_updates = bridge.plane_updates.clone();
+        bridge.apply_plane_updates_metadata(&initial_updates, Some(cx));
+        bridge.sync_cached_planes_from_updates();
+        bridge.draft_plane_id = bridge
+            .persisted_last_execution_plane_id()
+            .filter(|pid| bridge.merged_plane(pid).is_some_and(|m| m.is_ready()));
+        bridge
     }
 
     fn record_turn_event_timing(
@@ -4187,9 +4332,24 @@ impl RuntimeBridge {
                                         if done.error.as_ref().is_some_and(|e| {
                                             e.is_auth_error || e.code == "cli_auth_required"
                                         }) {
-                                            self.plane_auth_required.insert(pid);
+                                            self.plane_auth_required.insert(pid.clone());
+                                            if let Some(info) = self.plane_updates.get_mut(&pid) {
+                                                info.auth_state =
+                                                    skarn_protocol::PlaneAuthState::AuthRequired;
+                                                info.account_label = None;
+                                                info.available_models.clear();
+                                            }
+                                            self.sync_cached_planes_from_updates();
                                         } else if done.completed {
                                             self.plane_auth_required.remove(&pid);
+                                            if let Some(info) = self.plane_updates.get_mut(&pid) {
+                                                if info.auth_state
+                                                    == skarn_protocol::PlaneAuthState::AuthRequired
+                                                {
+                                                    info.auth_state = skarn_protocol::PlaneAuthState::Authenticated;
+                                                }
+                                            }
+                                            self.sync_cached_planes_from_updates();
                                         }
                                     }
                                 }
@@ -4334,18 +4494,29 @@ impl RuntimeBridge {
                             turn_activity_seen = true;
                         }
                         FrontendEvent::BootstrapState(bs) => {
+                            let prev_startup_mode = self.bootstrap.startup_mode;
                             self.bootstrap = (**bs).clone();
+                            if self.bootstrap.startup_mode != prev_startup_mode {
+                                self.startup_surface = StartupSurface::from_startup_mode(
+                                    self.bootstrap.startup_mode,
+                                    &self.bootstrap.last_active_surface,
+                                );
+                            }
                             self.turn_checkpoints = self.bootstrap.turn_checkpoints.clone();
                             for (pid, snap) in &self.bootstrap.plane_usage {
                                 self.plane_usage.insert(pid.clone(), snap.clone());
                             }
-                            self.plane_updates = self.bootstrap.plane_updates.clone();
+                            let updates = self.bootstrap.plane_updates.clone();
+                            self.apply_plane_updates_metadata(&updates, Some(cx));
+                            self.plane_updates = updates;
+                            self.prune_opened_login_urls();
                             self.plane_updates_checking = self
                                 .plane_updates
                                 .values()
                                 .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
                             self.plane_installs = self.bootstrap.plane_installs.clone();
                             self.refresh_runtime_caches();
+                            self.sync_cached_planes_from_updates();
                             self.sync_workspace_from_bootstrap();
                             needs_snapshot = true;
                         }
@@ -4353,7 +4524,16 @@ impl RuntimeBridge {
                             self.plane_usage_refreshing.remove(&snapshot.plane_id);
                             match snapshot.status {
                                 skarn_protocol::PlaneUsageStatus::AuthRequired => {
-                                    self.plane_auth_required.insert(snapshot.plane_id.clone());
+                                    let already_authed = self
+                                        .plane_updates
+                                        .get(&snapshot.plane_id)
+                                        .is_some_and(|u| {
+                                            u.auth_state
+                                                == skarn_protocol::PlaneAuthState::Authenticated
+                                        });
+                                    if !already_authed {
+                                        self.plane_auth_required.insert(snapshot.plane_id.clone());
+                                    }
                                 }
                                 skarn_protocol::PlaneUsageStatus::Available => {
                                     self.plane_auth_required.remove(&snapshot.plane_id);
@@ -4362,40 +4542,18 @@ impl RuntimeBridge {
                             }
                             self.plane_usage
                                 .insert(snapshot.plane_id.clone(), snapshot.clone());
+                            self.sync_cached_planes_from_updates();
                         }
                         FrontendEvent::PlaneUpdatesChanged { updates } => {
-                            self.plane_models_refreshing
-                                .retain(|pid| updates.contains_key(pid));
-                            self.plane_refresh_status
-                                .retain(|pid, _| updates.contains_key(pid));
-                            for (pid, u) in updates {
-                                match u.auth_state {
-                                    skarn_protocol::PlaneAuthState::AuthRequired => {
-                                        self.plane_auth_required.insert(pid.clone());
-                                    }
-                                    skarn_protocol::PlaneAuthState::Authenticated => {
-                                        self.plane_auth_required.remove(pid);
-                                        self.plane_login_pending.remove(pid);
-                                    }
-                                    _ => {}
-                                }
-                                if u.models_refreshing {
-                                    self.plane_models_refreshing.insert(pid.clone());
-                                } else {
-                                    self.plane_models_refreshing.remove(pid);
-                                }
-                                if let Some(ref msg) = u.last_refresh_status {
-                                    self.plane_refresh_status.insert(pid.clone(), msg.clone());
-                                } else {
-                                    self.plane_refresh_status.remove(pid);
-                                }
-                            }
+                            self.apply_plane_updates_metadata(updates, Some(cx));
+                            self.sync_plane_login_flows(updates, cx);
                             self.plane_updates = updates.clone();
                             self.plane_updates_checking = updates
                                 .values()
                                 .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
                             self.plane_redetecting = false;
                             self.cached_planes = self.runtime.available_planes();
+                            self.sync_cached_planes_from_updates();
                         }
                         FrontendEvent::PlaneInstallsChanged { installs } => {
                             for (pid, st) in installs {
@@ -4414,6 +4572,7 @@ impl RuntimeBridge {
                             }
                             self.plane_installs = installs.clone();
                             self.cached_planes = self.runtime.available_planes();
+                            self.sync_cached_planes_from_updates();
                         }
                         FrontendEvent::PlaneLoginCommandReady { plane_id, command } => {
                             self.settings_open = false;
@@ -4424,7 +4583,7 @@ impl RuntimeBridge {
                                 ToastTone::Info,
                                 format!("Opening {name} sign-in in Terminal"),
                                 Some(
-                                    "Complete browser sign-in, then click Re-detect or Check login."
+                                    "Finish sign-in in the Terminal — paste the auth code there if prompted."
                                         .to_owned(),
                                 ),
                                 None,
@@ -5041,17 +5200,28 @@ impl RuntimeBridge {
 
     pub fn resync_from_runtime(&mut self) {
         self.refresh_runtime_caches();
+        let prev_startup_mode = self.bootstrap.startup_mode;
         self.bootstrap = self.runtime.bootstrap();
+        if self.bootstrap.startup_mode != prev_startup_mode {
+            self.startup_surface = StartupSurface::from_startup_mode(
+                self.bootstrap.startup_mode,
+                &self.bootstrap.last_active_surface,
+            );
+        }
         self.turn_checkpoints = self.bootstrap.turn_checkpoints.clone();
         for (pid, snap) in &self.bootstrap.plane_usage {
             self.plane_usage.insert(pid.clone(), snap.clone());
         }
-        self.plane_updates = self.bootstrap.plane_updates.clone();
+        let updates = self.bootstrap.plane_updates.clone();
+        self.apply_plane_updates_metadata(&updates, None);
+        self.plane_updates = updates;
+        self.prune_opened_login_urls();
         self.plane_updates_checking = self
             .plane_updates
             .values()
             .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
         self.plane_installs = self.bootstrap.plane_installs.clone();
+        self.sync_cached_planes_from_updates();
         self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
         self.local_only = self.bootstrap.settings.local_only;
         self.sync_workspace_from_bootstrap();
@@ -5072,6 +5242,17 @@ impl RuntimeBridge {
             }
         } else {
             self.selected_model_id = self.bootstrap.active_model_id.clone();
+            if let Some(ref pid) = self.draft_plane_id {
+                if !self.merged_plane(pid).is_some_and(|m| m.is_ready()) {
+                    self.draft_plane_id = None;
+                    self.draft_model_id = None;
+                    self.draft_reasoning_effort = None;
+                }
+            } else {
+                self.draft_plane_id = self
+                    .persisted_last_execution_plane_id()
+                    .filter(|pid| self.merged_plane(pid).is_some_and(|m| m.is_ready()));
+            }
         }
         self.seed_task_auto_open_state();
         self.prune_resolved_approvals();
@@ -5242,6 +5423,13 @@ impl RuntimeBridge {
         self.local_only.hash(&mut h);
         self.effective_model_id().hash(&mut h);
         self.active_reasoning_effort().hash(&mut h);
+        self.draft_plane_id
+            .as_ref()
+            .map(skarn_protocol::PlaneId::as_str)
+            .hash(&mut h);
+        self.draft_model_id.hash(&mut h);
+        self.draft_reasoning_effort.hash(&mut h);
+        self.bootstrap.settings.last_execution_plane.hash(&mut h);
         self.has_configured_provider().hash(&mut h);
         self.active_model_supports_vision().hash(&mut h);
         self.pending_composer_context.is_some().hash(&mut h);
@@ -5256,19 +5444,36 @@ impl RuntimeBridge {
         } else {
             0u8.hash(&mut h);
         }
+        if let Some(edit) = self.active_edit_target() {
+            1u8.hash(&mut h);
+            edit.session_id.as_str().hash(&mut h);
+            edit.message_id.as_str().hash(&mut h);
+            edit.original_text.hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        self.pending_edit_load.is_some().hash(&mut h);
         self.bootstrap.active_provider_id.hash(&mut h);
         self.bootstrap.models.len().hash(&mut h);
         self.bootstrap.discovered_models.len().hash(&mut h);
-        for p in &self.cached_planes {
+        for base in &self.cached_planes {
+            let m = self.build_merged_plane_view(base);
+            let p = &m.descriptor;
             p.id.as_str().hash(&mut h);
             p.available.hash(&mut h);
             p.resolved_path.hash(&mut h);
             p.auth_state.hash(&mut h);
             p.account_label.hash(&mut h);
             p.models.len().hash(&mut h);
-            self.plane_auth_required.contains(&p.id).hash(&mut h);
-            self.plane_models_refreshing.contains(&p.id).hash(&mut h);
-            self.plane_refresh_status.get(&p.id).hash(&mut h);
+            p.slash_commands.len().hash(&mut h);
+            for cmd in &p.slash_commands {
+                cmd.name.hash(&mut h);
+                cmd.description.hash(&mut h);
+                cmd.input_hint.hash(&mut h);
+            }
+            m.models_refreshing.hash(&mut h);
+            m.refresh_status.hash(&mut h);
+            m.login_pending.hash(&mut h);
         }
         self.plane_installs.len().hash(&mut h);
         for (pid, st) in &self.plane_installs {
@@ -5346,6 +5551,14 @@ impl RuntimeBridge {
         self.plane_usage_refreshing
             .contains(&active_plane_id)
             .hash(&mut h);
+        self.plane_usage_refreshing.len().hash(&mut h);
+        let mut refreshing_xor = 0u64;
+        for pid in &self.plane_usage_refreshing {
+            let mut ph = std::collections::hash_map::DefaultHasher::new();
+            pid.as_str().hash(&mut ph);
+            refreshing_xor ^= ph.finish();
+        }
+        refreshing_xor.hash(&mut h);
         if let Some(usage) = self.plane_usage.get(&active_plane_id) {
             1u8.hash(&mut h);
             usage.status.hash(&mut h);
@@ -5378,6 +5591,17 @@ impl RuntimeBridge {
             info.can_self_update.hash(&mut h);
             info.manual_command.hash(&mut h);
             info.message.hash(&mut h);
+            info.auth_state.hash(&mut h);
+            info.account_label.hash(&mut h);
+            info.available_models.len().hash(&mut h);
+            info.slash_commands.len().hash(&mut h);
+            for cmd in &info.slash_commands {
+                cmd.name.hash(&mut h);
+                cmd.description.hash(&mut h);
+                cmd.input_hint.hash(&mut h);
+            }
+            info.models_refreshing.hash(&mut h);
+            info.last_refresh_status.hash(&mut h);
             self.is_plane_streaming(pid).hash(&mut h);
         }
         if let Some(sid) = self.active_session_id.as_ref() {
@@ -5528,6 +5752,7 @@ impl RuntimeBridge {
             self.rich_composer_enabled.hash(&mut h);
             self.auto_open_task_list.hash(&mut h);
             self.check_updates_on_startup.hash(&mut h);
+            self.startup_surface.key().hash(&mut h);
             self.is_provider_connecting.hash(&mut h);
             self.provider_feedback.hash(&mut h);
             self.cached_api_key_status.connected.hash(&mut h);
@@ -5549,9 +5774,34 @@ impl RuntimeBridge {
                 info.installed_version.hash(&mut h);
                 info.latest_version.hash(&mut h);
                 info.message.hash(&mut h);
+                info.auth_state.hash(&mut h);
                 info.account_label.hash(&mut h);
+                info.available_models.len().hash(&mut h);
                 info.models_refreshing.hash(&mut h);
                 info.last_refresh_status.hash(&mut h);
+                match info.login_flow.as_ref() {
+                    None | Some(skarn_protocol::PlaneLoginFlowState::Idle) => 0u8.hash(&mut h),
+                    Some(skarn_protocol::PlaneLoginFlowState::Starting { message }) => {
+                        1u8.hash(&mut h);
+                        message.hash(&mut h);
+                    }
+                    Some(skarn_protocol::PlaneLoginFlowState::AwaitingCode {
+                        auth_url,
+                        message,
+                    }) => {
+                        2u8.hash(&mut h);
+                        auth_url.hash(&mut h);
+                        message.hash(&mut h);
+                    }
+                    Some(skarn_protocol::PlaneLoginFlowState::Verifying { message }) => {
+                        3u8.hash(&mut h);
+                        message.hash(&mut h);
+                    }
+                    Some(skarn_protocol::PlaneLoginFlowState::Failed { message }) => {
+                        4u8.hash(&mut h);
+                        message.hash(&mut h);
+                    }
+                }
             }
             for p in &self.cached_planes {
                 p.id.as_str().hash(&mut h);
@@ -5931,6 +6181,9 @@ impl RuntimeBridge {
     }
 
     pub fn active_model_ref(&self) -> Option<&ModelDto> {
+        if !self.active_session_plane().id.is_native_skarn() {
+            return None;
+        }
         let id = self.effective_model_id()?;
         self.models_slice().iter().find(|m| m.id == id)
     }
@@ -5950,11 +6203,338 @@ impl RuntimeBridge {
             .is_some_and(|id| skarn_ai::reasoning::infer_vision_support(&id))
     }
 
+    fn prev_plane_was_awaiting_auth(&self, pid: &skarn_protocol::PlaneId) -> bool {
+        if self.plane_auth_required.contains(pid)
+            || self.plane_login_pending.contains(pid)
+            || self.plane_awaiting_first_auth_notice.contains(pid)
+        {
+            return true;
+        }
+        if let Some(prev) = self.plane_updates.get(pid) {
+            if prev.auth_state == skarn_protocol::PlaneAuthState::AuthRequired {
+                return true;
+            }
+            if matches!(
+                prev.login_flow.as_ref(),
+                Some(skarn_protocol::PlaneLoginFlowState::Starting { .. })
+                    | Some(skarn_protocol::PlaneLoginFlowState::AwaitingCode { .. })
+                    | Some(skarn_protocol::PlaneLoginFlowState::Verifying { .. })
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cancel_plane_refresh_notice_timer(&mut self, pid: &skarn_protocol::PlaneId) {
+        self.next_plane_refresh_notice_gen = self.next_plane_refresh_notice_gen.wrapping_add(1);
+        self.plane_refresh_notice_gen
+            .insert(pid.clone(), self.next_plane_refresh_notice_gen);
+        self.plane_refresh_notice_tasks.remove(pid);
+    }
+
+    fn schedule_plane_refresh_notice_clear(
+        &mut self,
+        pid: skarn_protocol::PlaneId,
+        cx: &mut Context<Self>,
+    ) {
+        self.next_plane_refresh_notice_gen = self.next_plane_refresh_notice_gen.wrapping_add(1);
+        let generation = self.next_plane_refresh_notice_gen;
+        self.plane_refresh_notice_gen
+            .insert(pid.clone(), generation);
+        let pid_for_task = pid.clone();
+        let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(PLANE_REFRESH_SUCCESS_TTL)
+                .await;
+            let _ = this.update(cx, |bridge, cx| {
+                if bridge.plane_refresh_notice_gen.get(&pid_for_task).copied() != Some(generation) {
+                    return;
+                }
+                bridge.plane_refresh_notice_gen.remove(&pid_for_task);
+                bridge.plane_refresh_notice_tasks.remove(&pid_for_task);
+                if bridge
+                    .plane_refresh_status
+                    .get(&pid_for_task)
+                    .is_some_and(|s| is_transient_model_load_status(s))
+                {
+                    bridge.plane_refresh_status.remove(&pid_for_task);
+                    cx.notify();
+                }
+            });
+        });
+        self.plane_refresh_notice_tasks.insert(pid, task);
+    }
+
+    fn apply_plane_updates_metadata(
+        &mut self,
+        updates: &BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUpdateInfoDto>,
+        mut cx: Option<&mut Context<Self>>,
+    ) {
+        self.plane_models_refreshing
+            .retain(|pid| updates.contains_key(pid));
+        self.plane_refresh_status
+            .retain(|pid, _| updates.contains_key(pid));
+        self.plane_refresh_notice_tasks
+            .retain(|pid, _| updates.contains_key(pid));
+        self.plane_refresh_notice_gen
+            .retain(|pid, _| updates.contains_key(pid));
+        for (pid, u) in updates {
+            let was_awaiting_auth = self.prev_plane_was_awaiting_auth(pid);
+            match u.auth_state {
+                skarn_protocol::PlaneAuthState::AuthRequired => {
+                    self.plane_auth_required.insert(pid.clone());
+                    self.plane_awaiting_first_auth_notice.insert(pid.clone());
+                }
+                skarn_protocol::PlaneAuthState::Authenticated => {
+                    self.plane_auth_required.remove(pid);
+                    self.plane_login_pending.remove(pid);
+                    if was_awaiting_auth {
+                        self.plane_awaiting_first_auth_notice.insert(pid.clone());
+                    }
+                }
+                _ => {}
+            }
+            if matches!(
+                u.login_flow.as_ref(),
+                Some(skarn_protocol::PlaneLoginFlowState::Starting { .. })
+                    | Some(skarn_protocol::PlaneLoginFlowState::AwaitingCode { .. })
+                    | Some(skarn_protocol::PlaneLoginFlowState::Verifying { .. })
+            ) {
+                self.plane_awaiting_first_auth_notice.insert(pid.clone());
+            }
+            if u.models_refreshing {
+                self.plane_models_refreshing.insert(pid.clone());
+                self.cancel_plane_refresh_notice_timer(pid);
+                let status = u
+                    .last_refresh_status
+                    .clone()
+                    .unwrap_or_else(|| "Refreshing…".to_owned());
+                self.plane_refresh_status.insert(pid.clone(), status);
+                continue;
+            }
+            self.plane_models_refreshing.remove(pid);
+            match u.last_refresh_status {
+                Some(ref msg) if is_transient_model_load_status(msg) => {
+                    let same_active_timer = self.plane_refresh_notice_tasks.contains_key(pid)
+                        && self.plane_refresh_status.get(pid).map(String::as_str)
+                            == Some(msg.as_str());
+                    if let Some(cx_ref) = cx.as_deref_mut() {
+                        let manual = self.manual_model_refresh_pending.remove(pid);
+                        let first_auth = u.auth_state
+                            == skarn_protocol::PlaneAuthState::Authenticated
+                            && self.plane_awaiting_first_auth_notice.remove(pid);
+                        if manual || first_auth {
+                            self.plane_refresh_status.insert(pid.clone(), msg.clone());
+                            self.schedule_plane_refresh_notice_clear(pid.clone(), cx_ref);
+                        } else if !same_active_timer {
+                            self.cancel_plane_refresh_notice_timer(pid);
+                            self.plane_refresh_status.remove(pid);
+                        }
+                    } else if !same_active_timer {
+                        self.cancel_plane_refresh_notice_timer(pid);
+                        self.plane_refresh_status.remove(pid);
+                    }
+                }
+                Some(ref msg) => {
+                    self.manual_model_refresh_pending.remove(pid);
+                    if u.auth_state == skarn_protocol::PlaneAuthState::Authenticated {
+                        self.plane_awaiting_first_auth_notice.remove(pid);
+                    }
+                    self.cancel_plane_refresh_notice_timer(pid);
+                    self.plane_refresh_status.insert(pid.clone(), msg.clone());
+                }
+                None => {
+                    self.cancel_plane_refresh_notice_timer(pid);
+                    self.plane_refresh_status.remove(pid);
+                }
+            }
+        }
+    }
+
+    fn build_merged_plane_view(&self, base: &skarn_protocol::PlaneDescriptor) -> MergedPlaneView {
+        let pid = &base.id;
+        let update_info = self.plane_updates.get(pid).cloned();
+        let install_state = self.plane_installs.get(pid).cloned();
+        let mut descriptor = base.clone();
+
+        if let Some(skarn_protocol::PlaneInstallState::Installed { ref resolved_path }) =
+            install_state
+        {
+            let trimmed = resolved_path.trim();
+            if !trimmed.is_empty() {
+                descriptor.available = true;
+                descriptor.resolved_path = Some(trimmed.to_owned());
+            }
+        }
+
+        let usage_auth_required = self
+            .plane_usage
+            .get(pid)
+            .is_some_and(|u| u.status == skarn_protocol::PlaneUsageStatus::AuthRequired);
+
+        // Precedence: live `plane_updates` auth_state (`Authenticated` / `AuthRequired`)
+        // wins over stale `cached_planes` and stale `plane_usage`.
+        descriptor.auth_state = if !descriptor.available {
+            skarn_protocol::PlaneAuthState::NotInstalled
+        } else if let Some(ref info) = update_info {
+            match info.auth_state {
+                skarn_protocol::PlaneAuthState::Authenticated => {
+                    skarn_protocol::PlaneAuthState::Authenticated
+                }
+                skarn_protocol::PlaneAuthState::AuthRequired => {
+                    skarn_protocol::PlaneAuthState::AuthRequired
+                }
+                skarn_protocol::PlaneAuthState::NotInstalled
+                | skarn_protocol::PlaneAuthState::Unknown => {
+                    if self.plane_auth_required.contains(pid) {
+                        skarn_protocol::PlaneAuthState::AuthRequired
+                    } else if descriptor.auth_state != skarn_protocol::PlaneAuthState::Unknown
+                        && descriptor.auth_state != skarn_protocol::PlaneAuthState::NotInstalled
+                    {
+                        descriptor.auth_state
+                    } else if info.auth_state == skarn_protocol::PlaneAuthState::Unknown
+                        && usage_auth_required
+                    {
+                        skarn_protocol::PlaneAuthState::AuthRequired
+                    } else {
+                        skarn_protocol::PlaneAuthState::Unknown
+                    }
+                }
+            }
+        } else if self.plane_auth_required.contains(pid) {
+            skarn_protocol::PlaneAuthState::AuthRequired
+        } else if descriptor.auth_state != skarn_protocol::PlaneAuthState::Unknown {
+            descriptor.auth_state
+        } else if usage_auth_required {
+            skarn_protocol::PlaneAuthState::AuthRequired
+        } else {
+            skarn_protocol::PlaneAuthState::Unknown
+        };
+
+        if matches!(
+            descriptor.auth_state,
+            skarn_protocol::PlaneAuthState::AuthRequired
+                | skarn_protocol::PlaneAuthState::NotInstalled
+        ) {
+            descriptor.account_label = None;
+            descriptor.models.clear();
+            descriptor.slash_commands.clear();
+        } else if let Some(ref info) = update_info {
+            if let Some(ref label) = info.account_label {
+                descriptor.account_label = Some(label.clone());
+            }
+            if !info.available_models.is_empty() {
+                descriptor.models = info.available_models.clone();
+            }
+            if !info.slash_commands.is_empty() {
+                descriptor.slash_commands = info.slash_commands.clone();
+            }
+        }
+
+        let installed_version = update_info
+            .as_ref()
+            .and_then(|u| u.installed_version.clone());
+        let latest_version = update_info.as_ref().and_then(|u| u.latest_version.clone());
+        let update_state = update_info.as_ref().map(|u| u.state).unwrap_or_default();
+        let can_self_update = update_info.as_ref().is_some_and(|u| u.can_self_update);
+        let manual_command = update_info.as_ref().and_then(|u| u.manual_command.clone());
+        let update_message = update_info.as_ref().and_then(|u| u.message.clone());
+        let login_flow = update_info
+            .as_ref()
+            .and_then(|u| u.login_flow.clone())
+            .unwrap_or_default();
+        let login_pending = descriptor.auth_state != skarn_protocol::PlaneAuthState::Authenticated
+            && self.plane_login_pending.contains(pid);
+        let models_refreshing = self.plane_models_refreshing.contains(pid)
+            || update_info.as_ref().is_some_and(|u| u.models_refreshing);
+        let refresh_status = self.plane_refresh_status.get(pid).cloned();
+
+        MergedPlaneView {
+            descriptor,
+            installed_version,
+            latest_version,
+            update_state,
+            can_self_update,
+            manual_command,
+            update_message,
+            update_info,
+            install_state,
+            login_flow,
+            login_pending,
+            models_refreshing,
+            refresh_status,
+        }
+    }
+
+    /// Synchronize `cached_planes`, `plane_auth_required`, and `plane_login_pending`
+    /// with the latest `plane_updates` and `plane_installs` state.
+    pub(crate) fn sync_cached_planes_from_updates(&mut self) {
+        let merged: Vec<skarn_protocol::PlaneDescriptor> = self
+            .cached_planes
+            .iter()
+            .map(|base| self.build_merged_plane_view(base).descriptor)
+            .collect();
+        for desc in &merged {
+            match desc.auth_state {
+                skarn_protocol::PlaneAuthState::Authenticated => {
+                    self.plane_auth_required.remove(&desc.id);
+                    self.plane_login_pending.remove(&desc.id);
+                }
+                skarn_protocol::PlaneAuthState::NotInstalled => {
+                    self.plane_auth_required.remove(&desc.id);
+                    self.plane_login_pending.remove(&desc.id);
+                }
+                skarn_protocol::PlaneAuthState::AuthRequired => {
+                    self.plane_auth_required.insert(desc.id.clone());
+                    self.plane_awaiting_first_auth_notice
+                        .insert(desc.id.clone());
+                }
+                skarn_protocol::PlaneAuthState::Unknown => {}
+            }
+        }
+        self.cached_planes = merged;
+    }
+
+    /// Canonical merged view of all execution planes registered on the runtime
+    /// (`NativeSkarn` first, then sorted by plane id). Zero `%PATH%` scans.
+    pub fn merged_planes(&self) -> Vec<MergedPlaneView> {
+        self.cached_planes
+            .iter()
+            .map(|base| self.build_merged_plane_view(base))
+            .collect()
+    }
+
+    /// Canonical merged view for a single execution plane. Zero `%PATH%` scans.
+    pub fn merged_plane(&self, plane_id: &skarn_protocol::PlaneId) -> Option<MergedPlaneView> {
+        self.cached_planes
+            .iter()
+            .find(|p| &p.id == plane_id)
+            .map(|base| self.build_merged_plane_view(base))
+    }
+
+    /// Advertised native slash commands for the active session's execution plane
+    /// (or the draft/persisted default plane when `active_session_id == None`).
+    pub fn active_plane_slash_commands(&self) -> Vec<skarn_protocol::PlaneSlashCommand> {
+        let plane = self.active_session_plane();
+        if matches!(
+            plane.auth_state,
+            skarn_protocol::PlaneAuthState::AuthRequired
+                | skarn_protocol::PlaneAuthState::NotInstalled
+        ) {
+            return Vec::new();
+        }
+        plane.slash_commands
+    }
+
     /// Read-only list of execution planes registered on the runtime
-    /// (`NativeSkarn` first, then sorted by plane id). Cached on `RuntimeBridge`
-    /// so `render()` and `cx.observe()` never rescan `%PATH%`.
+    /// (`NativeSkarn` first, then sorted by plane id). Routes through
+    /// `merged_planes()` so callers never observe stale `cached_planes`.
     pub fn available_planes(&self) -> Vec<skarn_protocol::PlaneDescriptor> {
-        self.cached_planes.clone()
+        self.merged_planes()
+            .into_iter()
+            .map(|m| m.descriptor)
+            .collect()
     }
 
     /// Zero-clone slice view of cached execution planes.
@@ -5976,6 +6556,62 @@ impl RuntimeBridge {
     /// Whether an explicit `RefreshPlaneUsage` request is currently in flight for `plane_id`.
     pub fn is_plane_usage_refreshing(&self, plane_id: &skarn_protocol::PlaneId) -> bool {
         self.plane_usage_refreshing.contains(plane_id)
+    }
+
+    /// Returns `true` when `plane_id` has no cached usage snapshot, lacks a
+    /// timestamp, or is at least [`PLANE_USAGE_STALE_AFTER_SECS`] (60s) old.
+    pub fn is_plane_usage_stale(
+        &self,
+        plane_id: &skarn_protocol::PlaneId,
+        now_epoch_secs: i64,
+    ) -> bool {
+        match self.plane_usage.get(plane_id) {
+            Some(snap) => match snap.updated_at_epoch_secs {
+                Some(ts) => now_epoch_secs.saturating_sub(ts) >= PLANE_USAGE_STALE_AFTER_SECS,
+                None => true,
+            },
+            None => true,
+        }
+    }
+
+    /// Dispatch a non-blocking TTL-cached background usage refresh (`force = false`)
+    /// when `plane_id` is an authenticated active-quota plane (`AntigravityAcp` or
+    /// `CodexAppServer`), is not already refreshing, and its cached snapshot is
+    /// missing or older than [`PLANE_USAGE_STALE_AFTER_SECS`].
+    /// Returns `true` only when a refresh was dispatched.
+    pub fn refresh_plane_usage_if_stale_with_cx(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        now_epoch_secs: i64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.plane_usage_refreshing.contains(&plane_id) {
+            return false;
+        }
+        let Some(merged) = self.merged_plane(&plane_id) else {
+            return false;
+        };
+        let is_active_quota_plane = matches!(
+            merged.descriptor.kind,
+            skarn_protocol::PlaneKind::AntigravityAcp | skarn_protocol::PlaneKind::CodexAppServer
+        );
+        if !is_active_quota_plane || !merged.is_authenticated() {
+            return false;
+        }
+        if !self.is_plane_usage_stale(&plane_id, now_epoch_secs) {
+            return false;
+        }
+        self.plane_usage_refreshing.insert(plane_id.clone());
+        if self
+            .runtime
+            .refresh_plane_usage_if_stale(&plane_id)
+            .is_err()
+        {
+            self.plane_usage_refreshing.remove(&plane_id);
+            return false;
+        }
+        cx.notify();
+        true
     }
 
     /// Request an explicit usage refresh for `plane_id` (bypasses TTL cache).
@@ -6009,7 +6645,23 @@ impl RuntimeBridge {
         cx: &mut Context<Self>,
     ) {
         self.plane_usage_refreshing.remove(&snapshot.plane_id);
+        match snapshot.status {
+            skarn_protocol::PlaneUsageStatus::AuthRequired => {
+                let already_authed = self
+                    .plane_updates
+                    .get(&snapshot.plane_id)
+                    .is_some_and(|u| u.auth_state == skarn_protocol::PlaneAuthState::Authenticated);
+                if !already_authed {
+                    self.plane_auth_required.insert(snapshot.plane_id.clone());
+                }
+            }
+            skarn_protocol::PlaneUsageStatus::Available => {
+                self.plane_auth_required.remove(&snapshot.plane_id);
+            }
+            _ => {}
+        }
         self.plane_usage.insert(snapshot.plane_id.clone(), snapshot);
+        self.sync_cached_planes_from_updates();
         cx.notify();
     }
 
@@ -6031,22 +6683,14 @@ impl RuntimeBridge {
         self.plane_redetecting
     }
 
-    /// Whether the last probe or turn reported native sign-in required for `plane_id`.
+    /// Whether the canonical merged plane view reports native sign-in required for `plane_id`.
     pub fn is_plane_auth_required(&self, plane_id: &skarn_protocol::PlaneId) -> bool {
-        self.plane_auth_required.contains(plane_id)
-            || self
-                .plane_usage
-                .get(plane_id)
-                .is_some_and(|u| u.status == skarn_protocol::PlaneUsageStatus::AuthRequired)
-            || self
-                .plane_updates
-                .get(plane_id)
-                .is_some_and(|u| u.auth_state == skarn_protocol::PlaneAuthState::AuthRequired)
-            || self
-                .cached_planes
-                .iter()
-                .find(|p| &p.id == plane_id)
-                .is_some_and(|p| p.auth_state == skarn_protocol::PlaneAuthState::AuthRequired)
+        if let Some(merged) = self.merged_plane(plane_id) {
+            return merged.is_auth_required();
+        }
+        self.plane_updates
+            .get(plane_id)
+            .is_some_and(|u| u.auth_state == skarn_protocol::PlaneAuthState::AuthRequired)
     }
 
     /// Persisted per-plane binary path overrides from `settings.json`.
@@ -6165,7 +6809,10 @@ impl RuntimeBridge {
         self.plane_models_refreshing.contains(plane_id)
     }
 
-    /// Latest honest refresh status string for `plane_id` (e.g. `"Loaded 8 models"` or timeout error).
+    /// Currently visible refresh status string for `plane_id`. Active
+    /// `"Refreshing…"` and errors/warnings remain visible until resolved or
+    /// retried; `"Loaded N model(s)"` success notices show transiently for
+    /// [`PLANE_REFRESH_SUCCESS_TTL`] only on fresh sign-in or manual refresh.
     pub fn plane_refresh_status(&self, plane_id: &skarn_protocol::PlaneId) -> Option<&str> {
         self.plane_refresh_status.get(plane_id).map(String::as_str)
     }
@@ -6208,9 +6855,14 @@ impl RuntimeBridge {
         let res = self.runtime.dispatch_result(env);
         if res.is_ok() {
             self.plane_login_pending.remove(&plane_id);
+            self.opened_plane_login_urls.remove(&plane_id);
             self.plane_auth_required.remove(&plane_id);
             self.plane_models_refreshing.remove(&plane_id);
             self.plane_refresh_status.remove(&plane_id);
+            self.manual_model_refresh_pending.remove(&plane_id);
+            self.plane_awaiting_first_auth_notice.remove(&plane_id);
+            self.cancel_plane_refresh_notice_timer(&plane_id);
+            self.plane_refresh_notice_gen.remove(&plane_id);
         } else if let Err(ref err) = res {
             self.push_toast(
                 ToastTone::Error,
@@ -6227,6 +6879,74 @@ impl RuntimeBridge {
     /// Whether a one-click Terminal login flow was launched and awaits re-detection.
     pub fn is_plane_login_pending(&self, plane_id: &skarn_protocol::PlaneId) -> bool {
         self.plane_login_pending.contains(plane_id)
+    }
+
+    /// Current inline login flow state for `plane_id` (`Idle` when absent or `None`).
+    pub fn plane_login_flow(
+        &self,
+        plane_id: &skarn_protocol::PlaneId,
+    ) -> skarn_protocol::PlaneLoginFlowState {
+        self.plane_updates
+            .get(plane_id)
+            .and_then(|u| u.login_flow.clone())
+            .unwrap_or_default()
+    }
+
+    fn prune_opened_login_urls(&mut self) {
+        self.opened_plane_login_urls.retain(|pid, _| {
+            matches!(
+                self.plane_updates
+                    .get(pid)
+                    .and_then(|u| u.login_flow.as_ref()),
+                Some(skarn_protocol::PlaneLoginFlowState::AwaitingCode { .. })
+                    | Some(skarn_protocol::PlaneLoginFlowState::Verifying { .. })
+            )
+        });
+    }
+
+    /// Sync per-plane OAuth URL dedup state and open newly received `AwaitingCode`
+    /// browser URLs once via GPUI's native `cx.open_url` (deferred).
+    fn sync_plane_login_flows(
+        &mut self,
+        updates: &BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUpdateInfoDto>,
+        cx: &mut Context<Self>,
+    ) {
+        self.opened_plane_login_urls
+            .retain(|pid, _| updates.contains_key(pid));
+        for (pid, info) in updates {
+            match info.login_flow.as_ref() {
+                Some(skarn_protocol::PlaneLoginFlowState::AwaitingCode { auth_url, .. })
+                    if !auth_url.trim().is_empty() =>
+                {
+                    let already_opened = self
+                        .opened_plane_login_urls
+                        .get(pid)
+                        .is_some_and(|prev| prev == auth_url);
+                    if !already_opened {
+                        let url = auth_url.clone();
+                        self.opened_plane_login_urls
+                            .insert(pid.clone(), url.clone());
+                        if pid.as_str() == skarn_protocol::PlaneId::antigravity_acp().as_str() {
+                            self.settings_focused_plane = Some(pid.clone());
+                            self.settings_tab = SettingsTab::Providers;
+                            self.settings_open = true;
+                            #[cfg(test)]
+                            self.login_url_open_history.push(url.clone());
+                            cx.defer(move |cx| {
+                                cx.open_url(&url);
+                            });
+                        }
+                    }
+                }
+                Some(skarn_protocol::PlaneLoginFlowState::Verifying { .. }) => {
+                    // Retain dedup entry until verification settles into Idle or Failed.
+                }
+                _ => {
+                    // Reset dedup when returning to Idle, Starting, Failed, or None.
+                    self.opened_plane_login_urls.remove(pid);
+                }
+            }
+        }
     }
 
     /// Trigger an explicit user-clicked one-click CLI install for `plane_id`.
@@ -6257,14 +6977,27 @@ impl RuntimeBridge {
         res.map(|_| ())
     }
 
-    /// Trigger an explicit user-clicked CLI sign-in flow in Skarn's Terminal pane.
-    /// Guards against spawning duplicate login commands while one is already pending.
+    /// Trigger an explicit user-clicked CLI sign-in flow.
+    /// Antigravity uses Skarn's inline piped OAuth flow (never switches to Terminal);
+    /// other planes keep their existing Terminal handoff.
     pub fn login_plane_cli_with_cx(
         &mut self,
         plane_id: skarn_protocol::PlaneId,
         cx: &mut Context<Self>,
     ) -> Result<(), ProtocolErrorDto> {
-        if self.plane_login_pending.contains(&plane_id) {
+        let is_antigravity =
+            plane_id.as_str() == skarn_protocol::PlaneId::antigravity_acp().as_str();
+        if is_antigravity {
+            if matches!(
+                self.plane_login_flow(&plane_id),
+                skarn_protocol::PlaneLoginFlowState::Starting { .. }
+                    | skarn_protocol::PlaneLoginFlowState::Verifying { .. }
+            ) {
+                return Ok(());
+            }
+            self.opened_plane_login_urls.remove(&plane_id);
+            self.settings_focused_plane = Some(plane_id.clone());
+        } else if self.plane_login_pending.contains(&plane_id) {
             self.push_toast(
                 ToastTone::Info,
                 "Sign-in already open in Terminal",
@@ -6275,12 +7008,82 @@ impl RuntimeBridge {
             cx.notify();
             return Ok(());
         }
-        let env = self.envelope(FrontendCommand::LoginPlaneCli { plane_id }, None);
+        let env = self.envelope(
+            FrontendCommand::LoginPlaneCli {
+                plane_id: plane_id.clone(),
+            },
+            None,
+        );
+        let res = self.runtime.dispatch_result(env);
+        if res.is_ok() {
+            self.plane_awaiting_first_auth_notice.insert(plane_id);
+        } else if let Err(ref err) = res {
+            self.push_toast(
+                ToastTone::Error,
+                "Sign-in unavailable",
+                Some(err.message.clone()),
+                Some(SoundCue::Error),
+                cx,
+            );
+        }
+        cx.notify();
+        res.map(|_| ())
+    }
+
+    /// Submit a user-pasted OAuth authorization code or redirect URL for a pending
+    /// piped CLI login flow. NEVER logs, persists, or echoes `code`.
+    pub fn submit_plane_login_code_with_cx(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        code: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let trimmed = code.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(ProtocolErrorDto {
+                code: "empty_login_code".to_owned(),
+                message: "Paste the authorization code or redirect URL first.".to_owned(),
+                retryable: true,
+                ..Default::default()
+            });
+        }
+        let env = self.envelope(
+            FrontendCommand::SubmitPlaneLoginCode {
+                plane_id,
+                code: trimmed,
+            },
+            None,
+        );
+        let res = self.runtime.dispatch_result(env);
+        if let Err(ref err) = res {
+            if err.code != "empty_login_code" {
+                self.push_toast(
+                    ToastTone::Error,
+                    "Sign-in unavailable",
+                    Some(err.message.clone()),
+                    Some(SoundCue::Error),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+        res.map(|_| ())
+    }
+
+    /// Cancel an active piped CLI login flow and reset URL dedup tracking.
+    pub fn cancel_plane_login_with_cx(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        self.opened_plane_login_urls.remove(&plane_id);
+        self.plane_login_pending.remove(&plane_id);
+        let env = self.envelope(FrontendCommand::CancelPlaneLogin { plane_id }, None);
         let res = self.runtime.dispatch_result(env);
         if let Err(ref err) = res {
             self.push_toast(
                 ToastTone::Error,
-                "Sign-in unavailable",
+                "Could not cancel sign-in",
                 Some(err.message.clone()),
                 Some(SoundCue::Error),
                 cx,
@@ -6319,6 +7122,7 @@ impl RuntimeBridge {
             self.plane_redetecting = true;
             let _ = self.plane_updates.remove(&plane_id);
             self.cached_planes = self.runtime.available_planes();
+            self.sync_cached_planes_from_updates();
             self.push_toast(ToastTone::Ok, "Binary path updated", None, None, cx);
         } else if let Err(ref err) = res {
             self.push_toast(
@@ -6403,18 +7207,24 @@ impl RuntimeBridge {
         self.plane_updates_checking = updates
             .values()
             .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
-        self.plane_models_refreshing.clear();
-        self.plane_refresh_status.clear();
-        for (pid, u) in &updates {
-            if u.models_refreshing {
-                self.plane_models_refreshing.insert(pid.clone());
-            }
-            if let Some(ref msg) = u.last_refresh_status {
-                self.plane_refresh_status.insert(pid.clone(), msg.clone());
-            }
-        }
+        self.apply_plane_updates_metadata(&updates, Some(cx));
+        self.sync_plane_login_flows(&updates, cx);
         self.plane_updates = updates;
+        self.sync_cached_planes_from_updates();
         cx.notify();
+    }
+
+    fn begin_manual_model_refresh(&mut self, pid: &skarn_protocol::PlaneId) {
+        self.cancel_plane_refresh_notice_timer(pid);
+        self.manual_model_refresh_pending.insert(pid.clone());
+        self.plane_models_refreshing.insert(pid.clone());
+        self.plane_refresh_status
+            .insert(pid.clone(), "Refreshing…".to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_manual_model_refresh_for_test(&mut self, pid: skarn_protocol::PlaneId) {
+        self.begin_manual_model_refresh(&pid);
     }
 
     /// Re-query live auth status and models for a single plane (or all planes when `None`)
@@ -6429,28 +7239,30 @@ impl RuntimeBridge {
             if self.plane_models_refreshing.contains(pid) {
                 return Ok(());
             }
-            self.plane_models_refreshing.insert(pid.clone());
-            self.plane_refresh_status
-                .insert(pid.clone(), "Refreshing…".to_owned());
+            self.begin_manual_model_refresh(pid);
             marked.push(pid.clone());
         } else {
-            for p in &self.cached_planes {
-                if !p.id.is_native_skarn()
-                    && p.available
-                    && self.plane_models_refreshing.insert(p.id.clone())
-                {
-                    self.plane_refresh_status
-                        .insert(p.id.clone(), "Refreshing…".to_owned());
-                    marked.push(p.id.clone());
+            let candidates: Vec<skarn_protocol::PlaneId> = self
+                .cached_planes
+                .iter()
+                .filter(|p| !p.id.is_native_skarn() && p.available)
+                .map(|p| p.id.clone())
+                .collect();
+            for pid in candidates {
+                if !self.plane_models_refreshing.contains(&pid) {
+                    self.begin_manual_model_refresh(&pid);
+                    marked.push(pid);
                 }
             }
         }
         let env = self.envelope(FrontendCommand::RefreshPlaneModels { plane_id }, None);
         let res = self.runtime.dispatch_result(env);
-        if res.is_err() {
+        if let Err(ref err) = res {
             for pid in marked {
+                self.manual_model_refresh_pending.remove(&pid);
                 self.plane_models_refreshing.remove(&pid);
-                self.plane_refresh_status.remove(&pid);
+                self.plane_refresh_status
+                    .insert(pid, format!("Refresh failed: {}", err.message));
             }
         }
         cx.notify();
@@ -6464,6 +7276,7 @@ impl RuntimeBridge {
         cx: &mut Context<Self>,
     ) {
         self.cached_planes = planes;
+        self.sync_cached_planes_from_updates();
         cx.notify();
     }
 
@@ -6474,15 +7287,90 @@ impl RuntimeBridge {
         cx: &mut Context<Self>,
     ) {
         self.plane_installs = installs;
+        self.sync_cached_planes_from_updates();
         cx.notify();
     }
 
-    /// Read-only descriptor for the active session's execution plane, falling
-    /// back cleanly to `NativeSkarn` when no session is selected or its plane
-    /// is unavailable. Reads from `cached_planes` (zero `%PATH%` scans).
+    fn persisted_last_execution_plane_id(&self) -> Option<skarn_protocol::PlaneId> {
+        let raw = self
+            .bootstrap
+            .settings
+            .last_execution_plane
+            .as_deref()?
+            .trim();
+        if raw.is_empty() {
+            return None;
+        }
+        skarn_protocol::PlaneId::new(raw).ok()
+    }
+
+    fn resolved_draft_plane(&self) -> skarn_protocol::PlaneDescriptor {
+        let candidate = self
+            .draft_plane_id
+            .clone()
+            .or_else(|| self.persisted_last_execution_plane_id());
+        if let Some(pid) = candidate {
+            if let Some(merged) = self.merged_plane(&pid) {
+                if merged.is_ready() {
+                    return merged.descriptor;
+                }
+            }
+        }
+        self.merged_plane(&skarn_protocol::PlaneId::native_skarn())
+            .map(|m| m.descriptor)
+            .unwrap_or_else(skarn_protocol::PlaneDescriptor::native_skarn)
+    }
+
+    fn persist_last_execution_plane(&mut self, plane_id: &skarn_protocol::PlaneId) {
+        let value = plane_id.as_str().to_owned();
+        let env = self.envelope(
+            FrontendCommand::SettingsUpdate {
+                patch: SettingsPatchDto {
+                    last_execution_plane: Some(value.clone()),
+                    ..Default::default()
+                },
+            },
+            None,
+        );
+        if self.runtime.dispatch_result(env).is_ok() {
+            self.bootstrap.settings.last_execution_plane = Some(value);
+        }
+    }
+
+    fn validate_plane_selectable(
+        &self,
+        plane_id: &skarn_protocol::PlaneId,
+    ) -> Result<MergedPlaneView, ProtocolErrorDto> {
+        let Some(merged) = self.merged_plane(plane_id) else {
+            return Err(ProtocolErrorDto::new(
+                "plane_not_found",
+                "Execution plane is not registered.",
+                false,
+            ));
+        };
+        if !merged.is_installed() {
+            return Err(ProtocolErrorDto::new(
+                "plane_unavailable",
+                "Install this execution plane before selecting it.",
+                false,
+            ));
+        }
+        if merged.is_auth_required() {
+            return Err(ProtocolErrorDto::new(
+                "plane_auth_required",
+                "Sign in to this execution plane before selecting it.",
+                false,
+            ));
+        }
+        Ok(merged)
+    }
+
+    /// Read-only descriptor for the active session's execution plane (or the
+    /// draft/persisted default plane when `active_session_id == None`), falling
+    /// back cleanly to `NativeSkarn` if uninstalled or `AuthRequired`.
     pub fn active_session_plane(&self) -> skarn_protocol::PlaneDescriptor {
         let Some(session_id) = self.active_session_id.as_ref() else {
-            return skarn_protocol::PlaneDescriptor::native_skarn();
+            return self.resolved_draft_plane();
         };
         if let Some(session) = self
             .snapshot
@@ -6491,18 +7379,16 @@ impl RuntimeBridge {
             .find(|s| &s.session_id == session_id)
         {
             if let Some(found) = self
-                .cached_planes
-                .iter()
-                .find(|p| p.id == session.plane_id && p.available)
+                .merged_plane(&session.plane_id)
+                .map(|m| m.descriptor)
+                .filter(|p| p.available)
             {
-                return found.clone();
+                return found;
             }
             return skarn_protocol::PlaneDescriptor::native_skarn();
         }
-        self.cached_planes
-            .iter()
-            .find(|p| p.id.is_native_skarn())
-            .cloned()
+        self.merged_plane(&skarn_protocol::PlaneId::native_skarn())
+            .map(|m| m.descriptor)
             .unwrap_or_else(skarn_protocol::PlaneDescriptor::native_skarn)
     }
 
@@ -6525,18 +7411,28 @@ impl RuntimeBridge {
         Some((plane, launch))
     }
 
-    /// Assign the active session's execution plane (rejects mid-stream
-    /// switches and unavailable planes cleanly).
+    /// Assign the active session's execution plane (or update & persist the
+    /// draft default plane when `active_session_id == None` with zero ghost
+    /// sessions and zero error toasts).
     pub fn set_session_plane(
         &mut self,
         plane_id: skarn_protocol::PlaneId,
     ) -> Result<(), ProtocolErrorDto> {
         let Some(session_id) = self.active_session_id.clone() else {
-            return Err(ProtocolErrorDto::new(
-                "session_not_found",
-                "No active session is selected.",
-                false,
-            ));
+            let merged = self.validate_plane_selectable(&plane_id)?;
+            let changed_plane = self.resolved_draft_plane().id != plane_id;
+            self.draft_plane_id = Some(plane_id.clone());
+            if changed_plane {
+                self.draft_model_id = if plane_id.is_native_skarn() {
+                    None
+                } else {
+                    merged.descriptor.models.first().map(|m| m.id.clone())
+                };
+                self.draft_reasoning_effort = None;
+            }
+            self.last_error = None;
+            self.persist_last_execution_plane(&plane_id);
+            return Ok(());
         };
         let env = self.envelope(
             FrontendCommand::SetSessionPlane {
@@ -6611,7 +7507,40 @@ impl RuntimeBridge {
         self.bootstrap.workspace.root.as_deref()
     }
 
+    /// Resolve explicit `(plane_id, model_id, reasoning_effort)` arguments for
+    /// creating a session from the empty welcome screen (`active_session_id == None`).
+    pub(crate) fn draft_create_session_args(
+        &self,
+    ) -> (
+        Option<skarn_protocol::PlaneId>,
+        Option<String>,
+        Option<String>,
+    ) {
+        if self.active_session_id.is_some() {
+            return (None, None, None);
+        }
+        let resolved = self.resolved_draft_plane();
+        let model_for_plane = if resolved.id.is_native_skarn() {
+            self.draft_model_id
+                .clone()
+                .or_else(|| self.selected_model_id.clone())
+                .or_else(|| self.bootstrap.active_model_id.clone())
+        } else {
+            self.draft_model_id
+                .clone()
+                .or_else(|| resolved.models.first().map(|m| m.id.clone()))
+        };
+        (
+            Some(resolved.id),
+            model_for_plane,
+            self.draft_reasoning_effort.clone(),
+        )
+    }
+
     /// Create a new session with opt-in workspace isolation (defaults to `Direct`).
+    /// When creating from the empty welcome screen (`active_session_id == None`),
+    /// forwards the draft execution plane, model, and reasoning effort explicitly
+    /// so turn 1 launches directly on the selected plane.
     pub fn create_session_with_isolation(
         &mut self,
         isolation: skarn_protocol::WorkspaceIsolation,
@@ -6619,10 +7548,14 @@ impl RuntimeBridge {
         cx: &mut Context<Self>,
     ) {
         let prev_root = self.active_effective_workspace_root().map(str::to_owned);
+        let (plane_id, model_id, reasoning_effort) = self.draft_create_session_args();
         let env = self.envelope(
             FrontendCommand::CreateSession {
                 isolation,
                 base_ref,
+                plane_id,
+                model_id,
+                reasoning_effort,
             },
             None,
         );
@@ -6728,8 +7661,33 @@ impl RuntimeBridge {
     }
 
     pub fn effective_model_id(&self) -> Option<String> {
-        self.active_session()
-            .and_then(|s| s.model_id.clone())
+        if let Some(session) = self.active_session() {
+            if let Some(ref model_id) = session.model_id {
+                return Some(model_id.clone());
+            }
+            let session_plane = self.active_session_plane();
+            if !session_plane.id.is_native_skarn() {
+                return session_plane.models.first().map(|m| m.id.clone());
+            }
+            return self
+                .selected_model_id
+                .clone()
+                .or_else(|| self.bootstrap.active_model_id.clone())
+                .or_else(|| self.available_models().first().map(|m| m.id.clone()));
+        }
+        let draft_plane = self.resolved_draft_plane();
+        if !draft_plane.id.is_native_skarn() {
+            if let Some(ref draft_model) = self.draft_model_id {
+                if draft_plane.models.is_empty()
+                    || draft_plane.models.iter().any(|m| &m.id == draft_model)
+                {
+                    return Some(draft_model.clone());
+                }
+            }
+            return draft_plane.models.first().map(|m| m.id.clone());
+        }
+        self.draft_model_id
+            .clone()
             .or_else(|| self.selected_model_id.clone())
             .or_else(|| self.bootstrap.active_model_id.clone())
             .or_else(|| self.available_models().first().map(|m| m.id.clone()))
@@ -6769,11 +7727,11 @@ impl RuntimeBridge {
             .active_session()
             .and_then(|s| s.reasoning_effort.as_deref())
             .or_else(|| {
-                self.runtime
-                    .agent_preferences()
-                    .default_reasoning_effort()
-                    .as_deref()
-                    .map(|_| "")
+                if self.active_session_id.is_none() {
+                    self.draft_reasoning_effort.as_deref()
+                } else {
+                    None
+                }
             })
             .filter(|s| !s.is_empty());
         let fallback = self.runtime.agent_preferences().default_reasoning_effort();
@@ -6872,6 +7830,15 @@ impl RuntimeBridge {
 
     pub fn set_startup_surface(&mut self, surface: StartupSurface, cx: &mut Context<Self>) {
         self.startup_surface = surface;
+        let mode = surface.to_startup_mode();
+        let env = self.envelope(FrontendCommand::SetStartupMode { mode }, None);
+        let res = self.runtime.dispatch_result(env);
+        if res.is_ok() {
+            self.bootstrap.startup_mode = mode;
+            self.bootstrap.settings.startup_mode = mode;
+        } else if let Err(err) = res {
+            self.record_result(Err(err));
+        }
         self.save_gpui_preferences();
         cx.notify();
     }
@@ -7786,7 +8753,11 @@ impl RuntimeBridge {
         let session_id = match self.active_session_id.clone() {
             Some(id) => id,
             None => {
-                self.new_session(cx);
+                self.create_session_with_isolation(
+                    skarn_protocol::WorkspaceIsolation::Direct,
+                    None,
+                    cx,
+                );
                 match self.active_session_id.clone() {
                     Some(id) => id,
                     None => return Err("Could not create a new session.".to_string()),
@@ -8061,6 +9032,11 @@ impl RuntimeBridge {
         match self.runtime.set_active_model(&model_id) {
             Ok(canonical) => {
                 self.selected_model_id = Some(canonical.clone());
+                if self.active_session_id.is_none()
+                    && self.resolved_draft_plane().id.is_native_skarn()
+                {
+                    self.draft_model_id = Some(canonical.clone());
+                }
                 self.last_error = None;
                 if let Some(sid) = self.active_session_id.clone() {
                     let has_turns = self
@@ -8090,9 +9066,10 @@ impl RuntimeBridge {
 
     /// Atomically switch both execution plane and active model.
     ///
-    /// If the target plane switch fails (e.g. mid-stream turn running or plane
-    /// unavailable), `model_id` is left untouched. If `set_active_model` fails
-    /// after switching planes, the previous plane is restored.
+    /// When `active_session_id == None` (empty welcome screen), updates and persists
+    /// the draft plane + model with zero error toast and zero empty ghost sessions.
+    /// When `active_session_id == Some(id)`, switches the active session atomically
+    /// and rolls back on failure.
     pub fn select_plane_and_model(
         &mut self,
         plane_id: skarn_protocol::PlaneId,
@@ -8103,14 +9080,9 @@ impl RuntimeBridge {
         let switching_plane = prev_plane_id != plane_id;
         let has_session = self.active_session_id.is_some();
 
-        if switching_plane {
-            if !has_session {
-                if !plane_id.is_native_skarn() {
-                    let err = ProtocolErrorDto::new(
-                        "session_not_found",
-                        "No active session is selected.",
-                        false,
-                    );
+        if !has_session {
+            if let Err(err) = self.validate_plane_selectable(&plane_id) {
+                if switching_plane {
                     self.push_toast(
                         ToastTone::Warn,
                         "Could not switch execution plane",
@@ -8118,10 +9090,50 @@ impl RuntimeBridge {
                         None,
                         cx,
                     );
-                    cx.notify();
-                    return Err(err);
                 }
-            } else if let Err(err) = self.set_session_plane(plane_id.clone()) {
+                cx.notify();
+                return Err(err);
+            }
+            let prev_draft_plane = self.draft_plane_id.clone();
+            let prev_draft_model = self.draft_model_id.clone();
+            let prev_draft_effort = self.draft_reasoning_effort.clone();
+            if plane_id.is_native_skarn() {
+                match self.runtime.set_active_model(&model_id) {
+                    Ok(canonical) => {
+                        self.selected_model_id = Some(canonical.clone());
+                        self.draft_plane_id = Some(plane_id.clone());
+                        self.draft_model_id = Some(canonical);
+                        if switching_plane {
+                            self.draft_reasoning_effort = None;
+                        }
+                        self.last_error = None;
+                        self.persist_last_execution_plane(&plane_id);
+                        cx.notify();
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        self.draft_plane_id = prev_draft_plane;
+                        self.draft_model_id = prev_draft_model;
+                        self.draft_reasoning_effort = prev_draft_effort;
+                        self.last_error = Some(err.message.clone());
+                        cx.notify();
+                        return Err(err);
+                    }
+                }
+            }
+            self.draft_plane_id = Some(plane_id.clone());
+            self.draft_model_id = Some(model_id);
+            if switching_plane {
+                self.draft_reasoning_effort = None;
+            }
+            self.last_error = None;
+            self.persist_last_execution_plane(&plane_id);
+            cx.notify();
+            return Ok(());
+        }
+
+        if switching_plane {
+            if let Err(err) = self.set_session_plane(plane_id.clone()) {
                 self.push_toast(
                     ToastTone::Warn,
                     "Could not switch execution plane",
@@ -8163,7 +9175,7 @@ impl RuntimeBridge {
             }
             Err(err) => {
                 // Roll back plane switch so plane_id and model_id remain atomic.
-                if switching_plane && has_session {
+                if switching_plane {
                     let _ = self.set_session_plane(prev_plane_id);
                 }
                 self.last_error = Some(err.message.clone());
@@ -8176,6 +9188,8 @@ impl RuntimeBridge {
 
     pub fn set_reasoning_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
         let Some(sid) = self.active_session_id.clone() else {
+            self.draft_reasoning_effort = effort;
+            cx.notify();
             return;
         };
         let env = self.envelope(
@@ -10425,6 +11439,9 @@ impl RuntimeBridge {
         self.inspector_overview_mode = false;
         self.overview_popover_open = false;
         self.inspector_tab = InspectorTab::Terminal;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.remove(&sid);
+        }
         self.pending_terminal_focus = true;
         let payload = if trimmed.ends_with('\n') || trimmed.ends_with('\r') {
             trimmed.to_string()
@@ -10880,7 +11897,110 @@ impl RuntimeBridge {
 
     fn clear_reply_state(&mut self) {
         self.reply_target = None;
+        self.edit_target = None;
+        self.pending_edit_load = None;
         self.pending_composer_focus = false;
+    }
+
+    pub fn active_edit_target(&self) -> Option<&ComposerEditTarget> {
+        self.edit_target
+            .as_ref()
+            .filter(|e| self.active_session_id.as_ref() == Some(&e.session_id))
+    }
+
+    pub fn has_pending_edit_load(&self) -> bool {
+        self.pending_edit_load.is_some()
+    }
+
+    pub fn take_pending_edit_load(&mut self) -> Option<ComposerEditTarget> {
+        self.pending_edit_load.take()
+    }
+
+    pub fn begin_edit_prompt(
+        &mut self,
+        message_id: String,
+        full_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_active_turn_running() {
+            self.push_toast(
+                ToastTone::Warn,
+                "Stop the current run before editing an earlier prompt",
+                None,
+                None,
+                cx,
+            );
+            return;
+        }
+        let Some(session_id) = self.active_session_id.clone() else {
+            return;
+        };
+        let Ok(mid) = skarn_protocol::MessageId::new(message_id) else {
+            return;
+        };
+        let target = ComposerEditTarget {
+            session_id,
+            message_id: mid,
+            original_text: full_text,
+        };
+        self.edit_target = Some(target.clone());
+        self.pending_edit_load = Some(target);
+        self.reply_target = None;
+        self.pending_composer_focus = true;
+        cx.notify();
+    }
+
+    pub fn clear_edit_target(&mut self, cx: &mut Context<Self>) {
+        let cleared = self.edit_target.take().is_some();
+        let cleared_load = self.pending_edit_load.take().is_some();
+        let cleared_focus = std::mem::take(&mut self.pending_composer_focus);
+        if cleared || cleared_load || cleared_focus {
+            cx.notify();
+        }
+    }
+
+    pub fn edit_message_checked(
+        &mut self,
+        session_id: SessionId,
+        message_id: skarn_protocol::MessageId,
+        content: String,
+        attachments: Vec<AttachmentDto>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let has_images = attachments
+            .iter()
+            .any(|a| a.kind == skarn_protocol::AttachmentKindDto::Image);
+        if content.trim().is_empty() && attachments.is_empty() && !has_images {
+            return Err("Edited prompt cannot be empty.".to_string());
+        }
+        if self.is_active_turn_running() {
+            return Err("Stop the current run before editing an earlier prompt.".to_string());
+        }
+        self.dismissed_turn_error_for = None;
+        let res = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::EditMessage {
+                session_id: session_id.clone(),
+                message_id,
+                content,
+                attachments,
+            },
+            Some(session_id.clone()),
+        ));
+        match res {
+            Ok(_) => {
+                self.edit_target = None;
+                self.pending_edit_load = None;
+                self.pending_turn_start_ms.insert(session_id, now_unix_ms());
+                self.ensure_turn_timer(cx);
+                self.resync_from_runtime();
+                cx.notify();
+                Ok(())
+            }
+            Err(err) => {
+                self.last_error = Some(err.message.clone());
+                Err(err.message)
+            }
+        }
     }
 
     pub fn active_reply_target(&self) -> Option<&ComposerReplyTarget> {

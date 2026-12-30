@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
-use skarn_protocol::{PlaneAuthState, PlaneId, PlaneModelOptionDto};
+use skarn_protocol::{PlaneAuthState, PlaneId, PlaneModelOptionDto, PlaneSlashCommand};
 
 use crate::cli_process::{looks_like_auth_error, run_bounded_cli_probe, sanitize_diagnostic_text};
 
@@ -38,8 +38,29 @@ pub const DISCOVERY_PROBE_TIMEOUT: Duration = AUTH_PROBE_TIMEOUT;
 /// Environment variables forcing `agy` to store and read tokens strictly inside
 /// Skarn's isolated profile directory instead of Windows Credential Manager / OS keychain.
 pub const AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+pub const AGY_ACP_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_ACP_FORCE_FILE_TOKEN_STORAGE";
 pub const AGY_ACP_FORCE_FILE_STORAGE_ENV: &str = "AGY_ACP_FORCE_FILE_STORAGE";
+pub const AGY_CLI_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 pub const GEMINI_HOME_ENV: &str = "GEMINI_HOME";
+pub const HOME_ENV: &str = "HOME";
+pub const USERPROFILE_ENV: &str = "USERPROFILE";
+
+/// Relative subdirectory name passed to `agy acp --app-data-dir` so Go's
+/// `filepath.Join(geminiDir, appDataDir)` resolves cleanly to `<root>/app-data`
+/// on Windows instead of producing malformed `<geminiDir>\C:\...` paths.
+pub const AGY_ACP_APP_DATA_SUBDIR: &str = "app-data";
+
+/// Relative subdirectory under `<skarn_app_data>/profiles/antigravity` used as a
+/// synthetic `HOME`/`USERPROFILE` for isolated `agy usage --json` queries.
+pub const AGY_USAGE_HOME_SUBDIR: &str = "usage-home";
+
+/// Source token filename written by `agy acp --login` inside `app-data` and
+/// expected under `<usage-home>/.gemini/antigravity-cli/`.
+pub const AGY_OAUTH_TOKEN_FILE: &str = "antigravity-oauth-token";
+
+/// Tiny non-secret metadata stamp recording source length and mtime nanos to avoid
+/// redundant byte copies and token-refresh thrashing.
+pub const AGY_USAGE_SOURCE_STAMP_FILE: &str = ".source-stamp";
 
 /// Canonical Skarn-managed isolated Antigravity profile directories.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,32 +68,194 @@ pub struct AntigravityProfilePaths {
     pub root: PathBuf,
     pub gemini_home: PathBuf,
     pub app_data_dir: PathBuf,
+    pub usage_home: PathBuf,
 }
 
-/// Derive Skarn's isolated Antigravity profile directory pair under `skarn_app_data_dir`.
+/// Derive Skarn's isolated Antigravity profile directory layout under `skarn_app_data_dir`.
+/// Strips any Windows verbatim (`\\?\`) prefix so downstream Go CLIs and shells receive clean paths.
 pub fn antigravity_profile_paths(skarn_app_data_dir: &Path) -> AntigravityProfilePaths {
-    let root = skarn_app_data_dir.join("profiles").join("antigravity");
+    let base = skarn_fs::strip_verbatim_path(skarn_app_data_dir);
+    let root = base.join("profiles").join("antigravity");
     let gemini_home = root.join("gemini");
-    let app_data_dir = root.join("app-data");
+    let app_data_dir = root.join(AGY_ACP_APP_DATA_SUBDIR);
+    let usage_home = root.join(AGY_USAGE_HOME_SUBDIR);
     AntigravityProfilePaths {
         root,
         gemini_home,
         app_data_dir,
+        usage_home,
+    }
+}
+
+fn set_owner_only_dir_perms(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+fn set_owner_only_file_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Source token path managed by `agy acp --login` inside Skarn's isolated profile.
+/// Never read, log, or parse the contents of this file.
+pub fn antigravity_source_token_path(paths: &AntigravityProfilePaths) -> PathBuf {
+    paths.app_data_dir.join(AGY_OAUTH_TOKEN_FILE)
+}
+
+/// Target token path inside Skarn's isolated `usage-home` bridge directory.
+pub fn antigravity_usage_home_token_path(paths: &AntigravityProfilePaths) -> PathBuf {
+    paths
+        .usage_home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join(AGY_OAUTH_TOKEN_FILE)
+}
+
+/// Path to the non-secret source metadata fingerprint stored inside `usage-home`.
+pub fn antigravity_usage_home_stamp_path(paths: &AntigravityProfilePaths) -> PathBuf {
+    paths.usage_home.join(AGY_USAGE_SOURCE_STAMP_FILE)
+}
+
+fn source_metadata_fingerprint(meta: &std::fs::Metadata) -> String {
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{}\n", meta.len(), mtime_nanos)
+}
+
+/// Return the current source token metadata fingerprint (`len:mtime_nanos`) without
+/// opening or reading the token file contents.
+pub fn antigravity_source_token_fingerprint(paths: &AntigravityProfilePaths) -> Option<String> {
+    let meta = std::fs::metadata(antigravity_source_token_path(paths)).ok()?;
+    meta.is_file().then(|| source_metadata_fingerprint(&meta))
+}
+
+/// Synchronize `<profile>/app-data/antigravity-oauth-token` to
+/// `<usage-home>/.gemini/antigravity-cli/antigravity-oauth-token` via raw byte copy
+/// gated by a source-metadata fingerprint (file length + modified nanos).
+///
+/// - Never reads, parses, or logs token file contents.
+/// - Never writes back to `app-data/antigravity-oauth-token`.
+/// - Removes any stale copy and stamp in `usage-home` when the source token is absent
+///   and returns `Ok(false)`.
+/// - Skips re-copying when the source metadata fingerprint matches `<usage-home>/.source-stamp`
+///   and the target file already exists (unless `force_resync` is `true`).
+pub fn sync_antigravity_usage_home(
+    paths: &AntigravityProfilePaths,
+    force_resync: bool,
+) -> io::Result<bool> {
+    let source = antigravity_source_token_path(paths);
+    let target = antigravity_usage_home_token_path(paths);
+    let stamp = antigravity_usage_home_stamp_path(paths);
+
+    let meta = match std::fs::metadata(&source) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            remove_file_if_exists(&target)?;
+            remove_file_if_exists(&stamp)?;
+            return Ok(false);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            remove_file_if_exists(&target)?;
+            remove_file_if_exists(&stamp)?;
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let fingerprint = source_metadata_fingerprint(&meta);
+    if !force_resync
+        && target.is_file()
+        && std::fs::read_to_string(&stamp).ok().as_deref() == Some(fingerprint.as_str())
+    {
+        return Ok(true);
+    }
+
+    let gemini_dir = paths.usage_home.join(".gemini");
+    let target_dir = gemini_dir.join("antigravity-cli");
+    for dir in [&paths.usage_home, &gemini_dir, &target_dir] {
+        std::fs::create_dir_all(dir)?;
+        set_owner_only_dir_perms(dir);
+    }
+
+    std::fs::copy(&source, &target)?;
+    set_owner_only_file_perms(&target);
+    std::fs::write(&stamp, &fingerprint)?;
+    set_owner_only_file_perms(&stamp);
+    Ok(true)
+}
+
+/// Remove the `usage-home` bridge directory (stale token copy and metadata stamp).
+pub fn clear_antigravity_usage_home(paths: &AntigravityProfilePaths) -> io::Result<()> {
+    remove_file_if_exists(&antigravity_usage_home_token_path(paths))?;
+    remove_file_if_exists(&antigravity_usage_home_stamp_path(paths))?;
+    match std::fs::remove_dir_all(&paths.usage_home) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
 /// Ensure Skarn's isolated Antigravity profile directories exist with owner-only
 /// permissions (`0o700`) on Unix.
 pub fn ensure_antigravity_profile_dirs(paths: &AntigravityProfilePaths) -> io::Result<()> {
-    for dir in [&paths.root, &paths.gemini_home, &paths.app_data_dir] {
+    for dir in [
+        &paths.root,
+        &paths.gemini_home,
+        &paths.app_data_dir,
+        &paths.usage_home,
+    ] {
         std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        }
+        set_owner_only_dir_perms(dir);
     }
     Ok(())
+}
+
+/// Canonical isolated environment pairs injected into every `agy usage --json` probe.
+pub fn antigravity_usage_home_env(paths: &AntigravityProfilePaths) -> Vec<(String, String)> {
+    let usage_home = skarn_fs::display_path(&paths.usage_home);
+    vec![
+        (
+            AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
+            "1".to_owned(),
+        ),
+        (
+            AGY_ACP_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
+            "1".to_owned(),
+        ),
+        (
+            AGY_CLI_DISABLE_AUTO_UPDATE_ENV.to_owned(),
+            "true".to_owned(),
+        ),
+        (HOME_ENV.to_owned(), usage_home.clone()),
+        (USERPROFILE_ENV.to_owned(), usage_home),
+    ]
 }
 
 /// Canonical isolated environment pairs injected into every `agy` subprocess Skarn launches.
@@ -83,18 +266,26 @@ pub fn antigravity_isolated_env(paths: &AntigravityProfilePaths) -> Vec<(String,
             AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
             "1".to_owned(),
         ),
+        (
+            AGY_ACP_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
+            "1".to_owned(),
+        ),
         (AGY_ACP_FORCE_FILE_STORAGE_ENV.to_owned(), "1".to_owned()),
         (GEMINI_HOME_ENV.to_owned(), gemini),
     ]
 }
 
 /// Consistent `--gemini-dir` / `--app-data-dir` argv pair passed to every `agy acp` invocation.
+///
+/// Uses `paths.root` as `--gemini-dir` and the relative subdirectory name [`AGY_ACP_APP_DATA_SUBDIR`]
+/// (`"app-data"`) as `--app-data-dir` because `agy acp` joins the two paths internally for logs
+/// and runtime state (`<root>/app-data`).
 pub fn antigravity_acp_profile_args(paths: &AntigravityProfilePaths) -> Vec<String> {
     vec![
         "--gemini-dir".to_owned(),
-        skarn_fs::display_path(&paths.gemini_home),
+        skarn_fs::display_path(&paths.root),
         "--app-data-dir".to_owned(),
-        skarn_fs::display_path(&paths.app_data_dir),
+        AGY_ACP_APP_DATA_SUBDIR.to_owned(),
     ]
 }
 
@@ -132,18 +323,28 @@ pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> String {
 /// Canonical reasoning/thinking effort suffix tiers recognized in live model slugs.
 const EFFORT_SUFFIXES: &[&str] = &["xhigh", "high", "medium", "low", "minimal", "max"];
 
+/// Optional callback notified (outside the cache mutex) whenever a plane's
+/// advertised slash commands change via [`PlaneDiscoveryCache::set_slash_commands`].
+pub type DiscoveryChangeListener = std::sync::Arc<dyn Fn(&PlaneId) + Send + Sync>;
+
 /// Thread-safe, zero-I/O cache of probed auth state, account label, and live discovered models
 /// shared between `PlaneUpdater`, `AcpPlane`, and `SkarnRuntime::available_planes`.
 #[derive(Default)]
 pub struct PlaneDiscoveryCache {
     entries: Mutex<BTreeMap<PlaneId, CachedDiscovery>>,
+    change_listener: Mutex<Option<DiscoveryChangeListener>>,
 }
+
+/// Maximum wait after `session/new` response for `available_commands_update`
+/// (live `agy.exe 1.6.5` emits it ~62–78ms after `session/new`).
+pub const ACP_COMMANDS_DRAIN_TIMEOUT: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Debug, Default)]
 pub struct CachedDiscovery {
     pub auth_state: PlaneAuthState,
     pub account_label: Option<String>,
     pub models: Vec<PlaneModelOptionDto>,
+    pub slash_commands: Vec<PlaneSlashCommand>,
     pub last_refresh_status: Option<String>,
 }
 
@@ -161,6 +362,549 @@ pub enum ModelProbeOutcome {
     TimedOut(Duration),
     Failed(String),
     Unsupported,
+}
+
+/// Combined outcome of probing isolated Antigravity auth + live models via unmodified `agy acp`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AgyAcpProbeResult {
+    Authenticated {
+        account_label: Option<String>,
+        models: Vec<PlaneModelOptionDto>,
+        slash_commands: Vec<PlaneSlashCommand>,
+    },
+    AuthRequired {
+        reason: Option<String>,
+    },
+    TimedOut(Duration),
+    /// The executable did not speak ACP JSON-RPC or exited before answering.
+    ProtocolUnavailable {
+        reason: Option<String>,
+    },
+}
+
+/// Maximum character length for sanitized ACP probe / login diagnostics.
+const MAX_PROBE_DIAGNOSTIC_CHARS: usize = 160;
+
+/// Redact email-like tokens (`local@domain.tld`) so stderr/errors never leak personal addresses.
+pub fn redact_emails(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let is_email_local =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-');
+    let is_email_domain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-');
+
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            // Walk back over local part already copied into `out`.
+            let mut local_start = out.len();
+            while local_start > 0 && is_email_local(out.as_bytes()[local_start - 1]) {
+                local_start -= 1;
+            }
+            let local_len = out.len() - local_start;
+            // Walk forward over domain part.
+            let mut dom_end = i + 1;
+            while dom_end < bytes.len() && is_email_domain(bytes[dom_end]) {
+                dom_end += 1;
+            }
+            let domain = &input[i + 1..dom_end];
+            let trimmed_domain = domain.trim_end_matches('.');
+            let has_tld = trimmed_domain.rsplit_once('.').is_some_and(|(host, tld)| {
+                !host.is_empty() && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+            });
+            let preceded_by_scheme_sep =
+                local_start >= 3 && &out[local_start - 3..local_start] == "://";
+            if local_len > 0 && has_tld && !preceded_by_scheme_sep {
+                out.truncate(local_start);
+                out.push_str("<email>");
+                let trailing_dots = domain.len() - trimmed_domain.len();
+                i = dom_end - trailing_dots;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Sanitize and collapse an ACP probe diagnostic to a single safe line (redacts tokens and emails).
+pub fn sanitize_probe_diagnostic(raw: &str) -> String {
+    sanitize_login_diagnostic(raw, None)
+}
+
+/// Sanitize and collapse an OAuth login diagnostic to a single safe line
+/// (redacts submitted OAuth codes, tokens, URL userinfo, and emails).
+pub fn sanitize_login_diagnostic(raw: &str, submitted_code: Option<&str>) -> String {
+    let scrubbed = match submitted_code.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(code) => raw.replace(code, "***"),
+        None => raw.to_owned(),
+    };
+    let clean = redact_emails(&sanitize_diagnostic_text(&scrubbed));
+    let first_line = clean
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    truncate_utf8_chars(first_line, MAX_PROBE_DIAGNOSTIC_CHARS)
+}
+
+/// Extract the sanitized tier name from an ACP `session/new` response
+/// (`_meta.antigravity.tier.name`) without any generic fallback label.
+pub fn extract_acp_tier_name(result: &Value) -> Option<String> {
+    result
+        .pointer("/_meta/antigravity/tier/name")
+        .and_then(Value::as_str)
+        .and_then(sanitize_account_label)
+}
+
+/// Extract a safe, non-secret display label from an ACP `session/new` response
+/// (`_meta.antigravity.tier.name`), falling back to `"Google OAuth (isolated)"`.
+pub fn extract_acp_account_label(result: &Value) -> Option<String> {
+    extract_acp_tier_name(result).or_else(|| Some("Google OAuth (isolated)".to_owned()))
+}
+
+/// Parse an ACP `session/update` `available_commands_update` payload into
+/// deduplicated [`PlaneSlashCommand`] entries (full replacement snapshot).
+///
+/// Accepts either the inner `update` object or the outer `params` object
+/// (`{ sessionId, update: { ... } }`). Tolerates both v1 entries
+/// (`name`, `description`, optional `input.hint`) and v2 entries
+/// (`type: "command"`), ignoring entries with unknown non-empty `type` values.
+/// Trims command names, strips any leading `/`, skips empty names, and
+/// deduplicates case-insensitively keeping the first occurrence.
+pub fn parse_available_commands_update(payload: &Value) -> Option<Vec<PlaneSlashCommand>> {
+    let update = payload.get("update").unwrap_or(payload);
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("available_commands_update") {
+        return None;
+    }
+    let arr = update.get("availableCommands").and_then(Value::as_array)?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(entry_type) = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !entry_type.eq_ignore_ascii_case("command") {
+                continue;
+            }
+        }
+        let Some(raw_name) = obj.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = raw_name.trim().trim_start_matches('/').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let input_hint = item
+            .pointer("/input/hint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(PlaneSlashCommand {
+            name: name.to_owned(),
+            description,
+            input_hint,
+        });
+    }
+    Some(out)
+}
+
+/// Run a bounded, zero-LLM-token ACP JSON-RPC probe (`initialize` -> `session/new` ->
+/// bounded `available_commands_update` drain -> `session/close`) against unmodified `agy acp`
+/// using Skarn's isolated profile arguments and env.
+///
+/// Never reads credential files directly and tears down the child process tree cleanly on exit or timeout.
+pub async fn probe_antigravity_acp(
+    exe: &Path,
+    profile_args: &[String],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> AgyAcpProbeResult {
+    probe_antigravity_acp_in_cwd(exe, profile_args, extra_env, None, timeout).await
+}
+
+/// Same as [`probe_antigravity_acp`], optionally scoping `session/new` to `workspace_cwd`
+/// so repo-local `.agents/skills/*` commands are advertised as well.
+pub async fn probe_antigravity_acp_in_cwd(
+    exe: &Path,
+    profile_args: &[String],
+    extra_env: &[(&str, &str)],
+    workspace_cwd: Option<&Path>,
+    timeout: Duration,
+) -> AgyAcpProbeResult {
+    let mut args = Vec::with_capacity(1 + profile_args.len());
+    args.push("acp".to_owned());
+    args.extend(profile_args.iter().cloned());
+    probe_antigravity_acp_with_session_result_in_cwd(exe, &args, extra_env, workspace_cwd, timeout)
+        .await
+        .0
+}
+
+/// Run a bounded, zero-LLM-token ACP JSON-RPC probe using caller-provided full `launch_args`
+/// (e.g. `["acp", "--gemini-dir", ...]` for `agy`, or `["--gemini-dir", ...]` for `antigravity-acp`).
+///
+/// Returns both [`AgyAcpProbeResult`] and the raw `session/new` JSON result when authenticated so
+/// callers can inspect `_meta.antigravity` tier/quota metadata without a second subprocess.
+pub async fn probe_antigravity_acp_with_session_result(
+    exe: &Path,
+    launch_args: &[String],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> (AgyAcpProbeResult, Option<Value>) {
+    probe_antigravity_acp_with_session_result_in_cwd(exe, launch_args, extra_env, None, timeout)
+        .await
+}
+
+/// Same as [`probe_antigravity_acp_with_session_result`], optionally scoping `session/new`
+/// to `workspace_cwd` (falling back to the OS temp dir when `None` or missing).
+pub async fn probe_antigravity_acp_with_session_result_in_cwd(
+    exe: &Path,
+    launch_args: &[String],
+    extra_env: &[(&str, &str)],
+    workspace_cwd: Option<&Path>,
+    timeout: Duration,
+) -> (AgyAcpProbeResult, Option<Value>) {
+    use serde_json::json;
+    use tokio::io::BufReader;
+
+    use crate::cli_process::{
+        canonical_cwd_path, canonical_cwd_string, finish_stderr_drain, parse_jsonrpc_frame,
+        read_bounded_line, spawn_stderr_drain, write_json_line, BoundedLine, JsonRpcFrame,
+        ManagedChild, StderrRing, MAX_STDIO_LINE_BYTES,
+    };
+
+    let raw_cwd = workspace_cwd
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let cwd = canonical_cwd_path(&raw_cwd);
+    let cwd_str = canonical_cwd_string(&cwd);
+
+    let mut child = match ManagedChild::spawn(exe, launch_args, &cwd, extra_env, true) {
+        Ok(c) => c,
+        Err(err) => {
+            let reason = sanitize_probe_diagnostic(&format!("failed to start: {err}"));
+            return (
+                AgyAcpProbeResult::ProtocolUnavailable {
+                    reason: (!reason.is_empty()).then_some(reason),
+                },
+                None,
+            );
+        }
+    };
+    let (stderr_ring, stderr_task) = match child.take_stderr() {
+        Some(stderr) => spawn_stderr_drain(stderr),
+        None => (StderrRing::new(), tokio::spawn(async {})),
+    };
+    let Some(mut stdin) = child.take_stdin() else {
+        child.terminate_tree().await;
+        let stderr_text = finish_stderr_drain(stderr_task, &stderr_ring).await;
+        let clean = sanitize_probe_diagnostic(&stderr_text);
+        return (
+            AgyAcpProbeResult::ProtocolUnavailable {
+                reason: Some(if clean.is_empty() {
+                    "stdin pipe unavailable".to_owned()
+                } else {
+                    clean
+                }),
+            },
+            None,
+        );
+    };
+    let Some(stdout_raw) = child.take_stdout() else {
+        drop(stdin);
+        child.terminate_tree().await;
+        let stderr_text = finish_stderr_drain(stderr_task, &stderr_ring).await;
+        let clean = sanitize_probe_diagnostic(&stderr_text);
+        return (
+            AgyAcpProbeResult::ProtocolUnavailable {
+                reason: Some(if clean.is_empty() {
+                    "stdout pipe unavailable".to_owned()
+                } else {
+                    clean
+                }),
+            },
+            None,
+        );
+    };
+    let mut stdout = BufReader::new(stdout_raw);
+    let mut line_buf = Vec::with_capacity(4096);
+
+    let outcome = tokio::time::timeout(timeout, async {
+        let init_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "skarn",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }
+        });
+        if write_json_line(&mut stdin, &init_msg).await.is_err() {
+            return (
+                AgyAcpProbeResult::ProtocolUnavailable {
+                    reason: Some("ACP stdin closed during initialize".to_owned()),
+                },
+                None,
+            );
+        }
+
+        // Wait for initialize response (id == 1).
+        loop {
+            match read_bounded_line(&mut stdout, &mut line_buf, MAX_STDIO_LINE_BYTES).await {
+                Ok(BoundedLine::Line(line)) => {
+                    if let Ok(JsonRpcFrame::Response { id, error, .. }) = parse_jsonrpc_frame(&line)
+                    {
+                        if id.as_u64() == Some(1) {
+                            if let Some(err) = error {
+                                let clean = sanitize_probe_diagnostic(&err.message);
+                                if err.code == -32000 || looks_like_auth_error(&err.message) {
+                                    return (
+                                        AgyAcpProbeResult::AuthRequired {
+                                            reason: (!clean.is_empty()).then_some(clean),
+                                        },
+                                        None,
+                                    );
+                                }
+                                return (
+                                    AgyAcpProbeResult::ProtocolUnavailable {
+                                        reason: (!clean.is_empty()).then_some(clean),
+                                    },
+                                    None,
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+                Ok(BoundedLine::Eof) => {
+                    return (
+                        AgyAcpProbeResult::ProtocolUnavailable {
+                            reason: Some("process exited before initialize response".to_owned()),
+                        },
+                        None,
+                    );
+                }
+                Ok(BoundedLine::TooLong(_)) => {
+                    return (
+                        AgyAcpProbeResult::ProtocolUnavailable {
+                            reason: Some("ACP initialize response exceeded size limit".to_owned()),
+                        },
+                        None,
+                    );
+                }
+                Err(err) => {
+                    let clean = sanitize_probe_diagnostic(&err.to_string());
+                    return (
+                        AgyAcpProbeResult::ProtocolUnavailable {
+                            reason: (!clean.is_empty()).then_some(clean),
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+
+        let new_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd_str,
+                "mcpServers": [],
+            }
+        });
+        if write_json_line(&mut stdin, &new_msg).await.is_err() {
+            return (
+                AgyAcpProbeResult::ProtocolUnavailable {
+                    reason: Some("ACP stdin closed during session/new".to_owned()),
+                },
+                None,
+            );
+        }
+
+        // Wait for session/new response (id == 2), capturing any early `available_commands_update`.
+        let mut slash_commands: Vec<PlaneSlashCommand> = Vec::new();
+        let mut saw_commands_update = false;
+        let (session_res, sid_opt) = loop {
+            match read_bounded_line(&mut stdout, &mut line_buf, MAX_STDIO_LINE_BYTES).await {
+                Ok(BoundedLine::Line(line)) => match parse_jsonrpc_frame(&line) {
+                    Ok(JsonRpcFrame::Notification { method, params })
+                        if method == "session/update" =>
+                    {
+                        if let Some(cmds) = parse_available_commands_update(&params) {
+                            saw_commands_update = true;
+                            if !cmds.is_empty() || slash_commands.is_empty() {
+                                slash_commands = cmds;
+                            }
+                        }
+                    }
+                    Ok(JsonRpcFrame::Response { id, result, error }) if id.as_u64() == Some(2) => {
+                        if let Some(err) = error {
+                            let clean = sanitize_probe_diagnostic(&err.message);
+                            if err.code == -32000 || looks_like_auth_error(&err.message) {
+                                return (
+                                    AgyAcpProbeResult::AuthRequired {
+                                        reason: (!clean.is_empty()).then_some(clean),
+                                    },
+                                    None,
+                                );
+                            }
+                            return (
+                                AgyAcpProbeResult::ProtocolUnavailable {
+                                    reason: (!clean.is_empty()).then_some(clean),
+                                },
+                                None,
+                            );
+                        }
+                        let res = result.unwrap_or(Value::Null);
+                        let sid = res
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        break (res, sid);
+                    }
+                    _ => {}
+                },
+                Ok(BoundedLine::Eof) => {
+                    return (
+                        AgyAcpProbeResult::ProtocolUnavailable {
+                            reason: Some("process exited before session/new response".to_owned()),
+                        },
+                        None,
+                    );
+                }
+                Ok(BoundedLine::TooLong(_)) => {
+                    return (
+                        AgyAcpProbeResult::ProtocolUnavailable {
+                            reason: Some("ACP session/new response exceeded size limit".to_owned()),
+                        },
+                        None,
+                    );
+                }
+                Err(err) => {
+                    let clean = sanitize_probe_diagnostic(&err.to_string());
+                    return (
+                        AgyAcpProbeResult::ProtocolUnavailable {
+                            reason: (!clean.is_empty()).then_some(clean),
+                        },
+                        None,
+                    );
+                }
+            }
+        };
+
+        // Drain post-`session/new` notifications briefly for `available_commands_update`,
+        // returning immediately once it arrives (typically ~60–80ms on live `agy acp`).
+        if !saw_commands_update {
+            let drain_deadline = tokio::time::Instant::now() + ACP_COMMANDS_DRAIN_TIMEOUT;
+            loop {
+                let remaining =
+                    drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(
+                    remaining,
+                    read_bounded_line(&mut stdout, &mut line_buf, MAX_STDIO_LINE_BYTES),
+                )
+                .await
+                {
+                    Ok(Ok(BoundedLine::Line(line))) => {
+                        if let Ok(JsonRpcFrame::Notification { method, params }) =
+                            parse_jsonrpc_frame(&line)
+                        {
+                            if method == "session/update" {
+                                if let Some(cmds) = parse_available_commands_update(&params) {
+                                    slash_commands = cmds;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ok(BoundedLine::TooLong(_))) => continue,
+                    _ => break,
+                }
+            }
+        }
+
+        let models = session_res
+            .get("models")
+            .map(parse_acp_available_models)
+            .unwrap_or_default();
+        let account_label = extract_acp_account_label(&session_res);
+        if let Some(sid) = sid_opt.as_deref() {
+            let close_msg = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/close",
+                "params": { "sessionId": sid },
+            });
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                write_json_line(&mut stdin, &close_msg),
+            )
+            .await;
+        }
+        (
+            AgyAcpProbeResult::Authenticated {
+                account_label,
+                models,
+                slash_commands,
+            },
+            Some(session_res),
+        )
+    })
+    .await;
+
+    drop(stdin);
+    drop(stdout);
+    child.terminate_tree().await;
+    let stderr_text = finish_stderr_drain(stderr_task, &stderr_ring).await;
+    let stderr_reason = {
+        let clean = sanitize_probe_diagnostic(&stderr_text);
+        (!clean.is_empty()).then_some(clean)
+    };
+
+    match outcome {
+        Ok((AgyAcpProbeResult::ProtocolUnavailable { reason }, _)) => {
+            let final_reason = match (stderr_reason, reason) {
+                (Some(stderr), _) => Some(stderr),
+                (None, r) => r,
+            };
+            (
+                AgyAcpProbeResult::ProtocolUnavailable {
+                    reason: final_reason,
+                },
+                None,
+            )
+        }
+        Ok(other) => other,
+        Err(_) => (AgyAcpProbeResult::TimedOut(timeout), None),
+    }
 }
 
 impl PlaneDiscoveryCache {
@@ -185,6 +929,7 @@ impl PlaneDiscoveryCache {
             PlaneAuthState::AuthRequired | PlaneAuthState::NotInstalled
         ) {
             entry.models.clear();
+            entry.slash_commands.clear();
             entry.account_label = None;
         }
     }
@@ -197,6 +942,55 @@ impl PlaneDiscoveryCache {
         }
     }
 
+    /// Register a listener invoked (outside the `entries` lock) whenever
+    /// [`Self::set_slash_commands`] updates a plane's cached command list.
+    pub fn set_change_listener(&self, listener: DiscoveryChangeListener) {
+        *self
+            .change_listener
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(listener);
+    }
+
+    /// Store a full replacement snapshot of advertised plane slash commands.
+    /// Retains previously cached non-empty commands when an empty slice arrives
+    /// (use `set_auth_state(AuthRequired | NotInstalled)` to clear on auth loss).
+    pub fn set_slash_commands(&self, plane_id: &PlaneId, slash_commands: Vec<PlaneSlashCommand>) {
+        if slash_commands.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = map.entry(plane_id.clone()).or_default();
+            if entry.slash_commands == slash_commands {
+                false
+            } else {
+                entry.slash_commands = slash_commands;
+                true
+            }
+        };
+        if changed {
+            let listener = self
+                .change_listener
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(cb) = listener {
+                cb(plane_id);
+            }
+        }
+    }
+
+    pub fn set_account_label(&self, plane_id: &PlaneId, account_label: Option<String>) {
+        let cleaned = account_label.and_then(|s| sanitize_account_label(&s));
+        if let Some(label) = cleaned {
+            let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = map.entry(plane_id.clone()).or_default();
+            if label != "Google OAuth (isolated)" || entry.account_label.is_none() {
+                entry.account_label = Some(label);
+            }
+        }
+    }
+
     pub fn replace(
         &self,
         plane_id: &PlaneId,
@@ -205,13 +999,45 @@ impl PlaneDiscoveryCache {
         models: Vec<PlaneModelOptionDto>,
         last_refresh_status: Option<String>,
     ) {
+        self.replace_with_slash_commands(
+            plane_id,
+            auth_state,
+            account_label,
+            models,
+            Vec::new(),
+            last_refresh_status,
+        );
+    }
+
+    pub fn replace_with_slash_commands(
+        &self,
+        plane_id: &PlaneId,
+        auth_state: PlaneAuthState,
+        account_label: Option<String>,
+        models: Vec<PlaneModelOptionDto>,
+        slash_commands: Vec<PlaneSlashCommand>,
+        last_refresh_status: Option<String>,
+    ) {
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let retained_cmds = if matches!(
+            auth_state,
+            PlaneAuthState::AuthRequired | PlaneAuthState::NotInstalled
+        ) {
+            Vec::new()
+        } else if !slash_commands.is_empty() {
+            slash_commands
+        } else {
+            map.get(plane_id)
+                .map(|prev| prev.slash_commands.clone())
+                .unwrap_or_default()
+        };
         map.insert(
             plane_id.clone(),
             CachedDiscovery {
                 auth_state,
                 account_label,
                 models,
+                slash_commands: retained_cmds,
                 last_refresh_status,
             },
         );
@@ -1328,13 +2154,21 @@ gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
         assert!(paths
             .app_data_dir
             .ends_with(Path::new("profiles").join("antigravity").join("app-data")));
+        assert!(paths
+            .usage_home
+            .ends_with(Path::new("profiles").join("antigravity").join("usage-home")));
         ensure_antigravity_profile_dirs(&paths).expect("create isolated profile dirs");
         assert!(paths.gemini_home.is_dir());
         assert!(paths.app_data_dir.is_dir());
+        assert!(paths.usage_home.is_dir());
 
         let env = antigravity_isolated_env(&paths);
         assert!(env.contains(&(
             AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
+            "1".to_owned()
+        )));
+        assert!(env.contains(&(
+            AGY_ACP_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
             "1".to_owned()
         )));
         assert!(env.contains(&(AGY_ACP_FORCE_FILE_STORAGE_ENV.to_owned(), "1".to_owned())));
@@ -1343,11 +2177,150 @@ gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
             skarn_fs::display_path(&paths.gemini_home)
         )));
 
+        let usage_env = antigravity_usage_home_env(&paths);
+        let usage_home_str = skarn_fs::display_path(&paths.usage_home);
+        assert!(usage_env.contains(&(
+            AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
+            "1".to_owned()
+        )));
+        assert!(usage_env.contains(&(
+            AGY_ACP_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
+            "1".to_owned()
+        )));
+        assert!(usage_env.contains(&(
+            AGY_CLI_DISABLE_AUTO_UPDATE_ENV.to_owned(),
+            "true".to_owned()
+        )));
+        assert!(usage_env.contains(&(HOME_ENV.to_owned(), usage_home_str.clone())));
+        assert!(usage_env.contains(&(USERPROFILE_ENV.to_owned(), usage_home_str)));
+
         let args = antigravity_acp_profile_args(&paths);
         assert_eq!(args[0], "--gemini-dir");
-        assert_eq!(args[1], skarn_fs::display_path(&paths.gemini_home));
+        assert_eq!(args[1], skarn_fs::display_path(&paths.root));
         assert_eq!(args[2], "--app-data-dir");
-        assert_eq!(args[3], skarn_fs::display_path(&paths.app_data_dir));
+        assert_eq!(args[3], AGY_ACP_APP_DATA_SUBDIR);
+        assert_eq!(paths.root.join(&args[3]), paths.app_data_dir);
+    }
+
+    #[test]
+    fn antigravity_profile_paths_strip_windows_verbatim_prefix() {
+        let input = Path::new(r"\\?\C:\Users\dev\AppData\Roaming\skarn");
+        let paths = antigravity_profile_paths(input);
+        assert!(!paths.root.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!paths.gemini_home.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!paths.app_data_dir.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!paths.usage_home.to_string_lossy().starts_with(r"\\?\"));
+        let args = antigravity_acp_profile_args(&paths);
+        assert!(!args[1].starts_with(r"\\?\"));
+        assert_eq!(args[3], AGY_ACP_APP_DATA_SUBDIR);
+    }
+
+    #[test]
+    fn sync_antigravity_usage_home_copies_on_change_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = antigravity_profile_paths(tmp.path());
+        ensure_antigravity_profile_dirs(&paths).unwrap();
+
+        let source = antigravity_source_token_path(&paths);
+        let target = antigravity_usage_home_token_path(&paths);
+        let stamp = antigravity_usage_home_stamp_path(&paths);
+
+        // Pre-seed stale usage-home token + stamp while source is absent.
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"stale-opaque-bytes").unwrap();
+        std::fs::write(&stamp, "12:34\n").unwrap();
+        assert!(!sync_antigravity_usage_home(&paths, false).unwrap());
+        assert!(!target.exists());
+        assert!(!stamp.exists());
+
+        // Write source v1 -> copies bytes and records metadata stamp.
+        std::fs::write(&source, b"opaque-fixture-v1").unwrap();
+        assert!(sync_antigravity_usage_home(&paths, false).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), b"opaque-fixture-v1");
+        assert!(stamp.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(&paths.usage_home)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        // Unchanged source skips overwrite (sentinel remains untouched).
+        std::fs::write(&target, b"skip-overwrite-sentinel").unwrap();
+        assert!(sync_antigravity_usage_home(&paths, false).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), b"skip-overwrite-sentinel");
+
+        // force_resync=true overwrites even when source fingerprint matches.
+        assert!(sync_antigravity_usage_home(&paths, true).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), b"opaque-fixture-v1");
+
+        // Changed source length triggers re-copy without force_resync.
+        std::fs::write(&target, b"stale-before-v2").unwrap();
+        std::fs::write(&source, b"opaque-fixture-v2-changed-len").unwrap();
+        assert!(sync_antigravity_usage_home(&paths, false).unwrap());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"opaque-fixture-v2-changed-len"
+        );
+
+        // Missing target triggers re-copy even when stamp still exists.
+        std::fs::remove_file(&target).unwrap();
+        assert!(sync_antigravity_usage_home(&paths, false).unwrap());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"opaque-fixture-v2-changed-len"
+        );
+
+        // Removing source removes stale target and stamp and returns Ok(false).
+        std::fs::remove_file(&source).unwrap();
+        assert!(!sync_antigravity_usage_home(&paths, false).unwrap());
+        assert!(!target.exists());
+        assert!(!stamp.exists());
+
+        // clear_antigravity_usage_home removes usage_home and is idempotent.
+        clear_antigravity_usage_home(&paths).unwrap();
+        assert!(!paths.usage_home.exists());
+        clear_antigravity_usage_home(&paths).unwrap();
+    }
+
+    #[test]
+    fn extract_acp_account_label_uses_tier_name_and_strips_secrets() {
+        let val = serde_json::json!({
+            "_meta": {
+                "antigravity": {
+                    "tier": {
+                        "name": "Example Pro Plan"
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            extract_acp_account_label(&val),
+            Some("Example Pro Plan".to_owned())
+        );
+        let leaky = serde_json::json!({
+            "_meta": {
+                "antigravity": {
+                    "tier": {
+                        "name": "Bearer secret_token"
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            extract_acp_account_label(&leaky),
+            Some("Google OAuth (isolated)".to_owned())
+        );
+        assert_eq!(
+            extract_acp_account_label(&serde_json::json!({})),
+            Some("Google OAuth (isolated)".to_owned())
+        );
     }
 
     #[test]
@@ -1370,5 +2343,301 @@ gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
         }
         assert!(evergreen_plane_model_aliases(&PlaneId::antigravity_acp()).is_empty());
         assert!(evergreen_plane_model_aliases(&PlaneId::gemini_cli_acp()).is_empty());
+    }
+
+    #[test]
+    fn probe_and_login_diagnostics_redact_emails_tokens_and_code() {
+        let dirty = "auth failed for alice@example.com with Bearer secret_tok_98765 and code=abc_secret_code\nsecond line";
+        let clean = sanitize_login_diagnostic(dirty, Some("abc_secret_code"));
+        assert!(!clean.contains("alice@example.com"));
+        assert!(!clean.contains("secret_tok_98765"));
+        assert!(!clean.contains("abc_secret_code"));
+        assert!(clean.contains("<email>"));
+        assert!(clean.contains("***"));
+        assert!(!clean.contains("second line"));
+
+        // Preserve URL userinfo redaction without mangling `https://***@host`.
+        let url_dirty = "connect https://bob:pass@example.com/api failed (bob@example.org).";
+        let url_clean = sanitize_probe_diagnostic(url_dirty);
+        assert!(!url_clean.contains("pass"));
+        assert!(!url_clean.contains("bob@example.org"));
+        assert!(url_clean.contains("https://***@example.com/api"));
+        assert!(url_clean.contains("<email>"));
+    }
+
+    #[cfg(unix)]
+    fn write_unix_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write unix test script");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod unix test script");
+        path
+    }
+
+    #[cfg(windows)]
+    fn write_windows_ps_shim(dir: &Path, name: &str, ps_body: &str) -> PathBuf {
+        let ps_path = dir.join(format!("{name}.ps1"));
+        let cmd_path = dir.join(format!("{name}.cmd"));
+        std::fs::write(&ps_path, ps_body).expect("write ps1 script");
+        let cmd_body = format!(
+            "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+            ps_path.display()
+        );
+        std::fs::write(&cmd_path, cmd_body).expect("write cmd shim");
+        cmd_path
+    }
+
+    #[test]
+    fn probe_antigravity_acp_pipes_stdin_and_parses_authenticated_models() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        let exe = write_unix_script(
+            tmp.path(),
+            "fake-agy-ok",
+            r#"#!/bin/sh
+IFS= read -r _init || exit 2
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r _new || exit 3
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-high","name":"Gemini Hydrogen (High)"},{"modelId":"gemini-helium-low","name":"Gemini Helium (Low)"}]},"_meta":{"antigravity":{"tier":{"name":"Example Pro Tier"}}}}}'
+IFS= read -r _close || true
+exit 0
+"#,
+        );
+        #[cfg(windows)]
+        let exe = write_windows_ps_shim(
+            tmp.path(),
+            "fake-agy-ok",
+            r#"
+$null = [Console]::In.ReadLine()
+if ($null -eq $_) { }
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}')
+[Console]::Out.Flush()
+$newLine = [Console]::In.ReadLine()
+if ([string]::IsNullOrEmpty($newLine)) { exit 3 }
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-high","name":"Gemini Hydrogen (High)"},{"modelId":"gemini-helium-low","name":"Gemini Helium (Low)"}]},"_meta":{"antigravity":{"tier":{"name":"Example Pro Tier"}}}}}')
+[Console]::Out.Flush()
+$null = [Console]::In.ReadLine()
+exit 0
+"#,
+        );
+
+        let profile = antigravity_profile_paths(tmp.path());
+        ensure_antigravity_profile_dirs(&profile).unwrap();
+        let args = antigravity_acp_profile_args(&profile);
+        let env = antigravity_isolated_env(&profile);
+        let env_refs: Vec<(&str, &str)> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+
+        let res = crate::async_rt::block_on(probe_antigravity_acp(
+            &exe,
+            &args,
+            &env_refs,
+            Duration::from_secs(10),
+        ));
+        match res {
+            AgyAcpProbeResult::Authenticated {
+                account_label,
+                models,
+                slash_commands,
+            } => {
+                assert_eq!(account_label.as_deref(), Some("Example Pro Tier"));
+                assert_eq!(models.len(), 2);
+                assert_eq!(models[0].id, "gemini-4-hydrogen-high");
+                assert_eq!(models[1].id, "gemini-helium-low");
+                assert!(slash_commands.is_empty());
+            }
+            other => panic!("expected Authenticated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_available_commands_update_supports_v1_v2_dedup_and_ignores_custom_types() {
+        let payload = serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "/swarm", "description": "Run a swarm" },
+                    { "name": "SWARM", "description": "Duplicate case-insensitive" },
+                    { "name": "teamwork", "description": "Team run", "type": "command", "input": { "hint": "goal" } },
+                    { "name": "boost", "description": "Boost run", "type": "COMMAND" },
+                    { "name": "widget", "description": "Skip custom type", "type": "custom_ui_widget" },
+                    { "name": "///", "description": "Skip empty after stripping slashes" },
+                    { "name": "plan", "description": "Plan mode", "input": { "hint": "   " } }
+                ]
+            }
+        });
+        let cmds = parse_available_commands_update(&payload).expect("commands parsed");
+        assert_eq!(
+            cmds,
+            vec![
+                PlaneSlashCommand {
+                    name: "swarm".to_owned(),
+                    description: "Run a swarm".to_owned(),
+                    input_hint: None,
+                },
+                PlaneSlashCommand {
+                    name: "teamwork".to_owned(),
+                    description: "Team run".to_owned(),
+                    input_hint: Some("goal".to_owned()),
+                },
+                PlaneSlashCommand {
+                    name: "boost".to_owned(),
+                    description: "Boost run".to_owned(),
+                    input_hint: None,
+                },
+                PlaneSlashCommand {
+                    name: "plan".to_owned(),
+                    description: "Plan mode".to_owned(),
+                    input_hint: None,
+                },
+            ]
+        );
+
+        // Non-command updates return None.
+        assert!(parse_available_commands_update(&serde_json::json!({
+            "update": { "sessionUpdate": "usage_update", "used": 0, "size": 1048576 }
+        }))
+        .is_none());
+
+        // Discovery cache retains non-empty commands across empty refresh and clears on auth loss.
+        let cache = PlaneDiscoveryCache::new();
+        let pid = PlaneId::antigravity_acp();
+        cache.replace_with_slash_commands(
+            &pid,
+            PlaneAuthState::Authenticated,
+            Some("Example Pro".to_owned()),
+            Vec::new(),
+            cmds.clone(),
+            None,
+        );
+        cache.set_slash_commands(&pid, Vec::new());
+        assert_eq!(cache.get(&pid).unwrap().slash_commands, cmds);
+
+        // Full snapshot replacement when new non-empty list arrives.
+        let replacement = vec![PlaneSlashCommand {
+            name: "goal".to_owned(),
+            description: "Goal mode".to_owned(),
+            input_hint: None,
+        }];
+        cache.set_slash_commands(&pid, replacement.clone());
+        assert_eq!(cache.get(&pid).unwrap().slash_commands, replacement);
+
+        // Empty replace() preserves cached non-empty commands while Authenticated.
+        cache.replace(&pid, PlaneAuthState::Authenticated, None, Vec::new(), None);
+        assert_eq!(cache.get(&pid).unwrap().slash_commands, replacement);
+
+        // AuthRequired and NotInstalled clear cached slash commands.
+        cache.set_auth_state(&pid, PlaneAuthState::AuthRequired);
+        assert!(cache.get(&pid).unwrap().slash_commands.is_empty());
+
+        cache.set_slash_commands(&pid, replacement);
+        cache.set_auth_state(&pid, PlaneAuthState::NotInstalled);
+        assert!(cache.get(&pid).unwrap().slash_commands.is_empty());
+    }
+
+    #[test]
+    fn probe_antigravity_acp_drains_delayed_available_commands_update() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        let exe = write_unix_script(
+            tmp.path(),
+            "fake-agy-cmds",
+            r#"#!/bin/sh
+IFS= read -r _init || exit 2
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r _new || exit 3
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-high","name":"Gemini Hydrogen (High)"}]},"_meta":{"antigravity":{"tier":{"name":"Example Pro Tier"}}}}}'
+sleep 0.05
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"swarm","description":"Run a swarm"},{"name":"teamwork","description":"Run teamwork","input":{"hint":"task"}},{"name":"boost","description":"Boost"}]}}}'
+IFS= read -r _close || true
+exit 0
+"#,
+        );
+        #[cfg(windows)]
+        let exe = write_windows_ps_shim(
+            tmp.path(),
+            "fake-agy-cmds",
+            r#"
+$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}')
+[Console]::Out.Flush()
+$newLine = [Console]::In.ReadLine()
+if ([string]::IsNullOrEmpty($newLine)) { exit 3 }
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-high","name":"Gemini Hydrogen (High)"}]},"_meta":{"antigravity":{"tier":{"name":"Example Pro Tier"}}}}}')
+[Console]::Out.Flush()
+Start-Sleep -Milliseconds 50
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}')
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"swarm","description":"Run a swarm"},{"name":"teamwork","description":"Run teamwork","input":{"hint":"task"}},{"name":"boost","description":"Boost"}]}}}')
+[Console]::Out.Flush()
+$null = [Console]::In.ReadLine()
+exit 0
+"#,
+        );
+
+        let ws_dir = tempfile::tempdir().expect("ws tempdir");
+        let res = crate::async_rt::block_on(probe_antigravity_acp_in_cwd(
+            &exe,
+            &[],
+            &[],
+            Some(ws_dir.path()),
+            Duration::from_secs(10),
+        ));
+        match res {
+            AgyAcpProbeResult::Authenticated {
+                slash_commands,
+                models,
+                ..
+            } => {
+                assert_eq!(models.len(), 1);
+                let names: Vec<&str> = slash_commands.iter().map(|c| c.name.as_str()).collect();
+                assert_eq!(names, vec!["swarm", "teamwork", "boost"]);
+                assert_eq!(slash_commands[1].input_hint.as_deref(), Some("task"));
+            }
+            other => panic!("expected Authenticated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_antigravity_acp_captures_sanitized_stderr_on_protocol_unavailable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        let exe = write_unix_script(
+            tmp.path(),
+            "fake-agy-err",
+            r#"#!/bin/sh
+echo "boom for user@example.com Bearer secret_token_12345" >&2
+exit 1
+"#,
+        );
+        #[cfg(windows)]
+        let exe = write_windows_ps_shim(
+            tmp.path(),
+            "fake-agy-err",
+            r#"
+[Console]::Error.WriteLine('boom for user@example.com Bearer secret_token_12345')
+exit 1
+"#,
+        );
+
+        let res = crate::async_rt::block_on(probe_antigravity_acp(
+            &exe,
+            &[],
+            &[],
+            Duration::from_secs(10),
+        ));
+        match res {
+            AgyAcpProbeResult::ProtocolUnavailable { reason } => {
+                let msg = reason.expect("expected sanitized stderr reason");
+                assert!(msg.contains("boom"), "got {msg}");
+                assert!(msg.contains("<email>"), "got {msg}");
+                assert!(!msg.contains("user@example.com"), "got {msg}");
+                assert!(!msg.contains("secret_token_12345"), "got {msg}");
+            }
+            other => panic!("expected ProtocolUnavailable, got {other:?}"),
+        }
     }
 }

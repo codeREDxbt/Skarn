@@ -404,6 +404,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::Authenticated,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         }
     }

@@ -16,14 +16,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use skarn_protocol::{FrontendEvent, PlaneId, PlaneInstallState, ProtocolErrorDto};
+use skarn_protocol::{
+    FrontendEvent, PlaneId, PlaneInstallState, PlaneLoginFlowState, ProtocolErrorDto,
+};
+use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::cli_process::{
-    agy_fallback_paths, find_executable, is_runnable_file, run_bounded_cli_probe,
-    sanitize_diagnostic_text, user_local_cli_fallback_paths,
+    agy_fallback_paths, find_executable, finish_stderr_drain, is_runnable_file, read_bounded_line,
+    run_bounded_cli_probe, sanitize_diagnostic_text, terminate_pid_tree_sync,
+    user_local_cli_fallback_paths, BoundedLine, ManagedChild, StderrRing,
 };
 use crate::state::EventLog;
 
@@ -300,8 +305,9 @@ fn ensure_executable_mode(_path: &Path) {}
 ///
 /// For Antigravity, when `agy_profile` is supplied, injects Skarn's isolated
 /// file-storage environment (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`,
-/// `AGY_ACP_FORCE_FILE_STORAGE=1`, `GEMINI_HOME=<profile_gemini_home>`) and
-/// runs `agy acp --gemini-dir <gem> --app-data-dir <app> --login` so signing in
+/// `AGY_ACP_FORCE_FILE_TOKEN_STORAGE=1`, `AGY_ACP_FORCE_FILE_STORAGE=1`,
+/// `GEMINI_HOME=<profile_gemini_home>`) and runs
+/// `agy acp --gemini-dir <profile_root> --app-data-dir app-data --login` so signing in
 /// or switching accounts never touches Antigravity Desktop's shared keyring session.
 pub fn build_plane_login_command(plane_id: &PlaneId, resolved_exe: &Path) -> Option<String> {
     build_plane_login_command_for_profile(plane_id, resolved_exe, None)
@@ -1005,6 +1011,908 @@ fn concise_install_error(
     }
 }
 
+/// Default timeout waiting for `agy acp --login` to print its Google OAuth URL.
+pub const LOGIN_URL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default idle timeout while waiting for the user to paste an authorization code.
+pub const LOGIN_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Default timeout waiting for `agy acp --login` to finish after receiving a code on stdin.
+pub const LOGIN_VERIFY_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Maximum single stdout/stderr line accepted from `agy acp --login` (16 KiB).
+const MAX_LOGIN_LINE_BYTES: usize = 16 * 1024;
+
+/// Configurable timeouts for [`PlaneLoginController`] (overridable in unit tests).
+#[derive(Clone, Copy, Debug)]
+pub struct PlaneLoginTimeouts {
+    pub url_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub verify_timeout: Duration,
+    pub probe_timeout: Duration,
+}
+
+impl Default for PlaneLoginTimeouts {
+    fn default() -> Self {
+        Self {
+            url_timeout: LOGIN_URL_TIMEOUT,
+            idle_timeout: LOGIN_IDLE_TIMEOUT,
+            verify_timeout: LOGIN_VERIFY_TIMEOUT,
+            probe_timeout: crate::plane_discovery::MODEL_DISCOVERY_TIMEOUT,
+        }
+    }
+}
+
+/// Return `true` when `line` contains an `"Open this link"` prompt hint (ANSI-stripped).
+pub fn line_hints_oauth_prompt(line: &str) -> bool {
+    crate::plane_discovery::strip_ansi_codes(line)
+        .to_ascii_lowercase()
+        .contains("open this link")
+}
+
+/// Extract a validated `https://` OAuth authorization URL from a CLI stdout/stderr line.
+///
+/// Strips ANSI escape sequences, tolerates leading indentation (as emitted by `agy acp --login`),
+/// and accepts either `https://accounts.google.com/...` directly or any valid `https://` URL
+/// appearing on or after an `"Open this link"` prompt line. Rejects non-HTTPS and unrelated URLs.
+pub fn extract_oauth_url_from_line(line: &str, after_prompt_hint: bool) -> Option<String> {
+    let cleaned = crate::plane_discovery::strip_ansi_codes(line);
+    let line_has_hint = cleaned.to_ascii_lowercase().contains("open this link");
+    let mut rest = cleaned.trim();
+    while let Some(pos) = rest.find("https://") {
+        let tail = &rest[pos..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
+            .unwrap_or(tail.len());
+        let candidate = tail[..end].trim_end_matches(['.', ',', ';', ':']);
+        if let Ok(parsed) = url::Url::parse(candidate) {
+            if parsed.scheme() == "https" {
+                if let Some(host) = parsed.host_str() {
+                    if host.eq_ignore_ascii_case("accounts.google.com")
+                        || line_has_hint
+                        || after_prompt_hint
+                    {
+                        return Some(candidate.to_owned());
+                    }
+                }
+            }
+        }
+        rest = &tail["https://".len()..];
+    }
+    None
+}
+
+enum LoginStreamEvent {
+    Line { is_stderr: bool, line: String },
+    Closed,
+}
+
+struct ActiveLoginSession {
+    generation: u64,
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    stdin_tx: Option<tokio::sync::oneshot::Sender<String>>,
+    code_submitted: Arc<AtomicBool>,
+    child_pid: Option<u32>,
+    done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// Manages in-process, piped-stdio OAuth sign-in flows for Antigravity (`agy acp --login`).
+///
+/// Security invariants:
+/// - Never logs, persists, or echoes submitted authorization codes or emails/tokens.
+/// - Runs with `CREATE_NO_WINDOW` on Windows and isolated `process_group(0)` on Unix.
+/// - Kills any prior active login child before spawning a replacement.
+/// - Enforces bounded URL (15s), idle (5m), and verification (25s) timeouts.
+/// - Terminates active child process trees on cancel and drop.
+pub struct PlaneLoginController {
+    active: Mutex<BTreeMap<PlaneId, ActiveLoginSession>>,
+    next_gen: AtomicU64,
+    timeouts: Mutex<PlaneLoginTimeouts>,
+}
+
+impl Default for PlaneLoginController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PlaneLoginController {
+    fn drop(&mut self) {
+        self.cancel_all_sync();
+    }
+}
+
+impl PlaneLoginController {
+    pub fn new() -> Self {
+        Self::with_timeouts(PlaneLoginTimeouts::default())
+    }
+
+    pub fn with_timeouts(timeouts: PlaneLoginTimeouts) -> Self {
+        Self {
+            active: Mutex::new(BTreeMap::new()),
+            next_gen: AtomicU64::new(1),
+            timeouts: Mutex::new(timeouts),
+        }
+    }
+
+    pub fn set_timeouts(&self, timeouts: PlaneLoginTimeouts) {
+        *self.timeouts.lock().unwrap_or_else(|p| p.into_inner()) = timeouts;
+    }
+
+    fn is_current(&self, plane_id: &PlaneId, generation: u64) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(plane_id)
+            .is_some_and(|s| s.generation == generation)
+    }
+
+    fn set_child_pid(&self, plane_id: &PlaneId, generation: u64, pid: Option<u32>) {
+        if let Some(session) = self
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(plane_id)
+        {
+            if session.generation == generation {
+                session.child_pid = pid;
+            }
+        }
+    }
+
+    fn finish_session(&self, plane_id: &PlaneId, generation: u64) {
+        let mut map = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        if map
+            .get(plane_id)
+            .is_some_and(|s| s.generation == generation)
+        {
+            map.remove(plane_id);
+        }
+    }
+
+    /// Synchronously cancel all active login flows and kill any unreaped child trees.
+    pub fn cancel_all_sync(&self) {
+        let drained: Vec<ActiveLoginSession> = {
+            let mut map = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            map.values_mut().for_each(|_| {});
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        for mut session in drained {
+            if let Some(tx) = session.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(pid) = session.child_pid.take() {
+                terminate_pid_tree_sync(pid);
+            }
+        }
+    }
+
+    /// Cancel any active login session for `plane_id` and reset `login_flow` to `Idle`.
+    pub fn cancel_login(
+        &self,
+        updater: &Arc<crate::plane_updater::PlaneUpdater>,
+        log: &Arc<EventLog>,
+        plane_id: &PlaneId,
+    ) {
+        let prev = self
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(plane_id);
+        if let Some(mut session) = prev {
+            if let Some(tx) = session.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        updater.set_login_flow(log, plane_id, PlaneLoginFlowState::Idle);
+    }
+
+    /// Submit a pasted authorization code or redirect URL to an active `AwaitingCode` session.
+    ///
+    /// Never logs, persists, or echoes `code`. Empty/whitespace input is rejected with
+    /// `empty_login_code` while keeping the `AwaitingCode` state (and identical `auth_url`) open.
+    pub fn submit_code(
+        &self,
+        updater: &Arc<crate::plane_updater::PlaneUpdater>,
+        log: &Arc<EventLog>,
+        plane_id: &PlaneId,
+        code: &str,
+    ) -> Result<(), ProtocolErrorDto> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            let current_auth_url = match updater
+                .snapshot()
+                .get(plane_id)
+                .and_then(|u| u.login_flow.clone())
+            {
+                Some(PlaneLoginFlowState::AwaitingCode { auth_url, .. }) => Some(auth_url),
+                _ => None,
+            };
+            if let Some(auth_url) = current_auth_url {
+                updater.set_login_flow(
+                    log,
+                    plane_id,
+                    PlaneLoginFlowState::AwaitingCode {
+                        auth_url,
+                        message: "Paste the authorization code or callback URL first.".to_owned(),
+                    },
+                );
+            }
+            return Err(ProtocolErrorDto::new(
+                "empty_login_code",
+                "Paste the authorization code or callback URL first.",
+                false,
+            ));
+        }
+
+        let (stdin_tx, code_submitted) = {
+            let mut map = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = map.get_mut(plane_id) else {
+                return Err(ProtocolErrorDto::new(
+                    "no_active_login",
+                    "No active sign-in flow is waiting for a code.",
+                    false,
+                ));
+            };
+            let Some(tx) = session.stdin_tx.take() else {
+                return Err(ProtocolErrorDto::new(
+                    "no_active_login",
+                    "Sign-in is not currently waiting for a code.",
+                    false,
+                ));
+            };
+            session.code_submitted.store(true, AtomicOrdering::Release);
+            (tx, Arc::clone(&session.code_submitted))
+        };
+
+        updater.set_login_flow(
+            log,
+            plane_id,
+            PlaneLoginFlowState::Verifying {
+                message: "Completing sign-in & loading models…".to_owned(),
+            },
+        );
+        if stdin_tx.send(trimmed.to_owned()).is_err() {
+            code_submitted.store(false, AtomicOrdering::Release);
+            return Err(ProtocolErrorDto::new(
+                "login_process_closed",
+                "The sign-in process ended before accepting the code. Click Try again.",
+                true,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Start a piped OAuth login flow for Antigravity (`agy acp <profile_args> --login`).
+    ///
+    /// Cancels any previous Antigravity login child process first so no orphaned `agy` remains.
+    pub fn start_antigravity_login(
+        self: &Arc<Self>,
+        updater: Arc<crate::plane_updater::PlaneUpdater>,
+        log: Arc<EventLog>,
+        exe: PathBuf,
+        profile: crate::plane_discovery::AntigravityProfilePaths,
+        local_only: bool,
+    ) -> Result<(), ProtocolErrorDto> {
+        if local_only {
+            return Err(ProtocolErrorDto::new(
+                "local_only_mode",
+                "Sign-in is disabled in Local-only privacy mode.",
+                false,
+            ));
+        }
+        let plane_id = PlaneId::antigravity_acp();
+        let timeouts = *self.timeouts.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = self.next_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let code_submitted = Arc::new(AtomicBool::new(false));
+
+        let prev_session = {
+            let mut map = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(
+                plane_id.clone(),
+                ActiveLoginSession {
+                    generation,
+                    cancel_tx: Some(cancel_tx),
+                    stdin_tx: None,
+                    code_submitted: Arc::clone(&code_submitted),
+                    child_pid: None,
+                    done_rx: Some(done_rx),
+                },
+            )
+        };
+        if let Some(mut prev) = prev_session {
+            if let Some(tx) = prev.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            // Also pass `prev.done_rx` + `prev.child_pid` into the task so the old child
+            // finishes tearing down before the new `agy --login` touches the profile dir.
+            let prev_done = prev.done_rx.take();
+            let prev_pid = prev.child_pid.take();
+            updater.set_login_flow(
+                &log,
+                &plane_id,
+                PlaneLoginFlowState::Starting {
+                    message: "Opening Google sign-in…".to_owned(),
+                },
+            );
+            let controller = Arc::clone(self);
+            crate::async_rt::spawn(async move {
+                let _done_guard = done_tx;
+                if let Some(rx) = prev_done {
+                    if tokio::time::timeout(Duration::from_secs(2), rx)
+                        .await
+                        .is_err()
+                    {
+                        if let Some(pid) = prev_pid {
+                            terminate_pid_tree_sync(pid);
+                        }
+                    }
+                }
+                controller
+                    .run_antigravity_login_task(
+                        generation,
+                        plane_id,
+                        updater,
+                        log,
+                        exe,
+                        profile,
+                        timeouts,
+                        code_submitted,
+                        &mut cancel_rx,
+                    )
+                    .await;
+            });
+            return Ok(());
+        }
+
+        updater.set_login_flow(
+            &log,
+            &plane_id,
+            PlaneLoginFlowState::Starting {
+                message: "Opening Google sign-in…".to_owned(),
+            },
+        );
+        let controller = Arc::clone(self);
+        crate::async_rt::spawn(async move {
+            let _done_guard = done_tx;
+            controller
+                .run_antigravity_login_task(
+                    generation,
+                    plane_id,
+                    updater,
+                    log,
+                    exe,
+                    profile,
+                    timeouts,
+                    code_submitted,
+                    &mut cancel_rx,
+                )
+                .await;
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_antigravity_login_task(
+        self: Arc<Self>,
+        generation: u64,
+        plane_id: PlaneId,
+        updater: Arc<crate::plane_updater::PlaneUpdater>,
+        log: Arc<EventLog>,
+        exe: PathBuf,
+        profile: crate::plane_discovery::AntigravityProfilePaths,
+        timeouts: PlaneLoginTimeouts,
+        code_submitted: Arc<AtomicBool>,
+        cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
+    ) {
+        if !self.is_current(&plane_id, generation) {
+            return;
+        }
+        if let Err(err) = crate::plane_discovery::ensure_antigravity_profile_dirs(&profile) {
+            let msg = crate::plane_discovery::sanitize_probe_diagnostic(&format!(
+                "Could not prepare Antigravity profile: {err}"
+            ));
+            if self.is_current(&plane_id, generation) {
+                self.finish_session(&plane_id, generation);
+                updater.set_login_flow(
+                    &log,
+                    &plane_id,
+                    PlaneLoginFlowState::Failed { message: msg },
+                );
+            }
+            return;
+        }
+
+        let profile_args = crate::plane_discovery::antigravity_acp_profile_args(&profile);
+        let mut args = Vec::with_capacity(2 + profile_args.len());
+        args.push("acp".to_owned());
+        args.extend(profile_args.iter().cloned());
+        args.push("--login".to_owned());
+
+        let env_pairs = crate::plane_discovery::antigravity_isolated_env(&profile);
+        let env_refs: Vec<(&str, &str)> = env_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let cwd = crate::cli_process::canonical_cwd_path(&std::env::temp_dir());
+
+        let mut child = match ManagedChild::spawn(&exe, &args, &cwd, &env_refs, true) {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = crate::plane_discovery::sanitize_probe_diagnostic(&format!(
+                    "Could not start Antigravity sign-in: {err}"
+                ));
+                if self.is_current(&plane_id, generation) {
+                    self.finish_session(&plane_id, generation);
+                    updater.set_login_flow(
+                        &log,
+                        &plane_id,
+                        PlaneLoginFlowState::Failed { message: msg },
+                    );
+                }
+                return;
+            }
+        };
+        self.set_child_pid(&plane_id, generation, child.pid());
+
+        let Some(mut stdin) = child.take_stdin() else {
+            child.terminate_tree().await;
+            self.set_child_pid(&plane_id, generation, None);
+            if self.is_current(&plane_id, generation) {
+                self.finish_session(&plane_id, generation);
+                updater.set_login_flow(
+                    &log,
+                    &plane_id,
+                    PlaneLoginFlowState::Failed {
+                        message: "Sign-in stdin pipe unavailable.".to_owned(),
+                    },
+                );
+            }
+            return;
+        };
+
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<LoginStreamEvent>(64);
+        let stdout_ring = StderrRing::new();
+        let stderr_ring = StderrRing::new();
+        let stdout_task = child.take_stdout().map(|stdout| {
+            let tx = line_tx.clone();
+            let ring = stdout_ring.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout);
+                let mut buf = Vec::with_capacity(1024);
+                while let Ok(BoundedLine::Line(line)) =
+                    read_bounded_line(&mut reader, &mut buf, MAX_LOGIN_LINE_BYTES).await
+                {
+                    ring.push(line.as_bytes());
+                    ring.push(b"\n");
+                    let _ = tx
+                        .send(LoginStreamEvent::Line {
+                            is_stderr: false,
+                            line,
+                        })
+                        .await;
+                }
+                let _ = tx.send(LoginStreamEvent::Closed).await;
+            })
+        });
+        let stderr_task = child.take_stderr().map(|stderr| {
+            let tx = line_tx.clone();
+            let ring = stderr_ring.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::with_capacity(1024);
+                while let Ok(BoundedLine::Line(line)) =
+                    read_bounded_line(&mut reader, &mut buf, MAX_LOGIN_LINE_BYTES).await
+                {
+                    ring.push(line.as_bytes());
+                    ring.push(b"\n");
+                    let _ = tx
+                        .send(LoginStreamEvent::Line {
+                            is_stderr: true,
+                            line,
+                        })
+                        .await;
+                }
+                let _ = tx.send(LoginStreamEvent::Closed).await;
+            })
+        });
+        drop(line_tx);
+
+        // Phase A: Wait for OAuth URL (bounded by `url_timeout`), or early exit.
+        let mut saw_prompt_stdout = false;
+        let mut saw_prompt_stderr = false;
+        let mut auth_url: Option<String> = None;
+        let mut exit_status: Option<std::process::ExitStatus> = None;
+        let url_deadline = tokio::time::Instant::now() + timeouts.url_timeout;
+        let mut cancelled = false;
+        let mut timed_out_msg: Option<String> = None;
+
+        while auth_url.is_none() && exit_status.is_none() {
+            tokio::select! {
+                biased;
+                _ = &mut *cancel_rx => {
+                    cancelled = true;
+                    break;
+                }
+                _ = tokio::time::sleep_until(url_deadline) => {
+                    timed_out_msg = Some(format!(
+                        "Sign-in link did not appear within {}s. Click Try again.",
+                        timeouts.url_timeout.as_secs()
+                    ));
+                    break;
+                }
+                status = child.wait() => {
+                    exit_status = status.ok();
+                    break;
+                }
+                maybe_ev = line_rx.recv() => {
+                    match maybe_ev {
+                        Some(LoginStreamEvent::Line { is_stderr, line }) => {
+                            let hint = if is_stderr {
+                                &mut saw_prompt_stderr
+                            } else {
+                                &mut saw_prompt_stdout
+                            };
+                            if let Some(url) = extract_oauth_url_from_line(&line, *hint) {
+                                auth_url = Some(url);
+                                break;
+                            }
+                            if line_hints_oauth_prompt(&line) {
+                                *hint = true;
+                            }
+                        }
+                        Some(LoginStreamEvent::Closed) => {}
+                        None => {
+                            exit_status = child.wait().await.ok();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if cancelled {
+            drop(stdin);
+            child.terminate_tree().await;
+            self.set_child_pid(&plane_id, generation, None);
+            if let Some(t) = stdout_task {
+                t.abort();
+            }
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            self.finish_session(&plane_id, generation);
+            return;
+        }
+
+        // Phase B: If an OAuth URL appeared, publish `AwaitingCode` and wait for code / exit / idle timeout.
+        let mut submitted_code: Option<String> = None;
+        if let Some(url) = auth_url {
+            let (code_tx, mut code_rx) = tokio::sync::oneshot::channel::<String>();
+            let installed = {
+                let mut map = self.active.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(session) = map.get_mut(&plane_id) {
+                    if session.generation == generation {
+                        session.stdin_tx = Some(code_tx);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if !installed {
+                drop(stdin);
+                child.terminate_tree().await;
+                self.set_child_pid(&plane_id, generation, None);
+                if let Some(t) = stdout_task {
+                    t.abort();
+                }
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+                return;
+            }
+            if !code_submitted.load(AtomicOrdering::Acquire) {
+                updater.set_login_flow(
+                    &log,
+                    &plane_id,
+                    PlaneLoginFlowState::AwaitingCode {
+                        auth_url: url,
+                        message: "Paste the authorization code or callback URL from your browser."
+                            .to_owned(),
+                    },
+                );
+            }
+
+            let idle_deadline = tokio::time::Instant::now() + timeouts.idle_timeout;
+            while exit_status.is_none() && submitted_code.is_none() && timed_out_msg.is_none() {
+                tokio::select! {
+                    biased;
+                    _ = &mut *cancel_rx => {
+                        cancelled = true;
+                        break;
+                    }
+                    code_res = &mut code_rx => {
+                        match code_res {
+                            Ok(code) => {
+                                submitted_code = Some(code);
+                                break;
+                            }
+                            Err(_) => {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(idle_deadline) => {
+                        timed_out_msg = Some(
+                            "Sign-in timed out after waiting for a code. Click Try again."
+                                .to_owned(),
+                        );
+                        break;
+                    }
+                    status = child.wait() => {
+                        exit_status = status.ok();
+                        break;
+                    }
+                    maybe_ev = line_rx.recv() => {
+                        if maybe_ev.is_none() {
+                            exit_status = child.wait().await.ok();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if cancelled {
+            drop(stdin);
+            child.terminate_tree().await;
+            self.set_child_pid(&plane_id, generation, None);
+            if let Some(t) = stdout_task {
+                t.abort();
+            }
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            self.finish_session(&plane_id, generation);
+            return;
+        }
+
+        // Phase C: Write submitted code to child stdin and wait for exit (bounded by `verify_timeout`).
+        if let Some(ref code) = submitted_code {
+            let mut payload = String::with_capacity(code.len() + 1);
+            payload.push_str(code);
+            payload.push('\n');
+            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+                drop(stdin);
+                child.terminate_tree().await;
+                self.set_child_pid(&plane_id, generation, None);
+                if let Some(t) = stdout_task {
+                    t.abort();
+                }
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+                if self.is_current(&plane_id, generation) {
+                    let msg = crate::plane_discovery::sanitize_login_diagnostic(
+                        &format!("Could not send code to sign-in process: {err}"),
+                        submitted_code.as_deref(),
+                    );
+                    self.finish_session(&plane_id, generation);
+                    updater.set_login_flow(
+                        &log,
+                        &plane_id,
+                        PlaneLoginFlowState::Failed { message: msg },
+                    );
+                }
+                return;
+            }
+            let _ = stdin.flush().await;
+            drop(stdin);
+
+            let verify_deadline = tokio::time::Instant::now() + timeouts.verify_timeout;
+            while exit_status.is_none() && timed_out_msg.is_none() {
+                tokio::select! {
+                    biased;
+                    _ = &mut *cancel_rx => {
+                        cancelled = true;
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(verify_deadline) => {
+                        timed_out_msg = Some(format!(
+                            "Sign-in timed out after {}s while verifying. Click Try again.",
+                            timeouts.verify_timeout.as_secs()
+                        ));
+                        break;
+                    }
+                    status = child.wait() => {
+                        exit_status = status.ok();
+                        break;
+                    }
+                    maybe_ev = line_rx.recv() => {
+                        if maybe_ev.is_none() {
+                            exit_status = child.wait().await.ok();
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            drop(stdin);
+        }
+
+        if cancelled {
+            child.terminate_tree().await;
+            self.set_child_pid(&plane_id, generation, None);
+            if let Some(t) = stdout_task {
+                t.abort();
+            }
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            self.finish_session(&plane_id, generation);
+            return;
+        }
+
+        if let Some(timeout_msg) = timed_out_msg {
+            child.terminate_tree().await;
+            self.set_child_pid(&plane_id, generation, None);
+            if let Some(t) = stdout_task {
+                t.abort();
+            }
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            if self.is_current(&plane_id, generation) {
+                self.finish_session(&plane_id, generation);
+                updater.set_login_flow(
+                    &log,
+                    &plane_id,
+                    PlaneLoginFlowState::Failed {
+                        message: timeout_msg,
+                    },
+                );
+            }
+            return;
+        }
+
+        // Child exited cleanly or with error; clear live PID immediately.
+        self.set_child_pid(&plane_id, generation, None);
+        let stderr_tail = match stderr_task {
+            Some(t) => finish_stderr_drain(t, &stderr_ring).await,
+            None => String::new(),
+        };
+        let stdout_tail = match stdout_task {
+            Some(t) => finish_stderr_drain(t, &stdout_ring).await,
+            None => String::new(),
+        };
+        drop(line_rx);
+
+        if !self.is_current(&plane_id, generation) {
+            return;
+        }
+
+        match exit_status {
+            Some(status) if status.success() => {
+                // Force-resync the `usage-home` bridge immediately so quota reads switch to the new account.
+                let _ = crate::plane_discovery::sync_antigravity_usage_home(&profile, true);
+                // Immediately probe the isolated ACP profile to update auth_state, account_label, and live models.
+                let probe_res = crate::plane_discovery::probe_antigravity_acp(
+                    &exe,
+                    &profile_args,
+                    &env_refs,
+                    timeouts.probe_timeout,
+                )
+                .await;
+                if !self.is_current(&plane_id, generation) {
+                    return;
+                }
+                let next_flow = match &probe_res {
+                    crate::plane_discovery::AgyAcpProbeResult::AuthRequired { .. } => {
+                        PlaneLoginFlowState::Failed {
+                            message: "Sign-in did not complete. Click Try again.".to_owned(),
+                        }
+                    }
+                    _ => PlaneLoginFlowState::Idle,
+                };
+                self.finish_session(&plane_id, generation);
+                updater.apply_antigravity_probe_result(&log, &plane_id, probe_res, Some(next_flow));
+            }
+            status_opt => {
+                let raw_err = if !stderr_tail.trim().is_empty() {
+                    stderr_tail.as_str()
+                } else {
+                    stdout_tail.as_str()
+                };
+                let sanitized = crate::plane_discovery::sanitize_login_diagnostic(
+                    raw_err,
+                    submitted_code.as_deref(),
+                );
+                let message = if !sanitized.is_empty() {
+                    sanitized
+                } else if let Some(code) = status_opt.and_then(|s| s.code()) {
+                    format!("Sign-in failed (exit {code}).")
+                } else {
+                    "Sign-in failed. Click Try again.".to_owned()
+                };
+                self.finish_session(&plane_id, generation);
+                updater.set_login_flow(&log, &plane_id, PlaneLoginFlowState::Failed { message });
+            }
+        }
+    }
+}
+
+/// Drop-guard wrapper around `Arc<PlaneLoginController>` so dropping the last
+/// `SkarnRuntime` clone synchronously kills any live login child process tree
+/// even while a background task still holds an `Arc<PlaneLoginController>`.
+pub struct PlaneLoginGuard {
+    controller: Arc<PlaneLoginController>,
+}
+
+impl Default for PlaneLoginGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PlaneLoginGuard {
+    fn drop(&mut self) {
+        self.controller.cancel_all_sync();
+    }
+}
+
+impl PlaneLoginGuard {
+    pub fn new() -> Self {
+        Self {
+            controller: Arc::new(PlaneLoginController::new()),
+        }
+    }
+
+    pub fn controller(&self) -> Arc<PlaneLoginController> {
+        Arc::clone(&self.controller)
+    }
+
+    pub fn start_antigravity_login(
+        &self,
+        updater: Arc<crate::plane_updater::PlaneUpdater>,
+        log: Arc<EventLog>,
+        exe: PathBuf,
+        profile: crate::plane_discovery::AntigravityProfilePaths,
+        local_only: bool,
+    ) -> Result<(), ProtocolErrorDto> {
+        self.controller
+            .start_antigravity_login(updater, log, exe, profile, local_only)
+    }
+
+    pub fn submit_code(
+        &self,
+        updater: &Arc<crate::plane_updater::PlaneUpdater>,
+        log: &Arc<EventLog>,
+        plane_id: &PlaneId,
+        code: &str,
+    ) -> Result<(), ProtocolErrorDto> {
+        self.controller.submit_code(updater, log, plane_id, code)
+    }
+
+    pub fn cancel_login(
+        &self,
+        updater: &Arc<crate::plane_updater::PlaneUpdater>,
+        log: &Arc<EventLog>,
+        plane_id: &PlaneId,
+    ) {
+        self.controller.cancel_login(updater, log, plane_id);
+    }
+
+    pub fn cancel_all_sync(&self) {
+        self.controller.cancel_all_sync();
+    }
+}
+
 /// Manages explicit user-triggered one-click CLI installs for external coding planes.
 pub struct PlaneInstaller {
     states: Mutex<BTreeMap<PlaneId, PlaneInstallState>>,
@@ -1620,10 +2528,11 @@ mod tests {
         )
         .unwrap();
         assert!(agy_ps.contains("$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'"));
+        assert!(agy_ps.contains("$env:AGY_ACP_FORCE_FILE_TOKEN_STORAGE='1'"));
         assert!(agy_ps.contains("$env:AGY_ACP_FORCE_FILE_STORAGE='1'"));
         assert!(agy_ps.contains("$env:GEMINI_HOME="));
         assert!(agy_ps.contains("acp --gemini-dir"));
-        assert!(agy_ps.contains("--app-data-dir"));
+        assert!(agy_ps.contains("--app-data-dir app-data"));
         assert!(agy_ps.ends_with("--login"));
 
         let agy_ps_fallback = format_login_command_powershell(
@@ -1641,10 +2550,10 @@ mod tests {
             format_login_command_posix(&PlaneId::antigravity_acp(), &path, Some(&profile), false)
                 .unwrap();
         assert!(agy_posix.starts_with(
-            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 AGY_ACP_FORCE_FILE_STORAGE=1 GEMINI_HOME="
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 AGY_ACP_FORCE_FILE_TOKEN_STORAGE=1 AGY_ACP_FORCE_FILE_STORAGE=1 GEMINI_HOME="
         ));
         assert!(agy_posix.contains("acp --gemini-dir"));
-        assert!(agy_posix.contains("--app-data-dir"));
+        assert!(agy_posix.contains("--app-data-dir app-data"));
         assert!(agy_posix.ends_with("--login"));
 
         let agy_posix_fallback =
@@ -1885,5 +2794,431 @@ mod tests {
         assert!(!rt
             .plane_installs_map()
             .contains_key(&PlaneId::antigravity_acp()));
+    }
+
+    #[test]
+    fn oauth_url_extraction_handles_ansi_indent_prompt_hint_and_rejects_bad_urls() {
+        // Exact format observed from live `agy acp --login`.
+        let observed = "  https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=abc&code_challenge=xyz&state=s1";
+        assert_eq!(
+            extract_oauth_url_from_line(observed, false),
+            Some(observed.trim().to_owned())
+        );
+
+        // Prompt line followed by non-google HTTPS URL.
+        assert!(line_hints_oauth_prompt(
+            "\x1b[1mOpen this link in a browser to log in with Google:\x1b[0m"
+        ));
+        assert_eq!(
+            extract_oauth_url_from_line(
+                "  \x1b[34mhttps://example.test/oauth?state=123\x1b[0m",
+                true
+            ),
+            Some("https://example.test/oauth?state=123".to_owned())
+        );
+
+        // Same-line prompt hint + URL with trailing punctuation.
+        assert_eq!(
+            extract_oauth_url_from_line("Open this link: (https://example.test/login).", false),
+            Some("https://example.test/login".to_owned())
+        );
+
+        // Reject HTTP (non-HTTPS) and unrelated HTTPS without prompt hint.
+        assert_eq!(
+            extract_oauth_url_from_line("http://accounts.google.com/o/oauth2/auth", true),
+            None
+        );
+        assert_eq!(
+            extract_oauth_url_from_line("https://example.test/unrelated", false),
+            None
+        );
+    }
+
+    fn wait_for_login_flow<F>(
+        updater: &Arc<crate::plane_updater::PlaneUpdater>,
+        mut pred: F,
+        timeout: Duration,
+    ) -> PlaneLoginFlowState
+    where
+        F: FnMut(&PlaneLoginFlowState) -> bool,
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let flow = updater
+                .snapshot()
+                .get(&PlaneId::antigravity_acp())
+                .and_then(|u| u.login_flow.clone())
+                .unwrap_or_default();
+            if pred(&flow) {
+                return flow;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("timed out waiting for login_flow transition; last state={flow:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn write_fake_login_binary(dir: &Path, name: &str, mode: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            let path = dir.join(name);
+            let script = match mode {
+                "ok" => {
+                    r#"#!/bin/sh
+if [ "$1" = "acp" ] && [ "$6" = "--login" ]; then
+  echo "Open this link in a browser to log in with Google:"
+  echo ""
+  echo "  https://accounts.google.com/o/oauth2/auth?client_id=test&state=abc123"
+  echo ""
+  echo "Then paste the authorization code:"
+  IFS= read -r code || exit 2
+  if [ "$code" != "VALID_CODE_42" ]; then
+    echo "invalid code $code for user@example.com Bearer tok_secret_99999" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [ "$1" = "acp" ]; then
+  IFS= read -r _init || exit 2
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+  IFS= read -r _new || exit 3
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-high","name":"Gemini Hydrogen (High)"},{"modelId":"gemini-helium-medium","name":"Gemini Helium (Medium)"}]},"_meta":{"antigravity":{"tier":{"name":"Example Pro Plan"}}}}}'
+  IFS= read -r _close || true
+  exit 0
+fi
+exit 1
+"#
+                }
+                "auto_ok" => {
+                    r#"#!/bin/sh
+if [ "$1" = "acp" ] && [ "$6" = "--login" ]; then
+  exit 0
+fi
+if [ "$1" = "acp" ]; then
+  IFS= read -r _init || exit 2
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+  IFS= read -r _new || exit 3
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-low","name":"Gemini Hydrogen (Low)"}]},"_meta":{"antigravity":{"tier":{"name":"Example Pro Plan"}}}}}'
+  IFS= read -r _close || true
+  exit 0
+fi
+exit 1
+"#
+                }
+                "no_url" => {
+                    r#"#!/bin/sh
+sleep 10
+exit 1
+"#
+                }
+                "hang_after_url" => {
+                    r#"#!/bin/sh
+echo "Open this link in a browser to log in with Google:"
+echo "  https://accounts.google.com/o/oauth2/auth?client_id=test&state=hang"
+sleep 10
+exit 0
+"#
+                }
+                _ => panic!("unknown mode"),
+            };
+            std::fs::write(&path, script).expect("write unix fake login script");
+            ensure_executable_mode(&path);
+            path
+        }
+        #[cfg(windows)]
+        {
+            let ps_path = dir.join(format!("{name}.ps1"));
+            let cmd_path = dir.join(format!("{name}.cmd"));
+            let ps_body = match mode {
+                "ok" => {
+                    r#"
+if ($args.Count -ge 6 -and $args[0] -eq 'acp' -and $args[5] -eq '--login') {
+  [Console]::Out.WriteLine('Open this link in a browser to log in with Google:')
+  [Console]::Out.WriteLine('')
+  [Console]::Out.WriteLine('  https://accounts.google.com/o/oauth2/auth?client_id=test&state=abc123')
+  [Console]::Out.WriteLine('')
+  [Console]::Out.WriteLine('Then paste the authorization code:')
+  [Console]::Out.Flush()
+  $code = [Console]::In.ReadLine()
+  if ($code -ne 'VALID_CODE_42') {
+    [Console]::Error.WriteLine("invalid code $code for user@example.com Bearer tok_secret_99999")
+    exit 1
+  }
+  exit 0
+}
+if ($args.Count -ge 1 -and $args[0] -eq 'acp') {
+  $null = [Console]::In.ReadLine()
+  [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}')
+  [Console]::Out.Flush()
+  $null = [Console]::In.ReadLine()
+  [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-high","name":"Gemini Hydrogen (High)"},{"modelId":"gemini-helium-medium","name":"Gemini Helium (Medium)"}]},"_meta":{"antigravity":{"tier":{"name":"Example Pro Plan"}}}}}')
+  [Console]::Out.Flush()
+  $null = [Console]::In.ReadLine()
+  exit 0
+}
+exit 1
+"#
+                }
+                "auto_ok" => {
+                    r#"
+if ($args.Count -ge 6 -and $args[0] -eq 'acp' -and $args[5] -eq '--login') {
+  exit 0
+}
+if ($args.Count -ge 1 -and $args[0] -eq 'acp') {
+  $null = [Console]::In.ReadLine()
+  [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}')
+  [Console]::Out.Flush()
+  $null = [Console]::In.ReadLine()
+  [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-low","name":"Gemini Hydrogen (Low)"}]},"_meta":{"antigravity":{"tier":{"name":"Example Pro Plan"}}}}}')
+  [Console]::Out.Flush()
+  $null = [Console]::In.ReadLine()
+  exit 0
+}
+exit 1
+"#
+                }
+                "no_url" => {
+                    r#"
+Start-Sleep -Seconds 10
+exit 1
+"#
+                }
+                "hang_after_url" => {
+                    r#"
+[Console]::Out.WriteLine('Open this link in a browser to log in with Google:')
+[Console]::Out.WriteLine('  https://accounts.google.com/o/oauth2/auth?client_id=test&state=hang')
+[Console]::Out.Flush()
+Start-Sleep -Seconds 10
+exit 0
+"#
+                }
+                _ => panic!("unknown mode"),
+            };
+            std::fs::write(&ps_path, ps_body).expect("write ps1 fake login script");
+            let cmd_body = format!(
+                "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                ps_path.display()
+            );
+            std::fs::write(&cmd_path, cmd_body).expect("write cmd shim");
+            cmd_path
+        }
+    }
+
+    #[test]
+    fn piped_oauth_controller_lifecycle_empty_submit_complete_cancel_error_and_timeout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let profile = crate::plane_discovery::antigravity_profile_paths(tmp.path());
+        let updater = Arc::new(crate::plane_updater::PlaneUpdater::new());
+        updater.set_app_data_dir(tmp.path().to_path_buf());
+        let log = Arc::new(EventLog::new(
+            skarn_protocol::CoreInstanceId::new("test-login").unwrap(),
+        ));
+        let controller = Arc::new(PlaneLoginController::with_timeouts(PlaneLoginTimeouts {
+            url_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(5),
+            verify_timeout: Duration::from_secs(5),
+            probe_timeout: Duration::from_secs(5),
+        }));
+        let pid = PlaneId::antigravity_acp();
+        let fake_ok = write_fake_login_binary(tmp.path(), "agy-ok", "ok");
+
+        // 1. Happy path: Starting -> AwaitingCode -> empty rejected keeping AwaitingCode -> valid code -> Idle + probe.
+        controller
+            .start_antigravity_login(
+                Arc::clone(&updater),
+                Arc::clone(&log),
+                fake_ok.clone(),
+                profile.clone(),
+                false,
+            )
+            .expect("start login");
+        let flow = wait_for_login_flow(
+            &updater,
+            |f| matches!(f, PlaneLoginFlowState::AwaitingCode { .. }),
+            Duration::from_secs(5),
+        );
+        let auth_url = match flow {
+            PlaneLoginFlowState::AwaitingCode { auth_url, .. } => auth_url,
+            other => panic!("expected AwaitingCode, got {other:?}"),
+        };
+        assert!(auth_url.starts_with("https://accounts.google.com/o/oauth2/auth"));
+
+        let err = controller
+            .submit_code(&updater, &log, &pid, "   \t ")
+            .expect_err("empty code must be rejected");
+        assert_eq!(err.code, "empty_login_code");
+        let still_awaiting = updater
+            .snapshot()
+            .get(&pid)
+            .and_then(|u| u.login_flow.clone())
+            .expect("login_flow present");
+        match still_awaiting {
+            PlaneLoginFlowState::AwaitingCode {
+                auth_url: kept,
+                message,
+            } => {
+                assert_eq!(kept, auth_url);
+                assert!(!message.is_empty());
+            }
+            other => panic!("expected AwaitingCode kept open, got {other:?}"),
+        }
+
+        controller
+            .submit_code(&updater, &log, &pid, "  VALID_CODE_42  ")
+            .expect("submit valid code");
+        wait_for_login_flow(
+            &updater,
+            |f| *f == PlaneLoginFlowState::Idle,
+            Duration::from_secs(8),
+        );
+        let info = updater.snapshot().get(&pid).cloned().expect("dto");
+        assert_eq!(
+            info.auth_state,
+            skarn_protocol::PlaneAuthState::Authenticated
+        );
+        assert_eq!(info.account_label.as_deref(), Some("Example Pro Plan"));
+        assert_eq!(info.available_models.len(), 2);
+        assert_eq!(info.last_refresh_status.as_deref(), Some("Loaded 2 models"));
+
+        // 2. Non-zero exit after invalid code: Failed with sanitized message (no code, email, or token).
+        controller
+            .start_antigravity_login(
+                Arc::clone(&updater),
+                Arc::clone(&log),
+                fake_ok.clone(),
+                profile.clone(),
+                false,
+            )
+            .expect("start second login");
+        wait_for_login_flow(
+            &updater,
+            |f| matches!(f, PlaneLoginFlowState::AwaitingCode { .. }),
+            Duration::from_secs(5),
+        );
+        controller
+            .submit_code(&updater, &log, &pid, "BAD_SECRET_999")
+            .expect("submit invalid code");
+        let failed = wait_for_login_flow(
+            &updater,
+            |f| matches!(f, PlaneLoginFlowState::Failed { .. }),
+            Duration::from_secs(5),
+        );
+        match failed {
+            PlaneLoginFlowState::Failed { message } => {
+                assert!(
+                    !message.contains("BAD_SECRET_999"),
+                    "leaked code: {message}"
+                );
+                assert!(
+                    !message.contains("user@example.com"),
+                    "leaked email: {message}"
+                );
+                assert!(
+                    !message.contains("tok_secret_99999"),
+                    "leaked token: {message}"
+                );
+                assert!(
+                    message.contains("<email>"),
+                    "expected email redaction: {message}"
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        // 3. Cancel resets to Idle cleanly.
+        controller
+            .start_antigravity_login(
+                Arc::clone(&updater),
+                Arc::clone(&log),
+                fake_ok,
+                profile.clone(),
+                false,
+            )
+            .expect("start cancelable login");
+        wait_for_login_flow(
+            &updater,
+            |f| matches!(f, PlaneLoginFlowState::AwaitingCode { .. }),
+            Duration::from_secs(5),
+        );
+        controller.cancel_login(&updater, &log, &pid);
+        let after_cancel = updater
+            .snapshot()
+            .get(&pid)
+            .and_then(|u| u.login_flow.clone());
+        assert_eq!(after_cancel, Some(PlaneLoginFlowState::Idle));
+
+        // 4. Exit 0 without needing a code still runs probe and resets to Idle.
+        let fake_auto = write_fake_login_binary(tmp.path(), "agy-auto", "auto_ok");
+        controller
+            .start_antigravity_login(
+                Arc::clone(&updater),
+                Arc::clone(&log),
+                fake_auto,
+                profile.clone(),
+                false,
+            )
+            .expect("start auto login");
+        wait_for_login_flow(
+            &updater,
+            |f| *f == PlaneLoginFlowState::Idle,
+            Duration::from_secs(8),
+        );
+        let auto_info = updater.snapshot().get(&pid).cloned().expect("auto dto");
+        assert_eq!(
+            auto_info.last_refresh_status.as_deref(),
+            Some("Loaded 1 model")
+        );
+
+        // 5. URL timeout transitions to Failed.
+        controller.set_timeouts(PlaneLoginTimeouts {
+            url_timeout: Duration::from_millis(350),
+            idle_timeout: Duration::from_millis(350),
+            verify_timeout: Duration::from_millis(350),
+            probe_timeout: Duration::from_secs(5),
+        });
+        let fake_no_url = write_fake_login_binary(tmp.path(), "agy-nourl", "no_url");
+        controller
+            .start_antigravity_login(
+                Arc::clone(&updater),
+                Arc::clone(&log),
+                fake_no_url,
+                profile.clone(),
+                false,
+            )
+            .expect("start timeout login");
+        wait_for_login_flow(
+            &updater,
+            |f| matches!(f, PlaneLoginFlowState::Failed { .. }),
+            Duration::from_secs(5),
+        );
+
+        // 6. Idle timeout after AwaitingCode transitions to Failed.
+        controller.set_timeouts(PlaneLoginTimeouts {
+            url_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_millis(350),
+            verify_timeout: Duration::from_secs(5),
+            probe_timeout: Duration::from_secs(5),
+        });
+        let fake_hang = write_fake_login_binary(tmp.path(), "agy-hang", "hang_after_url");
+        controller
+            .start_antigravity_login(
+                Arc::clone(&updater),
+                Arc::clone(&log),
+                fake_hang,
+                profile,
+                false,
+            )
+            .expect("start idle timeout login");
+        wait_for_login_flow(
+            &updater,
+            |f| matches!(f, PlaneLoginFlowState::AwaitingCode { .. }),
+            Duration::from_secs(5),
+        );
+        wait_for_login_flow(
+            &updater,
+            |f| matches!(f, PlaneLoginFlowState::Failed { .. }),
+            Duration::from_secs(5),
+        );
     }
 }
