@@ -1045,6 +1045,8 @@ fn sanitize_codex_model_arg(raw: &str) -> Option<String> {
         || leaf.starts_with("o1")
         || leaf.starts_with("o3")
         || leaf.starts_with("o4")
+        || leaf.starts_with("o5")
+        || leaf.starts_with("computer-use")
     {
         Some(trimmed.to_owned())
     } else {

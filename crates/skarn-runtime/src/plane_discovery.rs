@@ -21,7 +21,9 @@ use std::time::Duration;
 use serde_json::Value;
 use skarn_protocol::{PlaneAuthState, PlaneId, PlaneModelOptionDto, PlaneSlashCommand};
 
-use crate::cli_process::{looks_like_auth_error, run_bounded_cli_probe, sanitize_diagnostic_text};
+use crate::cli_process::{
+    looks_like_auth_error, run_bounded_cli_probe, sanitize_diagnostic_text, ManagedChild,
+};
 
 /// Maximum stdout/stderr bytes captured from auth/model CLI probes (64 KiB).
 pub const MAX_DISCOVERY_PROBE_BYTES: usize = 64 * 1024;
@@ -1687,7 +1689,10 @@ fn dirs_home_dir() -> Option<std::path::PathBuf> {
 }
 
 /// Evergreen official CLI aliases for planes without a standalone token-free
-/// model-listing command (Claude Agent only; zero hardcoded `2.5` or `4.6` slugs).
+/// model-listing command (Claude Agent only; zero hardcoded legacy version pins).
+///
+/// Matches the official aliases documented by `claude --help` (`fable`, `opus`,
+/// `sonnet`, `haiku`, `opusplan`).
 pub fn evergreen_plane_model_aliases(plane_id: &PlaneId) -> Vec<PlaneModelOptionDto> {
     match plane_id.as_str() {
         skarn_protocol::CLAUDE_AGENT_PLANE_ID => vec![
@@ -1712,9 +1717,84 @@ pub fn evergreen_plane_model_aliases(plane_id: &PlaneId) -> Vec<PlaneModelOption
                 base_id: None,
                 effort: None,
             },
+            PlaneModelOptionDto {
+                id: "fable".to_owned(),
+                display_name: "Claude Fable (latest)".to_owned(),
+                description: Some("CLI alias".to_owned()),
+                base_id: None,
+                effort: None,
+            },
+            PlaneModelOptionDto {
+                id: "opusplan".to_owned(),
+                display_name: "Claude Opus Plan (Opus → Sonnet)".to_owned(),
+                description: Some("Hybrid alias".to_owned()),
+                base_id: None,
+                effort: None,
+            },
         ],
         _ => Vec::new(),
     }
+}
+
+/// Parse a Codex App Server `model/list` JSON-RPC response payload.
+/// Accepts both `result.data` (OpenAI Codex protocol) and `result.models`.
+pub fn parse_codex_models_response(val: &Value) -> Vec<PlaneModelOptionDto> {
+    let container = val.get("result").unwrap_or(val);
+    let items = container
+        .get("data")
+        .or_else(|| container.get("models"))
+        .and_then(Value::as_array);
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if obj.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let raw_id = obj
+            .get("id")
+            .or_else(|| obj.get("model"))
+            .or_else(|| obj.get("modelId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_id.is_empty() || raw_id.len() > 128 || raw_id.starts_with('-') {
+            continue;
+        }
+        if !seen.insert(raw_id.to_ascii_lowercase()) {
+            continue;
+        }
+        let explicit_name = obj
+            .get("displayName")
+            .or_else(|| obj.get("display_name"))
+            .or_else(|| obj.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let (base_id, effort) = split_model_effort_slug(raw_id);
+        let display_name = explicit_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| humanize_model_slug(base_id.as_deref().unwrap_or(raw_id)));
+        out.push(PlaneModelOptionDto {
+            id: raw_id.to_owned(),
+            display_name,
+            description,
+            base_id,
+            effort,
+        });
+    }
+    out
 }
 
 /// Run a bounded, token-free local auth probe returning both auth state and safe display identity.
@@ -1907,8 +1987,171 @@ pub async fn probe_plane_models_detailed(
                 ModelProbeOutcome::Loaded(parsed)
             }
         }
+        skarn_protocol::CODEX_APP_SERVER_PLANE_ID => {
+            probe_codex_app_server_models(exe, extra_env, timeout).await
+        }
         _ => ModelProbeOutcome::Unsupported,
     }
+}
+
+/// Probe Codex App Server's token-free `model/list` JSON-RPC endpoint with a
+/// strict wall-clock deadline and guaranteed child-tree teardown.
+async fn probe_codex_app_server_models(
+    exe: &Path,
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> ModelProbeOutcome {
+    let cwd = std::env::temp_dir();
+    let args = vec!["app-server".to_owned()];
+    let mut child = match ManagedChild::spawn(exe, &args, &cwd, extra_env, true) {
+        Ok(c) => c,
+        Err(err) => {
+            return ModelProbeOutcome::Failed(truncate_utf8_chars(
+                &sanitize_diagnostic_text(&format!("Codex model probe failed: {err}")),
+                120,
+            ));
+        }
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
+        child.terminate_tree().await;
+        return ModelProbeOutcome::Failed("Codex stdio pipes unavailable".to_owned());
+    };
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut buf = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let init_frame = format!(
+        "{}\n",
+        serde_json::json!({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "skarn", "title": "Skarn", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": false }
+            }
+        })
+    );
+    if tokio::io::AsyncWriteExt::write_all(&mut stdin, init_frame.as_bytes())
+        .await
+        .is_err()
+        || tokio::io::AsyncWriteExt::flush(&mut stdin).await.is_err()
+    {
+        child.terminate_tree().await;
+        return ModelProbeOutcome::Failed("Failed to initialize Codex model probe".to_owned());
+    }
+
+    let mut initialized = false;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(
+            remaining,
+            crate::cli_process::read_bounded_line(&mut reader, &mut buf, MAX_DISCOVERY_PROBE_BYTES),
+        )
+        .await
+        {
+            Err(_) => {
+                child.terminate_tree().await;
+                return ModelProbeOutcome::TimedOut(timeout);
+            }
+            Ok(Ok(crate::cli_process::BoundedLine::Eof)) => break,
+            Ok(Ok(crate::cli_process::BoundedLine::TooLong(_))) => continue,
+            Ok(Ok(crate::cli_process::BoundedLine::Line(line))) => {
+                let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                if val.get("id").and_then(Value::as_u64) == Some(1) {
+                    if let Some(err) = val.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Codex initialization failed");
+                        child.terminate_tree().await;
+                        return ModelProbeOutcome::Failed(truncate_utf8_chars(
+                            &sanitize_diagnostic_text(msg),
+                            120,
+                        ));
+                    }
+                    initialized = true;
+                    break;
+                }
+            }
+            Ok(Err(err)) => {
+                child.terminate_tree().await;
+                return ModelProbeOutcome::Failed(truncate_utf8_chars(
+                    &sanitize_diagnostic_text(&format!("Codex model probe read error: {err}")),
+                    120,
+                ));
+            }
+        }
+    }
+    if !initialized {
+        child.terminate_tree().await;
+        return ModelProbeOutcome::Failed("Codex did not respond to initialize".to_owned());
+    }
+
+    let req_frame = format!(
+        "{}\n{}\n",
+        serde_json::json!({ "method": "initialized", "params": {} }),
+        serde_json::json!({ "id": 2, "method": "model/list", "params": {} })
+    );
+    if tokio::io::AsyncWriteExt::write_all(&mut stdin, req_frame.as_bytes())
+        .await
+        .is_err()
+        || tokio::io::AsyncWriteExt::flush(&mut stdin).await.is_err()
+    {
+        child.terminate_tree().await;
+        return ModelProbeOutcome::Failed("Failed to request Codex model list".to_owned());
+    }
+
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(
+            remaining,
+            crate::cli_process::read_bounded_line(&mut reader, &mut buf, MAX_DISCOVERY_PROBE_BYTES),
+        )
+        .await
+        {
+            Err(_) => {
+                child.terminate_tree().await;
+                return ModelProbeOutcome::TimedOut(timeout);
+            }
+            Ok(Ok(crate::cli_process::BoundedLine::Eof)) => break,
+            Ok(Ok(crate::cli_process::BoundedLine::TooLong(_))) => continue,
+            Ok(Ok(crate::cli_process::BoundedLine::Line(line))) => {
+                let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                if val.get("id").and_then(Value::as_u64) == Some(2) {
+                    child.terminate_tree().await;
+                    if let Some(err) = val.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Codex model/list failed");
+                        return ModelProbeOutcome::Failed(truncate_utf8_chars(
+                            &sanitize_diagnostic_text(msg),
+                            120,
+                        ));
+                    }
+                    let parsed = parse_codex_models_response(&val);
+                    return if parsed.is_empty() {
+                        ModelProbeOutcome::Failed("No Codex models returned".to_owned())
+                    } else {
+                        ModelProbeOutcome::Loaded(parsed)
+                    };
+                }
+            }
+            Ok(Err(err)) => {
+                child.terminate_tree().await;
+                return ModelProbeOutcome::Failed(truncate_utf8_chars(
+                    &sanitize_diagnostic_text(&format!("Codex model read error: {err}")),
+                    120,
+                ));
+            }
+        }
+    }
+    child.terminate_tree().await;
+    ModelProbeOutcome::TimedOut(timeout)
 }
 
 /// Run a bounded, token-free live model list query for `plane_id` when supported.
@@ -2336,13 +2579,46 @@ gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
     #[test]
     fn evergreen_aliases_contain_zero_legacy_versions() {
         let claude = evergreen_plane_model_aliases(&PlaneId::claude_agent_cli());
-        assert_eq!(claude.len(), 3);
+        assert_eq!(claude.len(), 5);
         for m in claude {
             assert!(!m.id.contains("4-6"));
             assert!(!m.id.contains("4-5"));
         }
         assert!(evergreen_plane_model_aliases(&PlaneId::antigravity_acp()).is_empty());
         assert!(evergreen_plane_model_aliases(&PlaneId::gemini_cli_acp()).is_empty());
+    }
+
+    #[test]
+    fn parse_codex_models_response_supports_data_and_models_shapes() {
+        let val = serde_json::json!({
+            "id": 2,
+            "result": {
+                "data": [
+                    { "id": "gpt-5.4", "displayName": "GPT-5.4", "description": "Default" },
+                    { "id": "o3-mini-high", "name": "o3 Mini High" },
+                    { "id": "hidden-model", "hidden": true }
+                ]
+            }
+        });
+        let parsed = parse_codex_models_response(&val);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "gpt-5.4");
+        assert_eq!(parsed[0].display_name, "GPT-5.4");
+        assert_eq!(parsed[1].id, "o3-mini-high");
+        assert_eq!(parsed[1].base_id.as_deref(), Some("o3-mini"));
+        assert_eq!(parsed[1].effort.as_deref(), Some("high"));
+
+        let alt = serde_json::json!({
+            "result": {
+                "models": [
+                    { "model": "codex-mini", "display_name": "Codex Mini" }
+                ]
+            }
+        });
+        let parsed_alt = parse_codex_models_response(&alt);
+        assert_eq!(parsed_alt.len(), 1);
+        assert_eq!(parsed_alt[0].id, "codex-mini");
+        assert_eq!(parsed_alt[0].display_name, "Codex Mini");
     }
 
     #[test]

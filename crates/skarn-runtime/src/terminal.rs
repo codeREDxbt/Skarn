@@ -437,6 +437,34 @@ fn limit_reached(max: usize) -> ProtocolErrorDto {
     }
 }
 
+/// Resolve the default cwd for a terminal launched without an open project
+/// folder (`No project` mode): user's home directory, falling back to current
+/// directory, then temp directory. Cross-platform on Windows and Unix.
+pub(crate) fn default_terminal_cwd() -> std::path::PathBuf {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE")?;
+            let path = std::env::var_os("HOMEPATH")?;
+            let mut combined = drive;
+            combined.push(path);
+            Some(std::path::PathBuf::from(combined))
+        });
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+
+    if let Some(dir) = home.filter(|p| p.is_dir()) {
+        return dir;
+    }
+    if let Ok(cur) = std::env::current_dir() {
+        if cur.is_dir() {
+            return cur;
+        }
+    }
+    std::env::temp_dir()
+}
+
 /// Canonicalize the workspace root a session must start in.
 ///
 /// The terminal wire carries no path, so this is the only cwd a session can
@@ -1722,6 +1750,12 @@ mod tests {
             "invalid_terminal_size"
         );
         assert!(validate_size(MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS).is_ok());
+    }
+
+    #[test]
+    fn default_terminal_cwd_returns_existing_directory() {
+        let cwd = default_terminal_cwd();
+        assert!(cwd.is_dir(), "expected existing dir, got {cwd:?}");
     }
 
     #[test]

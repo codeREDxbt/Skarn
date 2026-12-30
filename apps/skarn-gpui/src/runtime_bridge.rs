@@ -2385,7 +2385,7 @@ pub fn build_transcript_items_with_timings(
                                        events: &[AgentTimelineEventDto],
                                        is_last_slot: bool|
      -> Option<TranscriptItem> {
-        if durable_msgs.is_empty() && events.is_empty() {
+        if durable_msgs.is_empty() && events.is_empty() && !(is_last_slot && session_running) {
             return None;
         }
 
@@ -2709,7 +2709,7 @@ pub fn build_transcript_items_with_timings(
             Box::new(w)
         });
 
-        if work.is_some() || !final_prose.trim().is_empty() || error.is_some() {
+        if work.is_some() || !final_prose.trim().is_empty() || error.is_some() || is_streaming {
             Some(TranscriptItem::AssistantTurn {
                 id: format!("turn-{canonical_turn_id}"),
                 turn_id: canonical_turn_id,
@@ -3463,6 +3463,7 @@ pub struct RuntimeBridge {
     pub draft_plane_id: Option<skarn_protocol::PlaneId>,
     /// Draft model id selected while `active_session_id == None`.
     pub draft_model_id: Option<String>,
+    pub last_model_by_plane: HashMap<skarn_protocol::PlaneId, String>,
     /// Draft reasoning effort selected while `active_session_id == None`.
     pub draft_reasoning_effort: Option<String>,
     pub permission_mode: AgentModeDto,
@@ -4000,6 +4001,7 @@ impl RuntimeBridge {
             selected_model_id,
             draft_plane_id: None,
             draft_model_id: None,
+            last_model_by_plane: HashMap::new(),
             draft_reasoning_effort: None,
             permission_mode,
             work_mode: ComposerWorkMode::Build,
@@ -6094,8 +6096,17 @@ impl RuntimeBridge {
         self.cached_api_key_status.clone()
     }
 
+    /// Returns `true` when the active execution plane is a non-native external
+    /// coding plane (`Antigravity`, `Claude Agent`, `Codex`, `Gemini CLI`) that
+    /// is installed and ready (not `AuthRequired` or `NotInstalled`).
+    pub fn has_active_external_plane_ready(&self) -> bool {
+        let plane = self.active_session_plane();
+        !plane.id.is_native_skarn() && self.merged_plane(&plane.id).is_some_and(|m| m.is_ready())
+    }
+
     pub fn has_configured_provider(&self) -> bool {
-        self.cached_api_key_status.connected
+        self.has_active_external_plane_ready()
+            || self.cached_api_key_status.connected
             || self.cached_api_key_status.has_key
             || !self.bootstrap.models.is_empty()
             || !self.bootstrap.discovered_models.is_empty()
@@ -7411,23 +7422,122 @@ impl RuntimeBridge {
         Some((plane, launch))
     }
 
+    /// Check whether `model_id` belongs to `plane`'s catalog/aliases so a stale
+    /// cross-plane model (e.g. Gemini after switching to Claude) is never shown
+    /// or dispatched.
+    pub fn is_model_valid_for_plane(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        model_id: &str,
+    ) -> bool {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if plane.id.is_native_skarn() {
+            let catalog = self.available_models();
+            return catalog.is_empty() || catalog.iter().any(|m| m.id == trimmed);
+        }
+        if !plane.models.is_empty() {
+            return plane.models.iter().any(|m| m.id == trimmed);
+        }
+        let aliases = skarn_runtime::evergreen_plane_model_aliases(&plane.id);
+        if !aliases.is_empty() {
+            return aliases.iter().any(|m| m.id == trimmed);
+        }
+        // No live catalog or static aliases yet: block obvious cross-plane IDs.
+        let lower = trimmed.to_ascii_lowercase();
+        let leaf = lower.rsplit_once('/').map(|(_, l)| l).unwrap_or(&lower);
+        match plane.kind {
+            skarn_protocol::PlaneKind::ClaudeAgentCli => {
+                leaf.starts_with("claude")
+                    || matches!(
+                        leaf,
+                        "sonnet" | "opus" | "haiku" | "fable" | "opusplan" | "best"
+                    )
+            }
+            skarn_protocol::PlaneKind::CodexAppServer => {
+                leaf.starts_with("gpt")
+                    || leaf.starts_with("codex")
+                    || leaf.starts_with("o1")
+                    || leaf.starts_with("o3")
+                    || leaf.starts_with("o4")
+                    || leaf.starts_with("o5")
+                    || leaf.starts_with("computer-use")
+            }
+            skarn_protocol::PlaneKind::GeminiCliAcp => leaf.starts_with("gemini"),
+            skarn_protocol::PlaneKind::AntigravityAcp => {
+                leaf.starts_with("gemini") || leaf.starts_with("claude")
+            }
+            skarn_protocol::PlaneKind::NativeSkarn | _ => true,
+        }
+    }
+
+    /// Reconcile the active `model_id` for `plane` with priority:
+    /// 1. `current` if valid for `plane`
+    /// 2. `last_model_by_plane[plane.id]` if valid for `plane`
+    /// 3. `plane`'s first discovered model or evergreen alias
+    /// 4. For `NativeSkarn`: `selected_model_id` -> `bootstrap.active_model_id` -> first BYOK model.
+    pub fn reconcile_model_for_plane(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        current: Option<&str>,
+    ) -> Option<String> {
+        if let Some(cur) = current {
+            if self.is_model_valid_for_plane(plane, cur) {
+                return Some(cur.to_string());
+            }
+        }
+        if let Some(last) = self.last_model_by_plane.get(&plane.id) {
+            if self.is_model_valid_for_plane(plane, last) {
+                return Some(last.clone());
+            }
+        }
+        if plane.id.is_native_skarn() {
+            return self
+                .selected_model_id
+                .clone()
+                .filter(|id| self.is_model_valid_for_plane(plane, id))
+                .or_else(|| {
+                    self.bootstrap
+                        .active_model_id
+                        .clone()
+                        .filter(|id| self.is_model_valid_for_plane(plane, id))
+                })
+                .or_else(|| self.available_models().first().map(|m| m.id.clone()));
+        }
+        if let Some(first_live) = plane.models.first() {
+            return Some(first_live.id.clone());
+        }
+        skarn_runtime::evergreen_plane_model_aliases(&plane.id)
+            .into_iter()
+            .next()
+            .map(|m| m.id)
+    }
+
     /// Assign the active session's execution plane (or update & persist the
     /// draft default plane when `active_session_id == None` with zero ghost
-    /// sessions and zero error toasts).
+    /// sessions and zero error toasts). Immediately reconciles `model_id`
+    /// against the target plane's catalog.
     pub fn set_session_plane(
         &mut self,
         plane_id: skarn_protocol::PlaneId,
     ) -> Result<(), ProtocolErrorDto> {
+        let prev_plane = self.active_session_plane();
+        let prev_model = self.effective_model_id();
+        if let Some(ref m) = prev_model {
+            if self.is_model_valid_for_plane(&prev_plane, m) {
+                self.last_model_by_plane
+                    .insert(prev_plane.id.clone(), m.clone());
+            }
+        }
+
         let Some(session_id) = self.active_session_id.clone() else {
             let merged = self.validate_plane_selectable(&plane_id)?;
-            let changed_plane = self.resolved_draft_plane().id != plane_id;
+            let changed_plane = prev_plane.id != plane_id;
             self.draft_plane_id = Some(plane_id.clone());
             if changed_plane {
-                self.draft_model_id = if plane_id.is_native_skarn() {
-                    None
-                } else {
-                    merged.descriptor.models.first().map(|m| m.id.clone())
-                };
+                self.draft_model_id = self.reconcile_model_for_plane(&merged.descriptor, None);
                 self.draft_reasoning_effort = None;
             }
             self.last_error = None;
@@ -7437,11 +7547,22 @@ impl RuntimeBridge {
         let env = self.envelope(
             FrontendCommand::SetSessionPlane {
                 session_id: session_id.clone(),
-                plane_id,
+                plane_id: plane_id.clone(),
             },
-            Some(session_id),
+            Some(session_id.clone()),
         );
         self.runtime.dispatch_result(env)?;
+        if let Some(merged) = self.merged_plane(&plane_id) {
+            let next_model = self.reconcile_model_for_plane(&merged.descriptor, None);
+            if !plane_id.is_native_skarn() {
+                let _ = self
+                    .runtime
+                    .set_session_model_only(&session_id, next_model.as_deref());
+                if let Some(m) = next_model {
+                    self.last_model_by_plane.insert(plane_id.clone(), m);
+                }
+            }
+        }
         self.resync_from_runtime();
         Ok(())
     }
@@ -7662,35 +7783,19 @@ impl RuntimeBridge {
 
     pub fn effective_model_id(&self) -> Option<String> {
         if let Some(session) = self.active_session() {
-            if let Some(ref model_id) = session.model_id {
-                return Some(model_id.clone());
-            }
             let session_plane = self.active_session_plane();
             if !session_plane.id.is_native_skarn() {
-                return session_plane.models.first().map(|m| m.id.clone());
+                return self.reconcile_model_for_plane(&session_plane, session.model_id.as_deref());
             }
-            return self
-                .selected_model_id
-                .clone()
-                .or_else(|| self.bootstrap.active_model_id.clone())
-                .or_else(|| self.available_models().first().map(|m| m.id.clone()));
-        }
-        let draft_plane = self.resolved_draft_plane();
-        if !draft_plane.id.is_native_skarn() {
-            if let Some(ref draft_model) = self.draft_model_id {
-                if draft_plane.models.is_empty()
-                    || draft_plane.models.iter().any(|m| &m.id == draft_model)
-                {
-                    return Some(draft_model.clone());
+            if let Some(ref model_id) = session.model_id {
+                if self.is_model_valid_for_plane(&session_plane, model_id) {
+                    return Some(model_id.clone());
                 }
             }
-            return draft_plane.models.first().map(|m| m.id.clone());
+            return self.reconcile_model_for_plane(&session_plane, None);
         }
-        self.draft_model_id
-            .clone()
-            .or_else(|| self.selected_model_id.clone())
-            .or_else(|| self.bootstrap.active_model_id.clone())
-            .or_else(|| self.available_models().first().map(|m| m.id.clone()))
+        let draft_plane = self.resolved_draft_plane();
+        self.reconcile_model_for_plane(&draft_plane, self.draft_model_id.as_deref())
     }
 
     pub fn active_reasoning_capability(&self) -> ReasoningCapabilityDto {
@@ -9032,6 +9137,8 @@ impl RuntimeBridge {
         match self.runtime.set_active_model(&model_id) {
             Ok(canonical) => {
                 self.selected_model_id = Some(canonical.clone());
+                self.last_model_by_plane
+                    .insert(skarn_protocol::PlaneId::native_skarn(), canonical.clone());
                 if self.active_session_id.is_none()
                     && self.resolved_draft_plane().id.is_native_skarn()
                 {
@@ -9101,6 +9208,8 @@ impl RuntimeBridge {
                 match self.runtime.set_active_model(&model_id) {
                     Ok(canonical) => {
                         self.selected_model_id = Some(canonical.clone());
+                        self.last_model_by_plane
+                            .insert(plane_id.clone(), canonical.clone());
                         self.draft_plane_id = Some(plane_id.clone());
                         self.draft_model_id = Some(canonical);
                         if switching_plane {
@@ -9122,7 +9231,8 @@ impl RuntimeBridge {
                 }
             }
             self.draft_plane_id = Some(plane_id.clone());
-            self.draft_model_id = Some(model_id);
+            self.draft_model_id = Some(model_id.clone());
+            self.last_model_by_plane.insert(plane_id.clone(), model_id);
             if switching_plane {
                 self.draft_reasoning_effort = None;
             }
@@ -9146,9 +9256,35 @@ impl RuntimeBridge {
             }
         }
 
+        // External planes persist the session-scoped model directly without
+        // mutating Native Skarn's global BYOK `settings.skarn.active_model`.
+        if !plane_id.is_native_skarn() {
+            let sid = self.active_session_id.clone().expect("checked above");
+            match self.runtime.set_session_model_only(&sid, Some(&model_id)) {
+                Ok(()) => {
+                    self.last_model_by_plane.insert(plane_id.clone(), model_id);
+                    self.last_error = None;
+                    self.resync_from_runtime();
+                    cx.notify();
+                    return Ok(());
+                }
+                Err(err) => {
+                    if switching_plane {
+                        let _ = self.set_session_plane(prev_plane_id);
+                    }
+                    self.last_error = Some(err.message.clone());
+                    self.resync_from_runtime();
+                    cx.notify();
+                    return Err(err);
+                }
+            }
+        }
+
         match self.runtime.set_active_model(&model_id) {
             Ok(canonical) => {
                 self.selected_model_id = Some(canonical.clone());
+                self.last_model_by_plane
+                    .insert(plane_id.clone(), canonical.clone());
                 self.last_error = None;
                 if plane_id.is_native_skarn() {
                     if let Some(sid) = self.active_session_id.clone() {

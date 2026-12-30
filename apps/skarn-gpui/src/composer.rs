@@ -6424,6 +6424,53 @@ impl ComposerView {
                     })
                     .child(
                         div()
+                            .id("composer-ws-no-project")
+                            .debug_selector(|| "composer-ws-no-project".to_string())
+                            .h(px(CONTROL_H_SM))
+                            .px(px(SPACE_2))
+                            .rounded(px(RADIUS_SM))
+                            .hover(|s| s.bg(t.surface_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_2))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_active_popover(None, cx.reduce_motion());
+                                if !this.bridge.read(cx).is_scratch_mode() {
+                                    this.bridge.update(cx, |b, cx| b.close_folder(cx));
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_2))
+                                    .text_size(px(TYPE_META))
+                                    .text_color(if is_scratch {
+                                        t.ink_bright
+                                    } else {
+                                        t.ink_secondary
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(BRAND_MD))
+                                            .h(px(BRAND_MD))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(StudioIcon::Spark, ICON_SM, t.ink_muted)),
+                                    )
+                                    .child("No project"),
+                            )
+                            .when(is_scratch, |r| {
+                                r.child(icon(StudioIcon::Check, ICON_SM, t.pyrite))
+                            }),
+                    )
+                    .child(
+                        div()
                             .id("composer-ws-open-folder")
                             .h(px(CONTROL_H_SM))
                             .px(px(SPACE_2))
@@ -6942,7 +6989,7 @@ impl ComposerView {
                         let needs_trust = matches!(
                             opt_mode,
                             AgentModeDto::Auto | AgentModeDto::Autopilot
-                        ) && (is_scratch || !is_trusted);
+                        ) && !is_scratch && !is_trusted;
                         div()
                             .id(("composer-perm-opt", idx))
                             .w_full()
@@ -7091,7 +7138,7 @@ impl ComposerView {
                                                     cx.notify();
                                                 }))
                                                 .child(icon(StudioIcon::Shield, ICON_SM, t.pyrite_ink))
-                                                .child("Trust Workspace"),
+                                                .child("Trust folder"),
                                         )
                                     }),
                             )
@@ -7529,6 +7576,9 @@ impl ComposerView {
                 inp.focus(window, cx);
             }
         });
+        if !show_search {
+            window.focus(&self.focus_handle, cx);
+        }
         self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
         self.set_active_popover(Some(ActivePopover::Model), cx.reduce_motion());
     }
@@ -7767,6 +7817,9 @@ impl ComposerView {
                     .flex_shrink_0()
                     .occlude()
                     .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     // Header: Plane & Provider + Refresh
                     .child(
                         div()
@@ -8293,6 +8346,9 @@ impl ComposerView {
                         .flex_shrink_0()
                         .occlude()
                         .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         // Header: optional Back + logo + title + optional refresh
                         .child(
                             div()
@@ -9125,8 +9181,15 @@ impl ComposerView {
                                                 {
                                                     return;
                                                 }
-                                                this.set_active_popover(None, cx.reduce_motion());
-                                                cx.notify();
+                                                if this.active_popover
+                                                    == Some(ActivePopover::Model)
+                                                {
+                                                    this.set_active_popover(
+                                                        None,
+                                                        cx.reduce_motion(),
+                                                    );
+                                                    cx.notify();
+                                                }
                                             },
                                         ))
                                         .when(show_level1, |row| row.child(level1_panel))
@@ -10548,9 +10611,9 @@ impl Render for ComposerView {
                                                 .text_size(px(TYPE_BADGE))
                                                 .text_color(t.ink_muted)
                                                 .child(if work_mode == ComposerWorkMode::Plan {
-                                                    "Plan active · Shift+Tab Build"
+                                                    "Plan (read-only) · Shift+Tab Build"
                                                 } else {
-                                                    "Shift+Tab plan"
+                                                    "Read/write per permission · Shift+Tab Plan"
                                                 }),
                                         )
                                     }),
@@ -16347,6 +16410,273 @@ mod tests {
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0
+        );
+    }
+
+    #[gpui::test]
+    async fn external_plane_suppresses_no_provider_and_auto_switches_models_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let (_window, mut vcx, _root, bridge) =
+            open_hud_test_window(cx, dir.path(), 1100.0, 720.0, Vec::new()).await;
+
+        let mut agy = PlaneDescriptor::native_skarn();
+        agy.id = skarn_protocol::PlaneId::antigravity_acp();
+        agy.kind = PlaneKind::AntigravityAcp;
+        agy.display_name = "Antigravity".into();
+        agy.available = true;
+        agy.auth_state = skarn_protocol::PlaneAuthState::Authenticated;
+        agy.models = vec![skarn_protocol::PlaneModelOptionDto {
+            id: "gemini-4-hydrogen-high".into(),
+            display_name: "Gemini 4 Hydrogen (High)".into(),
+            description: None,
+            base_id: Some("gemini-4-hydrogen".into()),
+            effort: Some("high".into()),
+        }];
+
+        let mut claude = PlaneDescriptor::native_skarn();
+        claude.id = skarn_protocol::PlaneId::claude_agent_cli();
+        claude.kind = PlaneKind::ClaudeAgentCli;
+        claude.display_name = "Claude Agent".into();
+        claude.available = true;
+        claude.auth_state = skarn_protocol::PlaneAuthState::Authenticated;
+        claude.models = Vec::new();
+
+        let mut codex = PlaneDescriptor::native_skarn();
+        codex.id = skarn_protocol::PlaneId::codex_app_server();
+        codex.kind = PlaneKind::CodexAppServer;
+        codex.display_name = "Codex".into();
+        codex.available = true;
+        codex.auth_state = skarn_protocol::PlaneAuthState::Authenticated;
+        codex.models = vec![skarn_protocol::PlaneModelOptionDto {
+            id: "gpt-5.4".into(),
+            display_name: "GPT-5.4".into(),
+            description: None,
+            base_id: None,
+            effort: None,
+        }];
+
+        // Set up zero BYOK keys, active external plane -> has_configured_provider() MUST be true.
+        let _ = rt;
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_cached_planes_for_test(
+                    vec![
+                        PlaneDescriptor::native_skarn(),
+                        agy.clone(),
+                        claude.clone(),
+                        codex.clone(),
+                    ],
+                    cx,
+                );
+                b.draft_plane_id = Some(agy.id.clone());
+                b.draft_model_id = Some("gemini-4-hydrogen-high".into());
+                assert!(b.has_configured_provider());
+                assert_eq!(
+                    b.effective_model_id().as_deref(),
+                    Some("gemini-4-hydrogen-high")
+                );
+
+                // Switching Antigravity -> Claude MUST reconcile model away from Gemini.
+                b.set_session_plane(claude.id.clone())
+                    .expect("switch to claude");
+                let claude_model = b.effective_model_id().expect("claude model");
+                assert!(
+                    !claude_model.contains("gemini"),
+                    "stale Gemini model leaked onto Claude: {claude_model}"
+                );
+                assert_eq!(claude_model, "sonnet");
+
+                // Codex model selection updates draft model cleanly.
+                b.select_plane_and_model(codex.id.clone(), "gpt-5.4".into(), cx)
+                    .expect("select codex model");
+                assert_eq!(b.effective_model_id().as_deref(), Some("gpt-5.4"));
+
+                // Claude evergreen aliases contain updated official names without legacy pins.
+                let claude_rows = plane_model_entries(&claude);
+                let ids: Vec<&str> = claude_rows.iter().map(|r| r.id.as_str()).collect();
+                assert!(ids.contains(&"sonnet"));
+                assert!(ids.contains(&"opus"));
+                assert!(ids.contains(&"haiku"));
+                assert!(ids.contains(&"fable"));
+                assert!(ids.contains(&"opusplan"));
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn model_and_workspace_popovers_dismiss_on_outside_click_and_toggle_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1100.0), px(720.0)),
+        };
+        let composer_cell: Rc<std::cell::RefCell<Option<Entity<ComposerView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let composer_cell_clone = composer_cell.clone();
+        let _ = dir;
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        let composer = cx.new(|cx| ComposerView::new(bridge, cx));
+                        *composer_cell_clone.borrow_mut() = Some(composer.clone());
+                        cx.new(|_| BottomAnchoredTestShell { composer })
+                    },
+                )
+            })
+            .await
+            .expect("open window");
+        let root = composer_cell.borrow().clone().expect("composer");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        struct BottomAnchoredTestShell {
+            composer: Entity<ComposerView>,
+        }
+        impl Render for BottomAnchoredTestShell {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .child(self.composer.clone())
+            }
+        }
+
+        // 1. Model selector ("Plane & Provider") popover: open, toggle closed, reopen, outside-click dismiss.
+        let model_trigger = vcx
+            .debug_bounds("composer-model-trigger")
+            .expect("model trigger bounds");
+        vcx.simulate_click(model_trigger.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Model)
+        );
+        vcx.simulate_click(model_trigger.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            None,
+            "clicking model trigger while open must toggle closed"
+        );
+        vcx.simulate_click(model_trigger.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Model)
+        );
+        vcx.simulate_click(point(px(16.0), px(16.0)), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            None,
+            "clicking outside model popover must dismiss it"
+        );
+
+        // 2. EXECUTION PLANE popover: open, toggle closed, reopen, outside-click dismiss.
+        let ws_pill = root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().workspace_pill)
+            .expect("workspace pill bounds");
+        vcx.simulate_click(ws_pill.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Workspace)
+        );
+        vcx.simulate_click(ws_pill.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            None,
+            "clicking workspace pill while open must toggle closed"
+        );
+        vcx.simulate_click(ws_pill.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Workspace)
+        );
+        vcx.simulate_click(point(px(16.0), px(16.0)), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            None,
+            "clicking outside EXECUTION PLANE popover must dismiss it"
+        );
+    }
+
+    #[gpui::test]
+    async fn folderless_workspace_allows_auto_and_autopilot_permission_modes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, dir.path(), 1100.0, 720.0, Vec::new()).await;
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.close_folder(cx);
+                assert!(b.is_scratch_mode());
+                assert!(b.set_permission_mode(AgentModeDto::Auto, cx));
+                assert_eq!(b.permission_mode, AgentModeDto::Auto);
+                assert!(b.set_permission_mode(AgentModeDto::Autopilot, cx));
+                assert_eq!(b.permission_mode, AgentModeDto::Autopilot);
+            });
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.pending_trust_prompt_mode),
+            None
         );
     }
 }

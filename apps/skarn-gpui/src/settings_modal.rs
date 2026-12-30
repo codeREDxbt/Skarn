@@ -256,6 +256,7 @@ pub struct SettingsModalView {
     expanded_manual_planes: HashSet<PlaneId>,
     expanded_install_errors: HashSet<PlaneId>,
     confirm_uninstall_targets: BTreeMap<PlaneId, Result<String, String>>,
+    pending_trust_prompt_mode: Option<skarn_protocol::AgentModeDto>,
     model_filter_query: String,
     selected_preset: Option<&'static str>,
     reveal_key: bool,
@@ -458,6 +459,7 @@ impl SettingsModalView {
             expanded_manual_planes: HashSet::new(),
             expanded_install_errors: HashSet::new(),
             confirm_uninstall_targets: BTreeMap::new(),
+            pending_trust_prompt_mode: None,
             model_filter_query: String::new(),
             selected_preset: None,
             reveal_key: false,
@@ -3820,6 +3822,7 @@ impl SettingsModalView {
             ),
         };
         let trust_root = project_path.clone();
+        let trust_root_for_perm = project_path.clone();
 
         let project_card = div()
             .relative()
@@ -3947,16 +3950,17 @@ impl SettingsModalView {
                         |(idx, (opt_mode, ic, title, desc))| {
                             let selected = permission_mode == opt_mode;
                             let is_autopilot = opt_mode == skarn_protocol::AgentModeDto::Autopilot;
-                            let disabled = matches!(
+                            let needs_trust = matches!(
                                 opt_mode,
                                 skarn_protocol::AgentModeDto::Auto
                                     | skarn_protocol::AgentModeDto::Autopilot
-                            ) && (is_scratch || !is_trusted);
+                            ) && !is_scratch
+                                && !is_trusted;
                             let row_fg = if selected && is_autopilot {
                                 t.warn
                             } else if selected {
                                 t.pyrite
-                            } else if disabled {
+                            } else if needs_trust {
                                 t.ink_muted
                             } else {
                                 t.ink_primary
@@ -3985,18 +3989,20 @@ impl SettingsModalView {
                                 .bg(row_bg)
                                 .border_1()
                                 .border_color(row_border)
-                                .when(!disabled, |el| {
-                                    el.cursor_pointer().hover(|s| s.bg(t.surface_hover))
-                                })
-                                .when(disabled, |el| el.opacity(0.55))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.surface_hover))
+                                .when(needs_trust, |el| el.opacity(0.75))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(SPACE_2))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if disabled {
+                                    if needs_trust {
+                                        this.pending_trust_prompt_mode = Some(opt_mode);
+                                        cx.notify();
                                         return;
                                     }
+                                    this.pending_trust_prompt_mode = None;
                                     this.bridge.update(cx, |b, cx| {
                                         b.set_permission_mode(opt_mode, cx);
                                     });
@@ -4041,7 +4047,59 @@ impl SettingsModalView {
                                     ))
                                 })
                         },
-                    )),
+                    ))
+                    .when_some(
+                        self.pending_trust_prompt_mode
+                            .filter(|_| !is_scratch && !is_trusted),
+                        |col, requested_mode| {
+                            let root_to_trust = trust_root_for_perm.clone();
+                            col.child(
+                                div()
+                                    .id("settings-workspace-perm-trust-prompt")
+                                    .w_full()
+                                    .min_w_0()
+                                    .mt(px(SPACE_1))
+                                    .p(px(SPACE_2))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(t.warn_well)
+                                    .border_1()
+                                    .border_color(t.warn.alpha(0.55))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_2))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(TYPE_BADGE))
+                                            .text_color(t.ink_primary)
+                                            .child(
+                                                "This folder is untrusted. Trust it to enable Auto or Autopilot.",
+                                            ),
+                                    )
+                                    .child(
+                                        StudioButton::new(
+                                            "settings-workspace-perm-trust-btn",
+                                            "Trust folder",
+                                            t,
+                                            ButtonVariant::Accent,
+                                            Some(StudioIcon::Shield),
+                                            false,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_trust_prompt_mode = None;
+                                            let root = root_to_trust.clone();
+                                            this.bridge.update(cx, |b, cx| {
+                                                b.trust_workspace_path(&root, cx);
+                                                b.set_permission_mode(requested_mode, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                        },
+                    ),
             );
 
         div()
@@ -4075,7 +4133,7 @@ impl SettingsModalView {
                             .text_size(px(TYPE_UI))
                             .text_color(t.ink_secondary)
                             .child(
-                                "Choose Review, Auto, or Autopilot. Trust a folder before enabling Auto or Autopilot.",
+                                "Choose Review, Auto, or Autopilot. Trust an open project folder before enabling Auto or Autopilot inside it.",
                             ),
                     ),
             )

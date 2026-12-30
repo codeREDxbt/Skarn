@@ -13927,4 +13927,140 @@ Final paragraph with café — 🌍.";
             );
         }
     }
+
+    #[gpui::test]
+    async fn pending_simple_prompt_hi_activates_thinking_animation_and_settles_to_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_pending_hi").expect("sid");
+        let req = skarn_protocol::RequestId::new("req_pending_hi").expect("req");
+        let pending_session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "hi".into(),
+            created_at: None,
+            updated_at: None,
+            model_id: None,
+            mode: skarn_protocol::AgentModeDto::Review,
+            durable: true,
+            active_request_id: Some(req),
+            active_turn_id: None,
+            state: None,
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_hi").expect("m_hi"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "hi".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
+            launch_state: None,
+        };
+
+        // Immediately emits a streaming AssistantTurn placeholder before any delta/tool arrives.
+        let items = crate::runtime_bridge::build_transcript_items(&pending_session);
+        assert!(
+            items.iter().any(|it| matches!(
+                it,
+                TranscriptItem::AssistantTurn {
+                    is_streaming: true,
+                    prose,
+                    work: None,
+                    ..
+                } if prose.is_empty()
+            )),
+            "expected streaming AssistantTurn placeholder for pending 'hi' prompt, got {items:?}"
+        );
+
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let sess_init = pending_session.clone();
+        let sid_init = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(false);
+                let opts = gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                        gpui::point(px(0.0), px(0.0)),
+                        gpui::size(px(820.0), px(600.0)),
+                    ))),
+                    ..Default::default()
+                };
+                cx.open_window(opts, move |_, cx| {
+                    let bridge = cx.new(|cx| {
+                        let mut b = RuntimeBridge::with_runtime(rt, false, cx);
+                        b.active_session_id = Some(sid_init);
+                        b.snapshot.sessions = vec![sess_init];
+                        b
+                    });
+                    *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                    cx.new(|cx| TranscriptView::new(bridge, cx))
+                })
+            })
+            .await
+            .expect("open window");
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations) > 0,
+            "pending 'hi' turn must activate thinking animation immediately"
+        );
+
+        // Once the turn settles with a reply, active_animations MUST drop strictly to 0.
+        vcx.update(|window, cx| {
+            bridge.update(cx, |b, cx| {
+                let s = &mut b.snapshot.sessions[0];
+                s.active_request_id = None;
+                s.messages.push(MessageDto {
+                    message_id: MessageId::new("m_hi_reply").expect("m_hi_reply"),
+                    session_id: sid.clone(),
+                    role: MessageRole::Assistant,
+                    text: "Hello!".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                });
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                cx.notify();
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "settled turn must return to 0 idle animations"
+        );
+    }
 }

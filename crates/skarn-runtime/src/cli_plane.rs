@@ -525,7 +525,10 @@ fn sanitize_claude_model_arg(raw: &str) -> Option<String> {
         return None;
     }
     if lower.starts_with("claude")
-        || matches!(lower.as_str(), "sonnet" | "opus" | "haiku" | "opusplan")
+        || matches!(
+            lower.as_str(),
+            "sonnet" | "opus" | "haiku" | "fable" | "opusplan" | "best"
+        )
     {
         Some(trimmed.to_owned())
     } else {

@@ -41,6 +41,34 @@ actions!(
     ]
 );
 
+/// Display label for a terminal tab: shows `~` when rooted at the user's home
+/// directory in folderless mode, otherwise the trailing folder/title segment.
+pub fn format_terminal_tab_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "~".to_string();
+    }
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if let Some(h) = home {
+        let norm = |s: &str| s.trim_end_matches(['/', '\\']).replace('\\', "/");
+        #[cfg(windows)]
+        let matches_home = norm(trimmed).eq_ignore_ascii_case(&norm(&h.to_string_lossy()));
+        #[cfg(not(windows))]
+        let matches_home = norm(trimmed) == norm(&h.to_string_lossy());
+        if matches_home {
+            return "~".to_string();
+        }
+    }
+    trimmed
+        .rsplit_once(['/', '\\'])
+        .map(|(_, f)| if f.is_empty() { trimmed } else { f })
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
 pub fn register_terminal_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-c", TerminalCopy, Some("TerminalPane")),
@@ -383,15 +411,14 @@ impl TerminalPaneView {
     }
 
     pub fn ensure_initial_terminal(&mut self, cx: &mut Context<Self>) {
-        let (has_term, has_ws, cols, rows) = self.bridge.read_with(cx, |b, _| {
+        let (has_term, cols, rows) = self.bridge.read_with(cx, |b, _| {
             (
                 !b.terminals.is_empty(),
-                b.workspace_root().is_some(),
                 b.last_terminal_cols,
                 b.last_terminal_rows,
             )
         });
-        if !has_term && has_ws {
+        if !has_term {
             self.bridge
                 .update(cx, |b, cx| b.create_terminal(cols, rows, cx));
         }
@@ -409,9 +436,7 @@ impl TerminalPaneView {
             if let Some(id) = active_id {
                 b.close_terminal(&id, cx);
             }
-            if b.workspace_root().is_some() {
-                b.create_terminal(cols, rows, cx);
-            }
+            b.create_terminal(cols, rows, cx);
         });
     }
 
@@ -538,10 +563,7 @@ impl TerminalPaneView {
                                 let is_active = active_id == Some(tid.as_str());
                                 let select_id = tid.clone();
                                 let close_id = tid.clone();
-                                let short_title = title
-                                    .rsplit_once(['/', '\\'])
-                                    .map(|(_, f)| f.to_string())
-                                    .unwrap_or_else(|| title.clone());
+                                let short_title = format_terminal_tab_title(title);
                                 div()
                                     .id(ElementId::Name(SharedString::from(format!(
                                         "term-tab-{ix}"
@@ -853,16 +875,16 @@ impl Render for TerminalPaneView {
                     .child(resize_probe)
                     .child(body.unwrap_or_else(|| {
                         let empty_msg = if has_workspace {
-                            "Launch a native PowerShell session in the active workspace."
+                            "Launch a shell session in the active workspace."
                         } else {
-                            "Open a project folder first to launch a terminal rooted at the workspace."
+                            "Launch a shell session in your home directory (~)."
                         };
                         StudioEmptyState::render(
                             t,
                             StudioIcon::Terminal,
                             "No terminal open",
                             empty_msg,
-                            has_workspace.then(|| {
+                            Some(
                                 StudioButton::new(
                                     "terminal-empty-launch-btn",
                                     "New Terminal",
@@ -875,8 +897,8 @@ impl Render for TerminalPaneView {
                                     this.ensure_initial_terminal(cx);
                                     this.focus(window, cx);
                                 }))
-                                .into_any_element()
-                            }),
+                                .into_any_element(),
+                            ),
                         )
                         .into_any_element()
                     })),
