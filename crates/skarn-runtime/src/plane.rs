@@ -1028,6 +1028,7 @@ mod tests {
         cfg.set_str("user.name", "Skarn Test").expect("user.name");
         cfg.set_str("user.email", "skarn-test@example.com")
             .expect("user.email");
+        cfg.set_bool("core.autocrlf", false).expect("core.autocrlf");
         drop(cfg);
         std::fs::write(dir.join("hello.txt"), "base-content\n").expect("write hello");
         let mut index = raw.index().expect("index");
