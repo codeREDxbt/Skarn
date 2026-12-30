@@ -1,6 +1,7 @@
 //! The bash tool (ARCHITECTURE.md §17.5) — Phase 5b's file.
 //!
-//! PowerShell (`pwsh` if installed, else `powershell`; the settings'
+//! Shell resolution (Windows: `pwsh` if installed, else `powershell`; Unix:
+//! `$SHELL` when executable, else `/bin/bash`, else `/bin/sh`; an explicit
 //! `agent.shell` overrides — see [`resolve_shell`]), cwd root-contained,
 //! prefix-allowlist auto-run (else the router builds a command card and
 //! the loop parks, §17.4), timeout with child kill, stripped environment,
@@ -19,6 +20,9 @@
 //!   running child (the handle is a kill *signal*; `run_bash` selects on
 //!   it and kills the child it owns).
 
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +50,7 @@ pub const MAX_TIMEOUT_SECS: u64 = 600;
 /// §17.5: the only environment variables the child may see. This is an
 /// allowlist, not a denylist: anything not here (the Skarn key, app
 /// secrets, tokens) is *structurally* absent from the child's environment.
-/// The set is what PowerShell, git, and cargo minimally need.
+/// The set is what PowerShell/POSIX shells, git, and cargo minimally need.
 const ENV_ALLOWLIST: &[&str] = &[
     "SystemRoot",
     "SystemDrive",
@@ -67,6 +71,17 @@ const ENV_ALLOWLIST: &[&str] = &[
     "PROCESSOR_ARCHITECTURE",
     "LANG",
     "TERM",
+    // Unix homes/locales/XDG paths (paths and identities, never secrets):
+    // git/cargo and POSIX shells need these to find configs and toolchains.
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
     // Toolchain locations (paths, not secrets): rustup/cargo proxies resolve
     // the toolchain through these on machines with nonstandard homes (the
     // Phase 5d real-key smoke hit this). CARGO_TARGET_DIR lets a cargo child
@@ -1316,23 +1331,79 @@ fn classify_cargo_command(args: &[String]) -> BashClassification {
     }
 }
 
-/// §17.5 shell resolution: `pwsh` if installed, else `powershell`. An
-/// explicit non-empty `agent.shell` setting wins (a bare
-/// "powershell"/"pwsh" still resolves per §17.5, so the default settings
-/// value behaves like the spec).
+/// §17.5 shell resolution. On Windows: `pwsh` if installed, else
+/// `powershell`. On Unix: `$SHELL` when it is an executable absolute path,
+/// else `/bin/bash`, else `/bin/sh`. An explicit non-empty `agent.shell`
+/// setting wins; a bare "powershell"/"pwsh" counts as auto (the legacy
+/// default value), so it resolves to the platform shell.
 pub(crate) fn resolve_shell(preferred: &str) -> String {
     let preferred = preferred.trim();
     let auto = preferred.is_empty()
         || preferred.eq_ignore_ascii_case("powershell")
         || preferred.eq_ignore_ascii_case("pwsh");
-    if auto {
+    if !auto {
+        return preferred.to_owned();
+    }
+    #[cfg(unix)]
+    {
+        let shell_env = std::env::var("SHELL").ok();
+        resolve_unix_shell_auto(shell_env.as_deref())
+    }
+    #[cfg(windows)]
+    {
         if find_on_path("pwsh").is_some() {
             "pwsh".to_owned()
         } else {
             "powershell".to_owned()
         }
-    } else {
-        preferred.to_owned()
+    }
+}
+
+/// Unix auto-resolution: `$SHELL` if it names an executable file, else the
+/// first executable of `/bin/bash` and `/bin/sh`, else bare `sh`.
+#[cfg(unix)]
+fn resolve_unix_shell_auto(shell_env: Option<&str>) -> String {
+    if let Some(raw) = shell_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = Path::new(raw);
+        if candidate.is_absolute() && unix_is_executable_file(candidate) {
+            return raw.to_owned();
+        }
+    }
+    for fallback in ["/bin/bash", "/bin/sh"] {
+        if unix_is_executable_file(Path::new(fallback)) {
+            return fallback.to_owned();
+        }
+    }
+    "sh".to_owned()
+}
+
+#[cfg(unix)]
+fn unix_is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+/// Whether the resolved shell needs PowerShell flags. On Windows the shell
+/// contract stays PowerShell-first; on Unix only an explicitly configured
+/// `pwsh`/`powershell` executable gets PowerShell flags — every other shell
+/// is POSIX (`-c`).
+fn shell_uses_powershell_flags(shell: &str) -> bool {
+    #[cfg(not(unix))]
+    {
+        let _ = shell;
+        true
+    }
+    #[cfg(unix)]
+    {
+        let name = Path::new(shell)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(shell);
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        stem == "pwsh" || stem == "powershell"
     }
 }
 
@@ -1357,6 +1428,7 @@ pub(crate) fn clamp_timeout(requested: Option<u64>) -> u64 {
         .clamp(1, MAX_TIMEOUT_SECS)
 }
 
+#[cfg(windows)]
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
@@ -1409,10 +1481,12 @@ pub(crate) async fn run_bash(
 
     let shell = resolve_shell(&ctx.settings.shell);
     let mut cmd = Command::new(&shell);
-    cmd.arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-Command")
-        .arg(command)
+    if shell_uses_powershell_flags(&shell) {
+        cmd.arg("-NoProfile").arg("-NonInteractive").arg("-Command");
+    } else {
+        cmd.arg("-c");
+    }
+    cmd.arg(command)
         // §17.5: a clean, stripped environment.
         .env_clear()
         .envs(build_child_env())
@@ -1553,16 +1627,18 @@ async fn drain(task: tokio::task::JoinHandle<Vec<u8>>) -> Result<Vec<u8>, tokio:
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     use std::path::Path;
 
+    #[cfg(any(windows, unix))]
+    use super::super::testutil::temp_root;
     #[cfg(windows)]
-    use super::super::testutil::{temp_root, touch};
+    use super::super::testutil::touch;
     use super::*;
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     use crate::agent::router::{AgentToolSettings, ToolContext};
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     fn ctx(root: &Path, allowlist: &[&str]) -> ToolContext {
         ToolContext::new(
             root,
@@ -1793,6 +1869,71 @@ mod tests {
         let failed = run_bash(&ctx, "call_2", "exit 3", Some(30), None).await;
         assert!(failed.ok);
         assert!(failed.content.contains("(exit code 3)"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn s17_5_unix_shell_resolution_and_flags() {
+        // Legacy/empty defaults auto-resolve to a POSIX shell on Unix.
+        for configured in ["", "powershell", "PWSH", "  pwsh  "] {
+            let shell = resolve_shell(configured);
+            assert!(Path::new(&shell).is_absolute(), "{shell:?}");
+            assert!(
+                !shell.to_ascii_lowercase().ends_with("powershell")
+                    && !shell.to_ascii_lowercase().ends_with("pwsh"),
+                "Unix auto-resolve must not pick PowerShell: {shell:?}"
+            );
+            assert!(
+                !shell_uses_powershell_flags(&shell),
+                "POSIX shell must not get PowerShell flags: {shell:?}"
+            );
+        }
+        assert_eq!(resolve_shell("/bin/sh"), "/bin/sh");
+        assert!(!shell_uses_powershell_flags("/usr/bin/bash"));
+        assert!(shell_uses_powershell_flags("/usr/bin/pwsh"));
+        assert!(shell_uses_powershell_flags("powershell.exe"));
+        assert!(unix_is_executable_file(Path::new("/bin/sh")));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn s17_5_unix_bash_runs_and_reports_exit_code() {
+        let root = temp_root("bash-unix-run");
+        let run_ctx = ctx(&root, &[]);
+        let result = run_bash(
+            &run_ctx,
+            "call_1",
+            "printf 'hello from skarn\\n'",
+            Some(30),
+            None,
+        )
+        .await;
+        assert!(result.ok, "{}", result.content);
+        assert!(
+            result.content.contains("hello from skarn"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("(exit code 0)"),
+            "{}",
+            result.content
+        );
+        // A failing command is a successful tool run with a non-zero exit.
+        let failed = run_bash(&run_ctx, "call_2", "exit 3", Some(30), None).await;
+        assert!(failed.ok);
+        assert!(
+            failed.content.contains("(exit code 3)"),
+            "{}",
+            failed.content
+        );
+        // Explicit POSIX shell override works too.
+        let mut sh_ctx = ctx(&root, &[]);
+        sh_ctx.settings.shell = "/bin/sh".to_owned();
+        let sh_result = run_bash(&sh_ctx, "call_3", "echo ok", Some(30), None).await;
+        assert!(sh_result.ok, "{}", sh_result.content);
+        assert!(sh_result.content.contains("ok"), "{}", sh_result.content);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

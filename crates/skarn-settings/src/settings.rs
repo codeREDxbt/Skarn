@@ -571,8 +571,9 @@ pub struct AgentSettings {
     #[serde(default = "default_agent_max_cost_usd")]
     pub max_cost_usd: f64,
 
-    /// The bash shell (§17.5: `pwsh` if installed, else `powershell` —
-    /// the default here is resolved to `pwsh` when present).
+    /// The bash shell (§17.5: on Windows `pwsh` if installed, else
+    /// `powershell`; on Unix `$SHELL` / `/bin/bash` / `/bin/sh` — an empty
+    /// default means auto-resolve on both platforms).
     #[serde(default = "default_agent_shell")]
     pub shell: String,
 
@@ -765,8 +766,16 @@ fn default_agent_max_cost_usd() -> f64 {
     1.0
 }
 
+#[cfg(windows)]
 fn default_agent_shell() -> String {
     "powershell".into()
+}
+
+/// Unix defaults to auto-resolution (`$SHELL` / `/bin/bash` / `/bin/sh`)
+/// rather than serializing a Windows-only shell name into settings.
+#[cfg(not(windows))]
+fn default_agent_shell() -> String {
+    String::new()
 }
 
 fn default_permission_mode() -> skarn_decision::PermissionMode {
@@ -2063,7 +2072,10 @@ pub(crate) mod tests {
         assert_eq!(settings.agent.max_iterations, 100);
         assert_eq!(settings.agent.max_turn_secs, 600);
         assert!((settings.agent.max_cost_usd - 1.0).abs() < f64::EPSILON);
+        #[cfg(windows)]
         assert_eq!(settings.agent.shell, "powershell");
+        #[cfg(not(windows))]
+        assert_eq!(settings.agent.shell, "");
         assert!(settings
             .agent
             .auto_approve_commands
