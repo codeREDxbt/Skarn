@@ -5972,6 +5972,8 @@ mod tests {
                                             description: None,
                                             base_id: Some("gemini-4-hydrogen".into()),
                                             effort: Some("high".into()),
+                                            supported_efforts: Vec::new(),
+                                            default_effort: None,
                                         }],
                                         account_label: Some(
                                             "alice@example.com (Google OAuth)".into(),
@@ -6682,6 +6684,8 @@ mod tests {
                     description: None,
                     base_id: Some("gemini-4-helium".into()),
                     effort: Some("high".into()),
+                    supported_efforts: Vec::new(),
+                    default_effort: None,
                 }],
                 account_label: Some("user@example.com (Google OAuth)".into()),
                 slash_commands: Vec::new(),

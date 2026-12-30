@@ -15456,6 +15456,8 @@ mod tests {
                 description: None,
                 base_id: Some("mock-model".into()),
                 effort: Some("high".into()),
+                supported_efforts: Vec::new(),
+                default_effort: None,
             }],
             Some("Loaded 1 model".into()),
         );
@@ -15545,6 +15547,8 @@ mod tests {
                 description: None,
                 base_id: None,
                 effort: None,
+                supported_efforts: Vec::new(),
+                default_effort: None,
             }],
             Some("Sign-in required".into()),
         );

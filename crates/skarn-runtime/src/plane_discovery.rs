@@ -1220,6 +1220,8 @@ fn model_option_from_raw(
         description,
         base_id,
         effort,
+        supported_efforts: Vec::new(),
+        default_effort: None,
     }
 }
 
@@ -1688,50 +1690,130 @@ fn dirs_home_dir() -> Option<std::path::PathBuf> {
     }
 }
 
+/// Verified Claude Code `--effort <level>` tiers from `claude --help`.
+pub const CLAUDE_SUPPORTED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Balanced default effort tier for Claude Code aliases when no preference is stored.
+pub const CLAUDE_DEFAULT_EFFORT: &str = "medium";
+
+fn claude_supported_efforts() -> Vec<String> {
+    CLAUDE_SUPPORTED_EFFORTS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn sanitize_discovered_effort(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn parse_codex_reasoning_efforts(
+    obj: &serde_json::Map<String, Value>,
+) -> (Vec<String>, Option<String>) {
+    let mut supported: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    if let Some(arr) = obj
+        .get("supportedReasoningEfforts")
+        .or_else(|| obj.get("supported_reasoning_efforts"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let raw = item.as_str().or_else(|| {
+                item.as_object().and_then(|entry| {
+                    entry
+                        .get("reasoningEffort")
+                        .or_else(|| entry.get("reasoning_effort"))
+                        .or_else(|| entry.get("effort"))
+                        .or_else(|| entry.get("value"))
+                        .and_then(Value::as_str)
+                })
+            });
+            if let Some(clean) = raw.and_then(sanitize_discovered_effort) {
+                if seen.insert(clean.clone()) {
+                    supported.push(clean);
+                }
+            }
+        }
+    }
+    let default_effort = obj
+        .get("defaultReasoningEffort")
+        .or_else(|| obj.get("default_reasoning_effort"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_discovered_effort)
+        .filter(|d| supported.is_empty() || supported.iter().any(|s| s == d));
+    (supported, default_effort)
+}
+
 /// Evergreen official CLI aliases for planes without a standalone token-free
 /// model-listing command (Claude Agent only; zero hardcoded legacy version pins).
 ///
 /// Matches the official aliases documented by `claude --help` (`fable`, `opus`,
-/// `sonnet`, `haiku`, `opusplan`).
+/// `sonnet`, `haiku`, `opusplan`) and verified `--effort` levels
+/// (`low`, `medium`, `high`, `xhigh`, `max`).
 pub fn evergreen_plane_model_aliases(plane_id: &PlaneId) -> Vec<PlaneModelOptionDto> {
     match plane_id.as_str() {
-        skarn_protocol::CLAUDE_AGENT_PLANE_ID => vec![
-            PlaneModelOptionDto {
-                id: "sonnet".to_owned(),
-                display_name: "Claude Sonnet (latest)".to_owned(),
-                description: Some("CLI alias".to_owned()),
-                base_id: None,
-                effort: None,
-            },
-            PlaneModelOptionDto {
-                id: "opus".to_owned(),
-                display_name: "Claude Opus (latest)".to_owned(),
-                description: Some("CLI alias".to_owned()),
-                base_id: None,
-                effort: None,
-            },
-            PlaneModelOptionDto {
-                id: "haiku".to_owned(),
-                display_name: "Claude Haiku (latest)".to_owned(),
-                description: Some("CLI alias".to_owned()),
-                base_id: None,
-                effort: None,
-            },
-            PlaneModelOptionDto {
-                id: "fable".to_owned(),
-                display_name: "Claude Fable (latest)".to_owned(),
-                description: Some("CLI alias".to_owned()),
-                base_id: None,
-                effort: None,
-            },
-            PlaneModelOptionDto {
-                id: "opusplan".to_owned(),
-                display_name: "Claude Opus Plan (Opus → Sonnet)".to_owned(),
-                description: Some("Hybrid alias".to_owned()),
-                base_id: None,
-                effort: None,
-            },
-        ],
+        skarn_protocol::CLAUDE_AGENT_PLANE_ID => {
+            let efforts = claude_supported_efforts();
+            let default_effort = Some(CLAUDE_DEFAULT_EFFORT.to_owned());
+            vec![
+                PlaneModelOptionDto {
+                    id: "sonnet".to_owned(),
+                    display_name: "Claude Sonnet (latest)".to_owned(),
+                    description: Some("CLI alias".to_owned()),
+                    base_id: None,
+                    effort: None,
+                    supported_efforts: efforts.clone(),
+                    default_effort: default_effort.clone(),
+                },
+                PlaneModelOptionDto {
+                    id: "opus".to_owned(),
+                    display_name: "Claude Opus (latest)".to_owned(),
+                    description: Some("CLI alias".to_owned()),
+                    base_id: None,
+                    effort: None,
+                    supported_efforts: efforts.clone(),
+                    default_effort: default_effort.clone(),
+                },
+                PlaneModelOptionDto {
+                    id: "haiku".to_owned(),
+                    display_name: "Claude Haiku (latest)".to_owned(),
+                    description: Some("CLI alias".to_owned()),
+                    base_id: None,
+                    effort: None,
+                    supported_efforts: efforts.clone(),
+                    default_effort: default_effort.clone(),
+                },
+                PlaneModelOptionDto {
+                    id: "fable".to_owned(),
+                    display_name: "Claude Fable (latest)".to_owned(),
+                    description: Some("CLI alias".to_owned()),
+                    base_id: None,
+                    effort: None,
+                    supported_efforts: efforts.clone(),
+                    default_effort: default_effort.clone(),
+                },
+                PlaneModelOptionDto {
+                    id: "opusplan".to_owned(),
+                    display_name: "Claude Opus Plan (Opus → Sonnet)".to_owned(),
+                    description: Some("Hybrid alias".to_owned()),
+                    base_id: None,
+                    effort: None,
+                    supported_efforts: efforts,
+                    default_effort,
+                },
+            ]
+        }
         _ => Vec::new(),
     }
 }
@@ -1783,6 +1865,7 @@ pub fn parse_codex_models_response(val: &Value) -> Vec<PlaneModelOptionDto> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let (base_id, effort) = split_model_effort_slug(raw_id);
+        let (supported_efforts, default_effort) = parse_codex_reasoning_efforts(obj);
         let display_name = explicit_name
             .map(str::to_owned)
             .unwrap_or_else(|| humanize_model_slug(base_id.as_deref().unwrap_or(raw_id)));
@@ -1792,6 +1875,8 @@ pub fn parse_codex_models_response(val: &Value) -> Vec<PlaneModelOptionDto> {
             description,
             base_id,
             effort,
+            supported_efforts,
+            default_effort,
         });
     }
     out
@@ -2583,6 +2668,11 @@ gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
         for m in claude {
             assert!(!m.id.contains("4-6"));
             assert!(!m.id.contains("4-5"));
+            assert_eq!(
+                m.supported_efforts,
+                vec!["low", "medium", "high", "xhigh", "max"]
+            );
+            assert_eq!(m.default_effort.as_deref(), Some("medium"));
         }
         assert!(evergreen_plane_model_aliases(&PlaneId::antigravity_acp()).is_empty());
         assert!(evergreen_plane_model_aliases(&PlaneId::gemini_cli_acp()).is_empty());
@@ -2594,19 +2684,58 @@ gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
             "id": 2,
             "result": {
                 "data": [
-                    { "id": "gpt-5.4", "displayName": "GPT-5.4", "description": "Default" },
-                    { "id": "o3-mini-high", "name": "o3 Mini High" },
+                    {
+                        "id": "gpt-6.3-astra",
+                        "displayName": "GPT-6.3-Astra",
+                        "description": "Default",
+                        "supportedReasoningEfforts": [
+                            { "reasoningEffort": "low", "description": "Fast" },
+                            { "reasoningEffort": "medium", "description": "Balanced" },
+                            { "reasoningEffort": "high", "description": "Deep" },
+                            { "reasoningEffort": "xhigh", "description": "Extra" },
+                            { "reasoningEffort": "max", "description": "Max" },
+                            { "reasoningEffort": "ultra", "description": "Delegated" },
+                            { "reasoningEffort": "persistent", "description": "Long" },
+                            { "reasoningEffort": "low", "description": "Duplicate" },
+                            { "reasoningEffort": "--bad-flag", "description": "Rejected" }
+                        ],
+                        "defaultReasoningEffort": "low"
+                    },
+                    {
+                        "id": "o3-mini-high",
+                        "name": "o3 Mini High",
+                        "supportedReasoningEfforts": ["low", "medium", "high"],
+                        "defaultReasoningEffort": "ultra"
+                    },
                     { "id": "hidden-model", "hidden": true }
                 ]
             }
         });
         let parsed = parse_codex_models_response(&val);
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].id, "gpt-5.4");
-        assert_eq!(parsed[0].display_name, "GPT-5.4");
+        assert_eq!(parsed[0].id, "gpt-6.3-astra");
+        assert_eq!(parsed[0].display_name, "GPT-6.3-Astra");
+        assert_eq!(
+            parsed[0].supported_efforts,
+            vec![
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
+        );
+        assert_eq!(parsed[0].default_effort.as_deref(), Some("low"));
         assert_eq!(parsed[1].id, "o3-mini-high");
         assert_eq!(parsed[1].base_id.as_deref(), Some("o3-mini"));
         assert_eq!(parsed[1].effort.as_deref(), Some("high"));
+        assert_eq!(parsed[1].supported_efforts, vec!["low", "medium", "high"]);
+        assert_eq!(
+            parsed[1].default_effort, None,
+            "defaultReasoningEffort outside supportedReasoningEfforts must be dropped"
+        );
 
         let alt = serde_json::json!({
             "result": {
@@ -2619,6 +2748,8 @@ gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
         assert_eq!(parsed_alt.len(), 1);
         assert_eq!(parsed_alt[0].id, "codex-mini");
         assert_eq!(parsed_alt[0].display_name, "Codex Mini");
+        assert!(parsed_alt[0].supported_efforts.is_empty());
+        assert_eq!(parsed_alt[0].default_effort, None);
     }
 
     #[test]

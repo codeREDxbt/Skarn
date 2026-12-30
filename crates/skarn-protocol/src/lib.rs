@@ -215,6 +215,14 @@ pub struct PlaneModelOptionDto {
     /// Optional thinking/reasoning effort tier (e.g. `"low"`, `"medium"`, `"high"`, `"xhigh"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Exact reasoning/effort tiers supported directly by this model (e.g. Codex
+    /// `supportedReasoningEfforts` or Claude CLI `--effort` levels). Empty when the
+    /// model uses effort-suffixed slugs or does not advertise effort control.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
+    /// Default reasoning/effort tier advertised by this model (e.g. Codex `defaultReasoningEffort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 /// Shell-safe slash command advertised by an external execution plane (e.g. ACP `available_commands_update`).
@@ -7303,6 +7311,8 @@ mod tests {
                 description: None,
                 base_id: Some("gemini-4-hydrogen".into()),
                 effort: Some("high".into()),
+                supported_efforts: Vec::new(),
+                default_effort: None,
             }],
             slash_commands: Vec::new(),
             account_label: Some("alice@example.com (Google OAuth)".into()),

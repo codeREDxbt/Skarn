@@ -863,6 +863,8 @@ fn effort_display_label(raw: &str) -> String {
         "high" => "High".to_string(),
         "minimal" | "min" => "Minimal".to_string(),
         "max" => "Max".to_string(),
+        "ultra" => "Ultra".to_string(),
+        "persistent" => "Persistent".to_string(),
         _ => raw.to_string(),
     }
 }
@@ -906,6 +908,8 @@ fn effort_sort_rank(effort: &str) -> u8 {
         "high" => 3,
         "xhigh" => 4,
         "max" => 5,
+        "ultra" => 6,
+        "persistent" => 7,
         _ => 10,
     }
 }
@@ -918,6 +922,8 @@ fn short_effort_label(effort: &str) -> String {
         "high" => "High".to_owned(),
         "xhigh" => "XHigh".to_owned(),
         "max" => "Max".to_owned(),
+        "ultra" => "Ultra".to_owned(),
+        "persistent" => "Persist".to_owned(),
         other => {
             let mut cs = other.chars();
             match cs.next() {
@@ -14050,6 +14056,8 @@ mod tests {
                     description: None,
                     base_id: Some("gemini-4-hydrogen".into()),
                     effort: Some("low".into()),
+                    supported_efforts: Vec::new(),
+                    default_effort: None,
                 },
                 skarn_protocol::PlaneModelOptionDto {
                     id: "gemini-4-hydrogen-high".into(),
@@ -14057,6 +14065,8 @@ mod tests {
                     description: None,
                     base_id: Some("gemini-4-hydrogen".into()),
                     effort: Some("high".into()),
+                    supported_efforts: Vec::new(),
+                    default_effort: None,
                 },
                 skarn_protocol::PlaneModelOptionDto {
                     id: "claude-sonnet-5-5-high".into(),
@@ -14064,6 +14074,8 @@ mod tests {
                     description: None,
                     base_id: Some("claude-sonnet-5-5".into()),
                     effort: Some("high".into()),
+                    supported_efforts: Vec::new(),
+                    default_effort: None,
                 },
             ],
             ..agy_missing
@@ -15263,6 +15275,8 @@ mod tests {
                         description: None,
                         base_id: Some("gemini-helium".into()),
                         effort: Some("high".into()),
+                        supported_efforts: Vec::new(),
+                        default_effort: None,
                     }],
                 ),
             );
@@ -15357,6 +15371,8 @@ mod tests {
             description: None,
             base_id: Some("gemini-helium".into()),
             effort: Some("high".into()),
+            supported_efforts: Vec::new(),
+            default_effort: None,
         };
 
         bridge.update(&mut vcx, |b, cx| {
@@ -15570,8 +15586,24 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let settings_path = settings_dir.path().join("settings.json");
+        // Point the Antigravity binary override at a nonexistent path inside the tempdir
+        // so turn 1 verifies draft-plane verbatim forwarding without spawning a live `agy`
+        // subprocess or leaving `active_request_id` stuck running before turn 2.
+        let missing_agy = settings_dir.path().join("missing-agy-for-test");
+        std::fs::write(
+            &settings_path,
+            serde_json::json!({
+                "_v": skarn_settings::SCHEMA_VERSION,
+                "plane_binaries": {
+                    "antigravity": missing_agy.to_string_lossy()
+                }
+            })
+            .to_string(),
+        )
+        .expect("write test settings");
         let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
-            settings_dir.path().join("settings.json"),
+            settings_path,
         ));
         let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
             Rc::new(std::cell::RefCell::new(None));
@@ -15654,6 +15686,8 @@ mod tests {
                     description: None,
                     base_id: Some("gemini-helium".into()),
                     effort: Some("high".into()),
+                    supported_efforts: Vec::new(),
+                    default_effort: None,
                 }],
             );
             info.slash_commands = slash_commands.clone();
@@ -16506,6 +16540,8 @@ mod tests {
             description: None,
             base_id: Some("gemini-4-hydrogen".into()),
             effort: Some("high".into()),
+            supported_efforts: Vec::new(),
+            default_effort: None,
         }];
 
         let mut claude = PlaneDescriptor::native_skarn();
@@ -16528,6 +16564,8 @@ mod tests {
             description: None,
             base_id: None,
             effort: None,
+            supported_efforts: Vec::new(),
+            default_effort: None,
         }];
 
         // Set up zero BYOK keys, active external plane -> has_configured_provider() MUST be true.
@@ -16846,6 +16884,220 @@ mod tests {
         assert_eq!(
             root.read_with(&vcx, |v, _| v.pending_trust_prompt_mode),
             None
+        );
+    }
+
+    #[gpui::test]
+    async fn reasoning_effort_picker_and_reconciliation_across_planes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1100.0, 720.0, Vec::new()).await;
+
+        let mut agy = PlaneDescriptor::native_skarn();
+        agy.id = skarn_protocol::PlaneId::antigravity_acp();
+        agy.kind = PlaneKind::AntigravityAcp;
+        agy.display_name = "Antigravity".into();
+        agy.available = true;
+        agy.auth_state = skarn_protocol::PlaneAuthState::Authenticated;
+        agy.models = vec![
+            skarn_protocol::PlaneModelOptionDto {
+                id: "gemini-4-hydrogen-low".into(),
+                display_name: "Gemini 4 Hydrogen".into(),
+                description: None,
+                base_id: Some("gemini-4-hydrogen".into()),
+                effort: Some("low".into()),
+                supported_efforts: Vec::new(),
+                default_effort: None,
+            },
+            skarn_protocol::PlaneModelOptionDto {
+                id: "gemini-4-hydrogen-high".into(),
+                display_name: "Gemini 4 Hydrogen".into(),
+                description: None,
+                base_id: Some("gemini-4-hydrogen".into()),
+                effort: Some("high".into()),
+                supported_efforts: Vec::new(),
+                default_effort: None,
+            },
+        ];
+
+        let mut claude = PlaneDescriptor::native_skarn();
+        claude.id = skarn_protocol::PlaneId::claude_agent_cli();
+        claude.kind = PlaneKind::ClaudeAgentCli;
+        claude.display_name = "Claude Agent".into();
+        claude.available = true;
+        claude.auth_state = skarn_protocol::PlaneAuthState::Authenticated;
+        claude.models = Vec::new();
+
+        let mut codex = PlaneDescriptor::native_skarn();
+        codex.id = skarn_protocol::PlaneId::codex_app_server();
+        codex.kind = PlaneKind::CodexAppServer;
+        codex.display_name = "Codex".into();
+        codex.available = true;
+        codex.auth_state = skarn_protocol::PlaneAuthState::Authenticated;
+        codex.models = vec![
+            skarn_protocol::PlaneModelOptionDto {
+                id: "gpt-6.3-astra".into(),
+                display_name: "GPT-6.3-Astra".into(),
+                description: None,
+                base_id: None,
+                effort: None,
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                    "ultra".into(),
+                    "persistent".into(),
+                ],
+                default_effort: Some("low".into()),
+            },
+            skarn_protocol::PlaneModelOptionDto {
+                id: "gpt-6-luna".into(),
+                display_name: "GPT-6-Luna".into(),
+                description: None,
+                base_id: None,
+                effort: None,
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                ],
+                default_effort: Some("medium".into()),
+            },
+            skarn_protocol::PlaneModelOptionDto {
+                id: "codex-plain".into(),
+                display_name: "Codex Plain".into(),
+                description: None,
+                base_id: None,
+                effort: None,
+                supported_efforts: Vec::new(),
+                default_effort: None,
+            },
+        ];
+
+        bridge.update(&mut vcx, |b, cx| {
+            b.active_session_id = None;
+            b.snapshot.sessions.clear();
+            b.set_cached_planes_for_test(
+                vec![
+                    PlaneDescriptor::native_skarn(),
+                    agy.clone(),
+                    claude.clone(),
+                    codex.clone(),
+                ],
+                cx,
+            );
+            b.draft_plane_id = Some(agy.id.clone());
+            b.draft_model_id = Some("gemini-4-hydrogen-high".into());
+        });
+
+        // Antigravity: slug-grouped pills render, generic inline effort bar stays hidden.
+        vcx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.open_model_switcher_default(window, cx);
+                v.model_flyout_target = Some(ModelFlyoutTarget::Plane(agy.id.clone()));
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-model-effort-bar").is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_reasoning_effort()),
+            None
+        );
+
+        // Antigravity -> Claude: reconciles to Claude's default ("medium") and renders effort bar.
+        vcx.update(|window, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_session_plane(claude.id.clone())
+                    .expect("switch to claude");
+                assert_eq!(b.effective_model_id().as_deref(), Some("sonnet"));
+                assert_eq!(b.active_reasoning_effort().as_deref(), Some("medium"));
+                cx.notify();
+            });
+            root.update(cx, |v, _cx| {
+                v.model_flyout_target = Some(ModelFlyoutTarget::Plane(claude.id.clone()));
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-model-effort-bar").is_some());
+
+        // User picks `xhigh` on Claude -> remembered for `(claude, sonnet)`.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_reasoning_effort(Some("xhigh".into()), cx);
+                assert_eq!(b.active_reasoning_effort().as_deref(), Some("xhigh"));
+            });
+        });
+
+        // Claude -> Codex (`gpt-6.3-astra`): reconciles to Codex's default ("low") and renders picker.
+        vcx.update(|window, cx| {
+            bridge.update(cx, |b, cx| {
+                b.select_plane_and_model(codex.id.clone(), "gpt-6.3-astra".into(), cx)
+                    .expect("switch to codex");
+                assert_eq!(b.active_reasoning_effort().as_deref(), Some("low"));
+            });
+            root.update(cx, |v, _cx| {
+                v.model_flyout_target = Some(ModelFlyoutTarget::Plane(codex.id.clone()));
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-model-effort-bar").is_some());
+
+        // Selecting `ultra` on `gpt-6.3-astra` is preserved, then switching to `gpt-6-luna`
+        // (which omits `ultra`) reconciles to `gpt-6-luna`'s default ("medium").
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_reasoning_effort(Some("ultra".into()), cx);
+                assert_eq!(b.active_reasoning_effort().as_deref(), Some("ultra"));
+
+                b.select_plane_and_model(codex.id.clone(), "gpt-6-luna".into(), cx)
+                    .expect("switch to gpt-6-luna");
+                assert_eq!(b.active_reasoning_effort().as_deref(), Some("medium"));
+
+                // Back to `gpt-6.3-astra` restores remembered `ultra`.
+                b.select_plane_and_model(codex.id.clone(), "gpt-6.3-astra".into(), cx)
+                    .expect("switch back to gpt-6.3-astra");
+                assert_eq!(b.active_reasoning_effort().as_deref(), Some("ultra"));
+
+                // Back to Claude restores remembered `xhigh`.
+                b.set_session_plane(claude.id.clone())
+                    .expect("switch back to claude");
+                assert_eq!(b.active_reasoning_effort().as_deref(), Some("xhigh"));
+            });
+        });
+
+        // A model with zero advertised effort control cleanly hides the bar and resolves to None.
+        vcx.update(|window, cx| {
+            bridge.update(cx, |b, cx| {
+                b.select_plane_and_model(codex.id.clone(), "codex-plain".into(), cx)
+                    .expect("switch to codex-plain");
+                assert_eq!(b.active_reasoning_effort(), None);
+            });
+            root.update(cx, |v, _cx| {
+                v.model_flyout_target = Some(ModelFlyoutTarget::Plane(codex.id.clone()));
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-model-effort-bar").is_none());
+        vcx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.set_active_popover(None, cx.reduce_motion());
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
         );
     }
 }

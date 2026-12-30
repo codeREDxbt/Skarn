@@ -2897,6 +2897,17 @@ pub fn resolve_effective_reasoning_effort(
     if capability.kind == ReasoningKindDto::None {
         return None;
     }
+    // Preserve exact model-advertised levels (e.g. Codex `ultra`, `persistent`)
+    // before falling back to `skarn_ai`'s REST API effort table.
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched) = capability
+            .supported_levels
+            .iter()
+            .find(|lvl| lvl.eq_ignore_ascii_case(req))
+        {
+            return Some(matched.clone());
+        }
+    }
     let ai_cap = skarn_ai::ReasoningCapability {
         kind: match capability.kind {
             ReasoningKindDto::None => skarn_ai::ReasoningKind::None,
@@ -3490,6 +3501,8 @@ pub struct RuntimeBridge {
     /// Draft model id selected while `active_session_id == None`.
     pub draft_model_id: Option<String>,
     pub last_model_by_plane: HashMap<skarn_protocol::PlaneId, String>,
+    /// Last user-selected valid reasoning effort remembered per `(plane_id, model_id)`.
+    pub last_effort_by_plane_model: HashMap<(skarn_protocol::PlaneId, String), String>,
     /// Draft reasoning effort selected while `active_session_id == None`.
     pub draft_reasoning_effort: Option<String>,
     pub permission_mode: AgentModeDto,
@@ -4030,6 +4043,7 @@ impl RuntimeBridge {
             draft_plane_id: None,
             draft_model_id: None,
             last_model_by_plane: HashMap::new(),
+            last_effort_by_plane_model: HashMap::new(),
             draft_reasoning_effort: None,
             permission_mode,
             work_mode: ComposerWorkMode::Build,
@@ -7615,15 +7629,40 @@ impl RuntimeBridge {
         let Some(session_id) = self.active_session_id.clone() else {
             let merged = self.validate_plane_selectable(&plane_id)?;
             let changed_plane = prev_plane.id != plane_id;
+            if let Some(ref m) = prev_model {
+                if let Some(eff) = self.draft_reasoning_effort.as_deref() {
+                    let prev_cap = self.reasoning_capability_for_plane_model(&prev_plane, Some(m));
+                    if let Some(valid) = resolve_effective_reasoning_effort(Some(eff), &prev_cap) {
+                        self.last_effort_by_plane_model
+                            .insert((prev_plane.id.clone(), m.to_ascii_lowercase()), valid);
+                    }
+                }
+            }
             self.draft_plane_id = Some(plane_id.clone());
             if changed_plane {
-                self.draft_model_id = self.reconcile_model_for_plane(&merged.descriptor, None);
-                self.draft_reasoning_effort = None;
+                let next_model = self.reconcile_model_for_plane(&merged.descriptor, None);
+                self.draft_reasoning_effort = self.reconcile_reasoning_effort_for_plane_model(
+                    &merged.descriptor,
+                    next_model.as_deref(),
+                );
+                self.draft_model_id = next_model;
             }
             self.last_error = None;
             self.persist_last_execution_plane(&plane_id);
             return Ok(());
         };
+        if let Some(ref m) = prev_model {
+            if let Some(eff) = self
+                .active_session()
+                .and_then(|s| s.reasoning_effort.as_deref())
+            {
+                let prev_cap = self.reasoning_capability_for_plane_model(&prev_plane, Some(m));
+                if let Some(valid) = resolve_effective_reasoning_effort(Some(eff), &prev_cap) {
+                    self.last_effort_by_plane_model
+                        .insert((prev_plane.id.clone(), m.to_ascii_lowercase()), valid);
+                }
+            }
+        }
         let env = self.envelope(
             FrontendCommand::SetSessionPlane {
                 session_id: session_id.clone(),
@@ -7638,10 +7677,15 @@ impl RuntimeBridge {
                 let _ = self
                     .runtime
                     .set_session_model_only(&session_id, next_model.as_deref());
-                if let Some(m) = next_model {
-                    self.last_model_by_plane.insert(plane_id.clone(), m);
+                if let Some(ref m) = next_model {
+                    self.last_model_by_plane.insert(plane_id.clone(), m.clone());
                 }
             }
+            let next_effort = self.reconcile_reasoning_effort_for_plane_model(
+                &merged.descriptor,
+                next_model.as_deref(),
+            );
+            self.dispatch_session_reasoning_effort(&session_id, next_effort);
         }
         self.resync_from_runtime();
         Ok(())
@@ -7878,20 +7922,64 @@ impl RuntimeBridge {
         self.reconcile_model_for_plane(&draft_plane, self.draft_model_id.as_deref())
     }
 
-    pub fn active_reasoning_capability(&self) -> ReasoningCapabilityDto {
-        if let Some(model) = self.active_model_ref() {
-            return model.reasoning_capability.clone();
+    fn plane_model_dto_for(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        model_id: &str,
+    ) -> Option<skarn_protocol::PlaneModelOptionDto> {
+        if let Some(m) = plane.models.iter().find(|m| m.id == model_id) {
+            return Some(m.clone());
         }
-        let Some(model_id) = self.effective_model_id() else {
+        if plane.models.is_empty() {
+            return skarn_runtime::evergreen_plane_model_aliases(&plane.id)
+                .into_iter()
+                .find(|m| m.id == model_id);
+        }
+        None
+    }
+
+    pub fn reasoning_capability_for_plane_model(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        model_id: Option<&str>,
+    ) -> ReasoningCapabilityDto {
+        if plane.id.is_native_skarn() {
+            if let Some(id) = model_id {
+                if let Some(model) = self.models_slice().iter().find(|m| m.id == id) {
+                    return model.reasoning_capability.clone();
+                }
+            }
+        } else if let Some(id) = model_id {
+            if let Some(dto) = self.plane_model_dto_for(plane, id) {
+                if !dto.supported_efforts.is_empty() {
+                    return ReasoningCapabilityDto {
+                        kind: ReasoningKindDto::Levels,
+                        supported_levels: dto.supported_efforts,
+                        default_level: dto.default_effort,
+                        mandatory: true,
+                        supports_custom_passthrough: false,
+                    };
+                }
+                if dto.effort.is_some() {
+                    // Slug-grouped external plane models (e.g. Antigravity `-low`/`-high`)
+                    // expose effort variants directly as separate model slugs.
+                    return ReasoningCapabilityDto::default();
+                }
+            }
+        }
+        let Some(id) = model_id else {
             return ReasoningCapabilityDto::default();
         };
-        let mut cap = skarn_ai::infer_reasoning_capability(&model_id);
-        let base_url = self
-            .bootstrap
-            .active_provider_id
-            .as_deref()
-            .unwrap_or_default();
-        skarn_ai::apply_provider_reasoning_policy(base_url, &model_id, &mut cap);
+        let mut cap = skarn_ai::infer_reasoning_capability(id);
+        let base_url = if plane.id.is_native_skarn() {
+            self.bootstrap
+                .active_provider_id
+                .as_deref()
+                .unwrap_or_default()
+        } else {
+            ""
+        };
+        skarn_ai::apply_provider_reasoning_policy(base_url, id, &mut cap);
         ReasoningCapabilityDto {
             kind: match cap.kind {
                 skarn_ai::ReasoningKind::None => ReasoningKindDto::None,
@@ -7904,6 +7992,65 @@ impl RuntimeBridge {
             mandatory: cap.mandatory,
             supports_custom_passthrough: cap.supports_custom_passthrough,
         }
+    }
+
+    /// Reconcile the active reasoning effort for `(plane, model_id)`:
+    /// 1. Last-used valid effort remembered for `(plane.id, model_id)`
+    /// 2. Model's advertised default effort
+    /// 3. First supported effort
+    /// 4. `None` when the model exposes no effort control
+    pub fn reconcile_reasoning_effort_for_plane_model(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        model_id: Option<&str>,
+    ) -> Option<String> {
+        let cap = self.reasoning_capability_for_plane_model(plane, model_id);
+        if cap.kind == ReasoningKindDto::None {
+            return None;
+        }
+        if let Some(id) = model_id {
+            if let Some(remembered) = self
+                .last_effort_by_plane_model
+                .get(&(plane.id.clone(), id.to_ascii_lowercase()))
+            {
+                if let Some(valid) =
+                    resolve_effective_reasoning_effort(Some(remembered.as_str()), &cap)
+                {
+                    return Some(valid);
+                }
+            }
+        }
+        if let Some(ref default) = cap.default_level {
+            if let Some(valid) = resolve_effective_reasoning_effort(Some(default.as_str()), &cap) {
+                return Some(valid);
+            }
+        }
+        visible_reasoning_levels(&cap)
+            .into_iter()
+            .next()
+            .map(|o| o.id)
+    }
+
+    fn dispatch_session_reasoning_effort(
+        &mut self,
+        session_id: &SessionId,
+        effort: Option<String>,
+    ) {
+        let env = self.envelope(
+            FrontendCommand::SetSessionReasoningEffort {
+                session_id: session_id.clone(),
+                effort,
+            },
+            Some(session_id.clone()),
+        );
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+    }
+
+    pub fn active_reasoning_capability(&self) -> ReasoningCapabilityDto {
+        let plane = self.active_session_plane();
+        let model_id = self.effective_model_id();
+        self.reasoning_capability_for_plane_model(&plane, model_id.as_deref())
     }
 
     pub fn active_reasoning_effort(&self) -> Option<String> {
@@ -7920,6 +8067,26 @@ impl RuntimeBridge {
             })
             .filter(|s| !s.is_empty());
         let fallback = self.runtime.agent_preferences().default_reasoning_effort();
+        if cap.kind != ReasoningKindDto::None {
+            if let Some(raw_val) = raw {
+                if let Some(exact) = cap
+                    .supported_levels
+                    .iter()
+                    .find(|l| l.eq_ignore_ascii_case(raw_val.trim()))
+                {
+                    return Some(exact.clone());
+                }
+            }
+            if raw.is_none() {
+                if let Some(ref model_default) = cap.default_level {
+                    if let Some(exact) =
+                        resolve_effective_reasoning_effort(Some(model_default), &cap)
+                    {
+                        return Some(exact);
+                    }
+                }
+            }
+        }
         resolve_effective_reasoning_effort(raw.or(fallback.as_deref()), &cap)
     }
 
@@ -9263,24 +9430,48 @@ impl RuntimeBridge {
         model_id: String,
         cx: &mut Context<Self>,
     ) -> Result<(), ProtocolErrorDto> {
-        let prev_plane_id = self.active_session_plane().id;
+        let prev_plane = self.active_session_plane();
+        let prev_plane_id = prev_plane.id.clone();
+        let prev_model_id = self.effective_model_id();
+        if let Some(ref pm) = prev_model_id {
+            let prev_eff = self
+                .active_session()
+                .and_then(|s| s.reasoning_effort.as_deref())
+                .or_else(|| {
+                    if self.active_session_id.is_none() {
+                        self.draft_reasoning_effort.as_deref()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(eff) = prev_eff {
+                let prev_cap = self.reasoning_capability_for_plane_model(&prev_plane, Some(pm));
+                if let Some(valid) = resolve_effective_reasoning_effort(Some(eff), &prev_cap) {
+                    self.last_effort_by_plane_model
+                        .insert((prev_plane_id.clone(), pm.to_ascii_lowercase()), valid);
+                }
+            }
+        }
         let switching_plane = prev_plane_id != plane_id;
         let has_session = self.active_session_id.is_some();
 
         if !has_session {
-            if let Err(err) = self.validate_plane_selectable(&plane_id) {
-                if switching_plane {
-                    self.push_toast(
-                        ToastTone::Warn,
-                        "Could not switch execution plane",
-                        Some(err.message.clone()),
-                        None,
-                        cx,
-                    );
+            let target_desc = match self.validate_plane_selectable(&plane_id) {
+                Ok(merged) => merged.descriptor,
+                Err(err) => {
+                    if switching_plane {
+                        self.push_toast(
+                            ToastTone::Warn,
+                            "Could not switch execution plane",
+                            Some(err.message.clone()),
+                            None,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                    return Err(err);
                 }
-                cx.notify();
-                return Err(err);
-            }
+            };
             let prev_draft_plane = self.draft_plane_id.clone();
             let prev_draft_model = self.draft_model_id.clone();
             let prev_draft_effort = self.draft_reasoning_effort.clone();
@@ -9291,10 +9482,12 @@ impl RuntimeBridge {
                         self.last_model_by_plane
                             .insert(plane_id.clone(), canonical.clone());
                         self.draft_plane_id = Some(plane_id.clone());
+                        self.draft_reasoning_effort = self
+                            .reconcile_reasoning_effort_for_plane_model(
+                                &target_desc,
+                                Some(&canonical),
+                            );
                         self.draft_model_id = Some(canonical);
-                        if switching_plane {
-                            self.draft_reasoning_effort = None;
-                        }
                         self.last_error = None;
                         self.persist_last_execution_plane(&plane_id);
                         cx.notify();
@@ -9311,11 +9504,10 @@ impl RuntimeBridge {
                 }
             }
             self.draft_plane_id = Some(plane_id.clone());
+            self.draft_reasoning_effort =
+                self.reconcile_reasoning_effort_for_plane_model(&target_desc, Some(&model_id));
             self.draft_model_id = Some(model_id.clone());
             self.last_model_by_plane.insert(plane_id.clone(), model_id);
-            if switching_plane {
-                self.draft_reasoning_effort = None;
-            }
             self.last_error = None;
             self.persist_last_execution_plane(&plane_id);
             cx.notify();
@@ -9342,7 +9534,15 @@ impl RuntimeBridge {
             let sid = self.active_session_id.clone().expect("checked above");
             match self.runtime.set_session_model_only(&sid, Some(&model_id)) {
                 Ok(()) => {
-                    self.last_model_by_plane.insert(plane_id.clone(), model_id);
+                    self.last_model_by_plane
+                        .insert(plane_id.clone(), model_id.clone());
+                    if let Some(merged) = self.merged_plane(&plane_id) {
+                        let next_effort = self.reconcile_reasoning_effort_for_plane_model(
+                            &merged.descriptor,
+                            Some(&model_id),
+                        );
+                        self.dispatch_session_reasoning_effort(&sid, next_effort);
+                    }
                     self.last_error = None;
                     self.resync_from_runtime();
                     cx.notify();
@@ -9368,6 +9568,13 @@ impl RuntimeBridge {
                 self.last_error = None;
                 if plane_id.is_native_skarn() {
                     if let Some(sid) = self.active_session_id.clone() {
+                        if let Some(merged) = self.merged_plane(&plane_id) {
+                            let next_effort = self.reconcile_reasoning_effort_for_plane_model(
+                                &merged.descriptor,
+                                Some(&canonical),
+                            );
+                            self.dispatch_session_reasoning_effort(&sid, next_effort);
+                        }
                         let has_turns = self
                             .active_session()
                             .is_some_and(|s| !s.messages.is_empty() || !s.timeline.is_empty());
@@ -9403,20 +9610,25 @@ impl RuntimeBridge {
     }
 
     pub fn set_reasoning_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
+        let plane = self.active_session_plane();
+        let model_id = self.effective_model_id();
+        let cap = self.reasoning_capability_for_plane_model(&plane, model_id.as_deref());
+        let sanitized = effort
+            .as_deref()
+            .and_then(|e| resolve_effective_reasoning_effort(Some(e), &cap))
+            .or(effort);
+        if let (Some(ref m), Some(ref eff)) = (&model_id, &sanitized) {
+            if let Some(valid) = resolve_effective_reasoning_effort(Some(eff.as_str()), &cap) {
+                self.last_effort_by_plane_model
+                    .insert((plane.id.clone(), m.to_ascii_lowercase()), valid);
+            }
+        }
         let Some(sid) = self.active_session_id.clone() else {
-            self.draft_reasoning_effort = effort;
+            self.draft_reasoning_effort = sanitized;
             cx.notify();
             return;
         };
-        let env = self.envelope(
-            FrontendCommand::SetSessionReasoningEffort {
-                session_id: sid.clone(),
-                effort,
-            },
-            Some(sid),
-        );
-        let res = self.runtime.dispatch_result(env);
-        self.record_result(res);
+        self.dispatch_session_reasoning_effort(&sid, sanitized);
         self.resync_from_runtime();
         cx.notify();
     }
