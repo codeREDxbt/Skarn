@@ -1,93 +1,120 @@
 # Signing Skarn releases
 
-This document lists the signing material the repository owner must provide.
-Nothing here creates, generates, or stores a real key. The build is unsigned
-until the owner supplies a certificate.
+This document covers how `.github/workflows/release.yml` signs release checksums
+with **Minisign (Ed25519)** and optionally signs Windows binaries with
+Authenticode (`signtool.exe`). Policy and SignPath Foundation status live in
+[CODE_SIGNING.md](CODE_SIGNING.md).
 
-## What the release workflow does
+## 1. Minisign (Ed25519) manifest signing (active)
 
-`.github/workflows/release.yml` signs two files with `signtool.exe` when
-signing is enabled:
+All official `v*.*.*` releases sign the unified `SHA256SUMS.txt` covering the
+Windows installer and both Linux packages in an isolated `sign-release` job
+scoped to the protected `release-signing` GitHub Environment:
 
-1. `target/release/skarn-desktop.exe`, before the installer is compiled.
+- **Pinned tool:** Minisign `2.0.1` (archive SHA-256
+  `a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d`).
+- **Pinned public key:**
+  `RWSPUSkEXyMLHsSHQDxachHHzZ45tlakVEOV0eW9WK/N79UVFRqw4ZlI`
+  (mirrored in `crates/skarn-ai/src/updates.rs` and
+  `apps/skarn-gpui/src/updates.rs`).
+- **Trusted comment format:** `tag:vX.Y.Z repo:coderedxbt/skarn`.
+- **Verification mode:** Pre-hashed (`minisign -V -H`), rejecting legacy
+  signatures (`allow_legacy = false`).
+
+### Required `release-signing` Environment secrets
+
+Configure these under **Settings → Environments → `release-signing` →
+Environment secrets**:
+
+| Secret | Contents |
+| --- | --- |
+| `MINISIGN_SECRET_KEY` | Full contents of the encrypted Minisign Ed25519 secret key file. |
+| `MINISIGN_PASSWORD` | Password protecting `MINISIGN_SECRET_KEY`. |
+
+The `sign-release` job runs with `permissions: {}`, writes the key to a
+`0600` temporary file removed in a `trap`, signs `SHA256SUMS.txt` into
+`SHA256SUMS.txt.minisig`, and verifies both the signature and exact trusted
+comment before uploading the signed manifest. `publish-release` re-verifies all
+6 release assets against the pinned public key after uploading the draft
+release.
+
+### Verify a release locally with Minisign
+
+```bash
+minisign -V -H -P RWSPUSkEXyMLHsSHQDxachHHzZ45tlakVEOV0eW9WK/N79UVFRqw4ZlI \
+  -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+## 2. Optional Windows Authenticode signing (`signtool.exe`)
+
+Authenticode signing is **optional** until SignPath Foundation approval is
+complete (`REQUIRE_AUTHENTICODE = false` in `apps/skarn-gpui/src/updates.rs`).
+When `SIGNING_CERT_BASE64` is provided, `.github/workflows/release.yml` signs
+two files with SHA-256 and an RFC 3161 timestamp from
+`https://timestamp.digicert.com`:
+
+1. `target/release/skarn-gpui.exe` (packaged as `Skarn.exe`), before the
+   installer is compiled.
 2. `installer/output/Skarn-Setup-<version>.exe`, after the installer is
    compiled.
 
-Each signature uses SHA-256 and an RFC 3161 timestamp from
-`https://timestamp.digicert.com`. The workflow then runs
-`signtool verify /pa /v` on the file. A failed or unverifiable signature stops
-the release.
-
-The installer verification step also checks the expected state:
+Each signature is verified with `signtool verify /pa /v`. The installer
+verification step also checks the expected Authenticode state:
 
 - Signing enabled: `Get-AuthenticodeSignature` must report `Valid`.
 - Signing disabled: it must report `NotSigned`. A half-signed artifact fails
   the release.
 
-## Required repository secrets
+### Optional repository secrets & variable
 
-Add these as **Actions secrets** (Settings > Secrets and variables > Actions >
-Secrets):
+Add these under **Settings → Secrets and variables → Actions**:
 
-| Secret | Contents |
-| --- | --- |
-| `SIGNING_CERT_BASE64` | The Authenticode code-signing certificate and private key, exported as a `.pfx`/`.p12` file, then base64-encoded as one string. |
-| `SIGNING_CERT_PASSWORD` | The password that protects that `.pfx` file. |
+| Name | Type | Contents / Effect |
+| --- | --- | --- |
+| `SIGNING_CERT_BASE64` | Secret | Base64-encoded exportable Authenticode `.pfx`/`.p12` certificate and private key. |
+| `SIGNING_CERT_PASSWORD` | Secret | Password protecting that `.pfx` file. |
+| `SIGNING_REQUIRED` | Variable | Set to `true` to make missing Authenticode secrets a hard failure. |
 
-Generate the base64 value on a trusted machine, never in the repository:
+Generate `SIGNING_CERT_BASE64` on a trusted machine, never in the repository:
 
 ```powershell
 [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\path\to\skarn-signing.pfx'))
 ```
 
-Paste the single-line output into `SIGNING_CERT_BASE64`. Do not commit the
-`.pfx`, the password, or the base64 string. `.gitignore` already excludes
-`*.pfx`, `*.pem`, and `*.key`, but the secret must never reach a tracked file.
+`.gitignore` excludes `*.pfx`, `*.pem`, and `*.key`. Never commit signing
+material, passwords, or base64-encoded certificates.
 
-The certificate must be a Windows Authenticode code-signing certificate with
-an exportable private key. A hardware-token or EV certificate that cannot be
-exported as a `.pfx` does not work with this pipeline; use a file-based
-certificate or change the workflow deliberately.
-
-## Required repository variable
-
-Add this as an **Actions variable** (Settings > Secrets and variables >
-Actions > Variables):
-
-| Variable | Value | Effect |
-| --- | --- | --- |
-| `SIGNING_REQUIRED` | `true` | A missing `SIGNING_CERT_BASE64` or `SIGNING_CERT_PASSWORD` becomes a hard failure. Leave it unset or any other value to allow unsigned builds with a warning. |
-
-Set `SIGNING_REQUIRED=true` once releases are public. Without it, the workflow
-silently produces an unsigned installer when the secrets are absent.
-
-## Behaviour matrix
+### Behaviour matrix (Authenticode)
 
 | `SIGNING_CERT_BASE64` | `SIGNING_CERT_PASSWORD` | `SIGNING_REQUIRED` | Result |
 | --- | --- | --- | --- |
-| empty | any | not `true` | Unsigned installer; workflow logs that signing is disabled. |
+| empty | any | not `true` | Unsigned Windows installer (`NotSigned`); Minisign still signs `SHA256SUMS.txt`. |
 | empty | any | `true` | Release fails before building. |
 | set | empty | any | Release fails: a certificate without a password is unusable. |
-| set | set | any | Binary and installer are signed and verified. |
+| set | set | any | Binary and installer are Authenticode-signed and verified, alongside Minisign. |
 
-## Operational notes
-
-- The certificate is written to `%RUNNER_TEMP%\skarn-signing.pfx` and removed
-  in a `finally` block. It is never uploaded as an artifact.
-- Renew the certificate before it expires and replace both secrets. The
-  workflow does not check the certificate's expiry date in advance;
-  `signtool verify` fails if the timestamp or chain is not valid.
-- Rotate the password by uploading a new `.pfx` and password together. They
-  must match.
-- Verify a downloaded installer locally with:
+Verify a downloaded Windows installer's Authenticode status locally with:
 
 ```powershell
 Get-AuthenticodeSignature .\Skarn-Setup-<version>.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
 ```
 
+## Operational notes
+
+- The temporary `.pfx` is written to `%RUNNER_TEMP%\skarn-signing.pfx` and
+  deleted in a `finally` block; it is never uploaded as an artifact.
+- Rotating the Minisign key requires updating `SKARN_RELEASE_MINISIGN_PUBKEY`
+  in `crates/skarn-ai/src/updates.rs`, `apps/skarn-gpui/src/updates.rs`,
+  `.github/workflows/release.yml`, and docs in a coordinated release before
+  retiring the old key.
+
 ## Why this matters for updates
 
-The in-app updater requires a valid Authenticode signature before it hands an
-installer to Windows. An unsigned release can be downloaded and installed
-manually, but it cannot be installed by the automatic update path. Enable
-signing before relying on updates.
+As of `v0.2.0`, the in-app updater is **enabled** (`UPDATES_ENABLED = true`)
+and enforces **fail-closed Minisign (Ed25519)** verification over
+`SHA256SUMS.txt.minisig` (plus exact `tag:`/`repo:` trusted-comment matching
+and streaming SHA-256 verification) before any Windows or Linux update is
+installed. Windows Authenticode remains log-only
+(`REQUIRE_AUTHENTICODE = false`) pending SignPath Foundation approval and never
+bypasses Minisign verification.

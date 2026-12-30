@@ -29,8 +29,8 @@ body:
     id: version
     attributes:
       label: Skarn version
-      description: About dialog version or installer filename (e.g., Skarn-Setup-0.1.1.exe).
-      placeholder: 0.1.1
+      description: About dialog version or installer filename (e.g., Skarn-Setup-0.2.0.exe).
+      placeholder: 0.2.0
     validations:
       required: true
   - type: dropdown
