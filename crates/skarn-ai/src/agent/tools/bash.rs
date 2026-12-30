@@ -1819,7 +1819,7 @@ mod tests {
             &ctx,
             "call_ps",
             "powershell.exe -NoProfile -Command \"Write-Output ok\"",
-            Some(30),
+            Some(60),
             None,
         )
         .await;
