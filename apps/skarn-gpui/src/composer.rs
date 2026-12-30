@@ -1944,6 +1944,8 @@ pub struct ComposerView {
     model_hover_pending: Option<ModelFlyoutTarget>,
     model_hover_task: gpui::Task<()>,
     model_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    model_level1_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    model_level2_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     perm_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     model_list_scroll: ScrollHandle,
     model_search_input: Entity<StudioTextInput>,
@@ -2150,6 +2152,8 @@ impl ComposerView {
             model_hover_pending: None,
             model_hover_task: gpui::Task::ready(()),
             model_trigger_bounds: Rc::new(Cell::new(None)),
+            model_level1_bounds: Rc::new(Cell::new(None)),
+            model_level2_bounds: Rc::new(Cell::new(None)),
             perm_trigger_bounds: Rc::new(Cell::new(None)),
             model_list_scroll: ScrollHandle::new(),
             model_search_input,
@@ -2222,6 +2226,8 @@ impl ComposerView {
             self.model_hover_pending = None;
             self.model_hover_task = gpui::Task::ready(());
             self.model_search_query.clear();
+            self.model_level1_bounds.set(None);
+            self.model_level2_bounds.set(None);
         }
         if next != Some(ActivePopover::Mention) {
             self.mention_range = None;
@@ -7699,7 +7705,18 @@ impl ComposerView {
         };
 
         let trigger_bounds_sink = self.model_trigger_bounds.clone();
-        let model_trigger_out_check = self.model_trigger_bounds.clone();
+        let model_level1_sink = self.model_level1_bounds.clone();
+        let model_level2_sink = self.model_level2_bounds.clone();
+        let model_trigger_out_check_l1 = self.model_trigger_bounds.clone();
+        let model_level1_out_check_l1 = self.model_level1_bounds.clone();
+        let model_level2_out_check_l1 = self.model_level2_bounds.clone();
+        let model_trigger_out_check_l2 = self.model_trigger_bounds.clone();
+        let model_level1_out_check_l2 = self.model_level1_bounds.clone();
+        let model_level2_out_check_l2 = self.model_level2_bounds.clone();
+        if !open {
+            self.model_level1_bounds.set(None);
+            self.model_level2_bounds.set(None);
+        }
         #[cfg(test)]
         let bounds_sink = self.last_footer_bounds.clone();
 
@@ -7800,12 +7817,19 @@ impl ComposerView {
                 let show_level1 = !narrow || !self.model_flyout_narrow_in_level2;
                 let show_level2 =
                     focused_target.is_some() && (!narrow || self.model_flyout_narrow_in_level2);
+                if !show_level1 {
+                    self.model_level1_bounds.set(None);
+                }
+                if !show_level2 {
+                    self.model_level2_bounds.set(None);
+                }
 
                 let active_plane_id_for_refresh = active_plane.id.clone();
 
                 let level1_panel = div()
                     .id("composer-model-level1")
                     .debug_selector(|| "composer-model-level1".to_string())
+                    .relative()
                     .w(px(LEVEL1_WIDTH_PX))
                     .rounded(px(RADIUS_MD))
                     .bg(t.surface_floating)
@@ -7820,6 +7844,35 @@ impl ComposerView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        let inside_model_ui = model_trigger_out_check_l1
+                            .get()
+                            .is_some_and(|b| b.contains(&ev.position))
+                            || model_level1_out_check_l1
+                                .get()
+                                .is_some_and(|b| b.contains(&ev.position))
+                            || model_level2_out_check_l1
+                                .get()
+                                .is_some_and(|b| b.contains(&ev.position));
+                        if inside_model_ui {
+                            return;
+                        }
+                        if this.active_popover == Some(ActivePopover::Model) {
+                            this.set_active_popover(None, cx.reduce_motion());
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        gpui::canvas(
+                            move |b, _, _| {
+                                model_level1_sink.set(Some(b));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     // Header: Plane & Provider + Refresh
                     .child(
                         div()
@@ -8332,9 +8385,14 @@ impl ComposerView {
                         effort_bar_targets_active(target, &active_plane.id, &active_gateway_pid);
                     let target_plane_for_refresh = target_plane_id.clone();
 
+                    let l2_sink = model_level2_sink.clone();
+                    let l2_trig_check = model_trigger_out_check_l2.clone();
+                    let l2_l1_check = model_level1_out_check_l2.clone();
+                    let l2_l2_check = model_level2_out_check_l2.clone();
                     div()
                         .id("composer-model-level2")
                         .debug_selector(|| "composer-model-level2".to_string())
+                        .relative()
                         .w(px(if narrow { 268.0 } else { LEVEL2_WIDTH_PX }))
                         .rounded(px(RADIUS_MD))
                         .bg(t.surface_floating)
@@ -8349,6 +8407,37 @@ impl ComposerView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
+                        .on_mouse_down_out(cx.listener(
+                            move |this, ev: &MouseDownEvent, _, cx| {
+                                let inside_model_ui = l2_trig_check
+                                    .get()
+                                    .is_some_and(|b| b.contains(&ev.position))
+                                    || l2_l1_check
+                                        .get()
+                                        .is_some_and(|b| b.contains(&ev.position))
+                                    || l2_l2_check
+                                        .get()
+                                        .is_some_and(|b| b.contains(&ev.position));
+                                if inside_model_ui {
+                                    return;
+                                }
+                                if this.active_popover == Some(ActivePopover::Model) {
+                                    this.set_active_popover(None, cx.reduce_motion());
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .child(
+                            gpui::canvas(
+                                move |b, _, _| {
+                                    l2_sink.set(Some(b));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                        )
                         // Header: optional Back + logo + title + optional refresh
                         .child(
                             div()
@@ -9173,32 +9262,13 @@ impl ComposerView {
                                         .when(flip_left, |row| row.flex_row_reverse())
                                         .items_start()
                                         .gap(px(FLYOUT_GAP_PX))
-                                        .on_mouse_down_out(cx.listener(
-                                            move |this, ev: &MouseDownEvent, _, cx| {
-                                                if model_trigger_out_check
-                                                    .get()
-                                                    .is_some_and(|b| b.contains(&ev.position))
-                                                {
-                                                    return;
-                                                }
-                                                if this.active_popover
-                                                    == Some(ActivePopover::Model)
-                                                {
-                                                    this.set_active_popover(
-                                                        None,
-                                                        cx.reduce_motion(),
-                                                    );
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
                                         .when(show_level1, |row| row.child(level1_panel))
                                         .when(show_level2, |row| {
                                             row.when_some(level2_panel, |r, p| r.child(p))
                                         }),
                                 ),
                         )
-                        .priority(10),
+                        .priority(30),
                     ),
                 )
             })
@@ -16610,6 +16680,105 @@ mod tests {
             root.read_with(&vcx, |v, _| v.active_popover),
             None,
             "clicking outside model popover must dismiss it"
+        );
+
+        // 1b. Clicking inside level1/level2 keeps Model popover open; clicking inside
+        // composer (card padding, input area, sibling pills) immediately dismisses it.
+        vcx.simulate_click(model_trigger.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Model)
+        );
+        if let Some(l1) = vcx.debug_bounds("composer-model-level1") {
+            let inside_l1 = point(l1.left() + px(12.0), l1.top() + px(12.0));
+            vcx.simulate_mouse_down(inside_l1, MouseButton::Left, gpui::Modifiers::none());
+            vcx.simulate_mouse_up(inside_l1, MouseButton::Left, gpui::Modifiers::none());
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            assert_eq!(
+                root.read_with(&vcx, |v, _| v.active_popover),
+                Some(ActivePopover::Model),
+                "clicking inside level1 panel must keep model popover open"
+            );
+        }
+        if let Some(l2) = vcx.debug_bounds("composer-model-level2") {
+            let inside_l2 = point(l2.left() + px(12.0), l2.top() + px(12.0));
+            vcx.simulate_mouse_down(inside_l2, MouseButton::Left, gpui::Modifiers::none());
+            vcx.simulate_mouse_up(inside_l2, MouseButton::Left, gpui::Modifiers::none());
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            assert_eq!(
+                root.read_with(&vcx, |v, _| v.active_popover),
+                Some(ActivePopover::Model),
+                "clicking inside level2 panel must keep model popover open"
+            );
+        }
+        let footer_b = root.read_with(&vcx, |v, _| v.last_footer_bounds.borrow().clone());
+        let card_b = footer_b.card.expect("composer-card bounds");
+        let l1_b = root.read_with(&vcx, |v, _| v.model_level1_bounds.get());
+        let l2_b = root.read_with(&vcx, |v, _| v.model_level2_bounds.get());
+        let inside_composer_pt = footer_b
+            .attach
+            .map(|b| b.center())
+            .or_else(|| {
+                footer_b
+                    .input_area
+                    .map(|b| point(b.right() - px(16.0), b.center().y))
+            })
+            .unwrap_or_else(|| point(card_b.right() - px(16.0), card_b.bottom() - px(16.0)));
+        assert!(
+            !l1_b.is_some_and(|b| b.contains(&inside_composer_pt))
+                && !l2_b.is_some_and(|b| b.contains(&inside_composer_pt)),
+            "probe point must lie inside composer but outside model panels"
+        );
+        vcx.simulate_mouse_down(
+            inside_composer_pt,
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            inside_composer_pt,
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            None,
+            "clicking inside composer (outside model panels) must dismiss model popover"
+        );
+
+        // Also verify clicking the composer input trough directly dismisses Model popover.
+        vcx.simulate_click(model_trigger.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let input_b = root
+            .read_with(&vcx, |v, _| v.last_footer_bounds.borrow().input_area)
+            .expect("composer input bounds");
+        let input_right = point(input_b.right() - px(12.0), input_b.center().y);
+        vcx.simulate_mouse_down(input_right, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(input_right, MouseButton::Left, gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            None,
+            "clicking composer textarea inside composer must dismiss model popover"
         );
 
         // 2. EXECUTION PLANE popover: open, toggle closed, reopen, outside-click dismiss.

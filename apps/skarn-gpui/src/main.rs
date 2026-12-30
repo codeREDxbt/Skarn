@@ -785,6 +785,8 @@ impl Render for AgentsWindow {
             t,
             sidebar_open,
             inspector_open,
+            inspector_overview_mode,
+            overview_popover_open,
             inspector_expanded,
             inspector_resizing,
             target_inspector_open_w,
@@ -801,6 +803,8 @@ impl Render for AgentsWindow {
                 b.theme(),
                 b.sidebar_open,
                 b.inspector_open,
+                b.inspector_overview_mode,
+                b.overview_popover_open,
                 b.inspector_expanded,
                 b.inspector_resizing,
                 b.effective_inspector_width(viewport_w),
@@ -897,6 +901,127 @@ impl Render for AgentsWindow {
             } else {
                 None
             });
+        });
+        let agent_pane_w = (viewport_w - live_sidebar_w - inspector_display_w).max(0.0);
+        let show_floating_overview = runtime_bridge::should_show_floating_overview(
+            overview_popover_open,
+            inspector_open,
+            inspector_overview_mode,
+            agent_pane_w,
+        );
+        let floating_overview_el = show_floating_overview.then(|| {
+            let snap = self
+                .bridge
+                .read_with(cx, |b, _| inspector_pane::OverviewSnapshot::capture(b));
+            let viewport_h = f32::from(window.viewport_size().height);
+            let max_overview_h =
+                (viewport_h - theme::TITLEBAR_HEIGHT_PX - 180.0).clamp(180.0, 460.0);
+            let bridge_for_dock = self.bridge.clone();
+            let bridge_for_close = self.bridge.clone();
+            let bridge_for_body = self.bridge.clone();
+            let header = div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .px(px(SPACE_2))
+                .py(px(theme::SPACE_1))
+                .border_b_1()
+                .border_color(t.grid_minor)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TYPE_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink_bright)
+                        .child("Overview"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::SPACE_HALF))
+                        .child(
+                            StudioButton::icon_only(
+                                "overview-popover-dock-btn",
+                                t,
+                                StudioIcon::PanelRight,
+                                theme::CONTROL_H_XS,
+                                t.ink_secondary,
+                                t.surface_hover,
+                            )
+                            .debug_selector(|| "overview-popover-dock-btn".to_string())
+                            .tooltip(ui::studio_tooltip(t, "Dock in sidebar"))
+                            .on_click(move |_, _, cx| {
+                                bridge_for_dock.update(cx, |b, cx| b.dock_inspector_overview(cx));
+                            }),
+                        )
+                        .child(
+                            StudioButton::icon_only(
+                                "overview-popover-close-btn",
+                                t,
+                                StudioIcon::Close,
+                                theme::CONTROL_H_XS,
+                                t.ink_muted,
+                                t.surface_hover,
+                            )
+                            .debug_selector(|| "overview-popover-close-btn".to_string())
+                            .tooltip(ui::studio_tooltip(t, "Hide Overview (Esc)"))
+                            .on_click(move |_, _, cx| {
+                                bridge_for_close.update(cx, |b, cx| {
+                                    let _ = b.close_overview_popover(cx);
+                                });
+                            }),
+                        ),
+                );
+            let content = inspector_pane::render_overview_hub_body(
+                "overview-popover",
+                &snap,
+                5,
+                t,
+                reduce_motion,
+                bridge_for_body,
+                None,
+            );
+            div()
+                .id("overview-popover-body")
+                .debug_selector(|| "overview-popover-body".to_string())
+                .absolute()
+                .top(px(8.0))
+                .right(px(8.0))
+                .w(px(300.0))
+                .max_w(px((agent_pane_w - 16.0).max(200.0)))
+                .max_h(px(max_overview_h))
+                .rounded(px(theme::RADIUS_MD))
+                .bg(t.surface_floating)
+                .border_1()
+                .border_color(t.grid_major)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(header)
+                .child(
+                    div()
+                        .id("overview-popover-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .p(px(theme::SPACE_1))
+                        .child(content),
+                )
         });
         if !show_inspector {
             telemetry.set_inspector_active(0);
@@ -1066,6 +1191,7 @@ impl Render for AgentsWindow {
                         div()
                             .id("agents-chat-drop-surface")
                             .debug_selector(|| "agents-chat-drop-surface".to_string())
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -1081,7 +1207,8 @@ impl Render for AgentsWindow {
                                     .update(cx, |c, cx| c.attach_image_paths(dropped, cx));
                             }))
                             .child(self.transcript.clone())
-                            .child(self.composer.clone()),
+                            .child(self.composer.clone())
+                            .when_some(floating_overview_el, |pane, ov| pane.child(ov)),
                     )
                     .when(show_inspector, |row| row.child(self.inspector_pane.clone())),
             )
@@ -3498,7 +3625,7 @@ mod tests {
         assert!(!bridge.read_with(&vcx, |b, _| b.overview_popover_open));
         assert!(vcx.debug_bounds("overview-popover-body").is_none());
 
-        // 3. Re-open popover and click Decisions launcher -> closes popover & docks right sidebar directly on Decisions.
+        // 3. Re-open Overview and click Decisions launcher -> preserves Overview intent while docking Decisions.
         let overview_btn2 = vcx
             .debug_bounds("titlebar-inspector-toggle")
             .expect("Overview titlebar button");
@@ -3510,7 +3637,7 @@ mod tests {
         vcx.simulate_click(dec_row.center(), gpui::Modifiers::none());
         draw(&mut vcx);
         assert!(bridge.read_with(&vcx, |b, _| {
-            !b.overview_popover_open
+            b.overview_popover_open
                 && b.inspector_open
                 && !b.inspector_overview_mode
                 && b.inspector_tab == runtime_bridge::InspectorTab::Decisions

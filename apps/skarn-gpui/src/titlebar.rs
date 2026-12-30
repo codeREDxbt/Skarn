@@ -13,12 +13,11 @@ use gpui::{
     WindowControlArea,
 };
 
-use crate::inspector_pane::{render_overview_hub_body, OverviewSnapshot};
 use crate::open_or_focus_editor_window;
 use crate::runtime_bridge::{InspectorTab, RuntimeBridge, SettingsTab, TranscriptViewMode};
 use crate::theme::{
-    tabular_nums, StudioTheme, CONTROL_H_MD, CONTROL_H_XS, RADIUS_PILL, RADIUS_SM, SPACE_1,
-    SPACE_2, SPACE_3, SPACE_HALF, TITLEBAR_HEIGHT_PX, TYPE_COMPACT, TYPE_META, TYPE_UI,
+    tabular_nums, StudioTheme, CONTROL_H_MD, RADIUS_PILL, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_HALF, TITLEBAR_HEIGHT_PX, TYPE_COMPACT, TYPE_META, TYPE_UI,
 };
 use crate::ui::{
     icon, spinner_icon, studio_tooltip, ButtonVariant, StudioButton, StudioIcon, StudioKeycap,
@@ -30,7 +29,6 @@ pub struct TitlebarView {
     bridge: Entity<RuntimeBridge>,
     view_menu_open: bool,
     view_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    overview_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     last_observer_key: u64,
 }
 
@@ -50,7 +48,6 @@ impl TitlebarView {
             bridge,
             view_menu_open: false,
             view_trigger_bounds: Rc::new(Cell::new(None)),
-            overview_trigger_bounds: Rc::new(Cell::new(None)),
             last_observer_key: initial_observer_key,
         }
     }
@@ -75,7 +72,8 @@ impl TitlebarView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let reduce_motion = cx.reduce_motion();
-        let insp_fg = if inspector_open || overview_open {
+        let insp_active = overview_open || inspector_open;
+        let insp_fg = if insp_active {
             t.ink_bright
         } else if running_subagents > 0 {
             t.pyrite
@@ -98,7 +96,7 @@ impl TitlebarView {
         } else {
             "Overview".to_string()
         };
-        let trigger = StudioButton::new_with_icon_element(
+        StudioButton::new_with_icon_element(
             "titlebar-inspector-toggle",
             insp_label,
             t,
@@ -109,13 +107,15 @@ impl TitlebarView {
         .debug_selector(|| "titlebar-inspector-toggle".to_string())
         .tooltip(studio_tooltip(
             t,
-            if inspector_open {
-                "Close sidebar (Ctrl+Shift+I)".to_string()
-            } else if running_subagents > 0 {
+            if running_subagents > 0 {
                 format!(
-                    "Overview — {running_subagents} subagent{} running (Ctrl+Shift+I)",
+                    "Overview — {running_subagents} worker{} active (Ctrl+Shift+I)",
                     if running_subagents == 1 { "" } else { "s" }
                 )
+            } else if overview_open {
+                "Hide Overview (Esc)".to_string()
+            } else if inspector_open {
+                "Show Overview (Ctrl+Shift+I)".to_string()
             } else {
                 "Overview (Ctrl+Shift+I)".to_string()
             },
@@ -123,12 +123,12 @@ impl TitlebarView {
         .font_features(tabular_nums())
         .h(px(CONTROL_H_MD))
         .px(px(SPACE_2))
-        .bg(if inspector_open || overview_open {
+        .bg(if insp_active {
             t.elevated
         } else {
             t.surface.alpha(0.0)
         })
-        .border_color(if inspector_open || overview_open {
+        .border_color(if insp_active {
             t.grid_major
         } else {
             t.surface.alpha(0.0)
@@ -152,93 +152,6 @@ impl TitlebarView {
             this.bridge
                 .update(cx, |b, cx| b.toggle_overview_popover(cx));
         }))
-        .into_any_element();
-
-        let body = (overview_open && !inspector_open).then(|| {
-            let snap = self
-                .bridge
-                .read_with(cx, |b, _| OverviewSnapshot::capture(b));
-            let bridge_for_dock = self.bridge.clone();
-            let bridge_for_body = self.bridge.clone();
-            let header = div()
-                .w_full()
-                .min_w_0()
-                .px(px(SPACE_2))
-                .py(px(SPACE_1))
-                .mb(px(SPACE_HALF))
-                .border_b_1()
-                .border_color(t.grid_minor)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(SPACE_2))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(TYPE_UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.ink_bright)
-                        .child("Overview"),
-                )
-                .child(
-                    StudioButton::icon_only(
-                        "overview-popover-dock-btn",
-                        t,
-                        StudioIcon::PanelRight,
-                        CONTROL_H_XS,
-                        t.ink_secondary,
-                        t.surface_hover,
-                    )
-                    .debug_selector(|| "overview-popover-dock-btn".to_string())
-                    .tooltip(studio_tooltip(t, "Dock sidebar"))
-                    .on_click(move |_, _, cx| {
-                        bridge_for_dock.update(cx, |b, cx| b.dock_inspector_overview(cx));
-                    }),
-                );
-
-            let content = render_overview_hub_body(
-                "overview-popover",
-                &snap,
-                5,
-                t,
-                reduce_motion,
-                bridge_for_body,
-                None,
-            );
-
-            div()
-                .id("overview-popover-body")
-                .debug_selector(|| "overview-popover-body".to_string())
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(header)
-                .child(content)
-                .into_any_element()
-        });
-
-        let bridge_for_dismiss = self.bridge.clone();
-        StudioPopover::render_anchored_trigger(
-            "titlebar-overview-root",
-            "overview-popover",
-            t,
-            Anchor::TopRight,
-            4.0,
-            292.0,
-            overview_open && !inspector_open,
-            reduce_motion,
-            trigger,
-            self.overview_trigger_bounds.clone(),
-            None,
-            body,
-            move |_, cx| {
-                bridge_for_dismiss.update(cx, |b, cx| {
-                    let _ = b.close_overview_popover(cx);
-                });
-            },
-        )
     }
 
     fn render_view_mode_switcher(

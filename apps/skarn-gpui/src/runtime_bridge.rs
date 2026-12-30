@@ -509,10 +509,29 @@ pub const INSPECTOR_MAX_WIDTH_PX: f32 = 560.0;
 pub const INSPECTOR_MAX_WIDTH_FLOOR_PX: f32 = 480.0;
 pub const COMPOSER_MIN_WIDTH_PX: f32 = 360.0;
 pub const TRANSCRIPT_MIN_WIDTH_PX: f32 = 480.0;
+/// Minimum Agent pane width required to display the floating top-right Overview panel.
+/// Cleanly above `TRANSCRIPT_MIN_WIDTH_PX` (`480px`) so the panel stays visible when the
+/// right sidebar opens at default width on normal viewports and auto-hides before crowding.
+pub const OVERVIEW_MIN_AGENT_PANE_PX: f32 = 680.0;
 pub const INSPECTOR_EXPANDED_RATIO: f32 = 0.68;
 pub const INSPECTOR_EXPANDED_MIN_PX: f32 = 680.0;
 pub const INSPECTOR_PERSIST_MAX_WIDTH_PX: f32 = 2400.0;
 pub const INSPECTOR_AUTO_SURFACE_MIN_VIEWPORT_PX: f32 = 1280.0;
+
+/// Pure visibility gate for the floating top-right Overview panel inside the Agent pane.
+/// Preserves `overview_open` as user intent when the right sidebar opens for other tools
+/// (Changes, Files, Terminal, Decisions, Workflows); hides only when Overview is docked
+/// into the inspector or when the Agent pane narrows below `OVERVIEW_MIN_AGENT_PANE_PX`.
+pub fn should_show_floating_overview(
+    overview_open: bool,
+    inspector_open: bool,
+    inspector_overview_mode: bool,
+    agent_pane_w: f32,
+) -> bool {
+    overview_open
+        && !(inspector_open && inspector_overview_mode)
+        && agent_pane_w >= OVERVIEW_MIN_AGENT_PANE_PX
+}
 
 /// Dynamic upper bound for the Right Inspector given the current window viewport width
 /// and whether the left sidebar is open, keeping the transcript/composer at least `360px`.
@@ -594,6 +613,12 @@ pub struct SubagentCardState {
     pub elapsed_ms: u64,
     pub logs: Vec<SubagentLogEntry>,
     pub stop_requested: bool,
+    /// Optional short task preview enriched from ACP swarm `plan.json`.
+    pub task_preview: Option<String>,
+    /// Number of assigned tasks for this worker in ACP swarm `plan.json`.
+    pub task_count: usize,
+    /// True while this worker is parked on a pending permission request.
+    pub awaiting_approval: bool,
 }
 
 impl SubagentCardState {
@@ -611,6 +636,7 @@ impl SubagentCardState {
     pub const fn status_label(&self) -> &'static str {
         match self.status {
             None if self.stop_requested => "Stopping",
+            None if self.awaiting_approval => "Approval",
             None => "Running",
             Some(status) => status.label(),
         }
@@ -3542,6 +3568,8 @@ pub struct RuntimeBridge {
     pub focused_subagent_id: Option<String>,
     pub subagents: BTreeMap<String, SubagentCardState>,
     pub subagent_order: Vec<String>,
+    /// Latest event-driven ACP swarm goal `(title, line)` per parent session.
+    pub swarm_goals: HashMap<SessionId, (Option<String>, Option<String>)>,
     pub agents_selected_diff: Option<(String, bool)>,
     pub file_preview: Option<FilePreviewState>,
     pub file_preview_revision: u64,
@@ -4081,6 +4109,7 @@ impl RuntimeBridge {
             focused_subagent_id: None,
             subagents: BTreeMap::new(),
             subagent_order: Vec::new(),
+            swarm_goals: HashMap::new(),
             agents_selected_diff: None,
             file_preview: None,
             file_preview_revision: 0,
@@ -4422,6 +4451,12 @@ impl RuntimeBridge {
                         self.projection.apply(envelope);
                         let detail = match &envelope.payload {
                             FrontendEvent::ApprovalNeeded(a) => {
+                                if let Some(sa_id) = a.subagent_id.as_deref() {
+                                    if let Some(entry) = self.subagents.get_mut(sa_id) {
+                                        entry.awaiting_approval = true;
+                                        entry.summary_line = Some("Waiting approval".to_string());
+                                    }
+                                }
                                 Some(format!("{}: {}", a.tool_name, a.path_or_command))
                             }
                             _ => None,
@@ -4896,6 +4931,9 @@ impl RuntimeBridge {
                                 elapsed_ms: 0,
                                 logs: Vec::new(),
                                 stop_requested: false,
+                                task_preview: None,
+                                task_count: 0,
+                                awaiting_approval: false,
                             });
                     entry.mission = clean_mission;
                     entry.policy = *policy;
@@ -4947,6 +4985,9 @@ impl RuntimeBridge {
                             elapsed_ms: 0,
                             logs: Vec::new(),
                             stop_requested: false,
+                            task_preview: None,
+                            task_count: 0,
+                            awaiting_approval: false,
                         }
                     });
                     entry.step = entry.step.max(*step);
@@ -4958,6 +4999,8 @@ impl RuntimeBridge {
                     if let Some(line) = summary_line.as_ref().filter(|l| !l.trim().is_empty()) {
                         let clean = skarn_ai::strip_think_blocks(line);
                         if !clean.is_empty() {
+                            entry.awaiting_approval =
+                                clean.eq_ignore_ascii_case("waiting approval");
                             entry.summary_line = Some(clean);
                         }
                     }
@@ -4991,10 +5034,14 @@ impl RuntimeBridge {
                             elapsed_ms: 0,
                             logs: Vec::new(),
                             stop_requested: false,
+                            task_preview: None,
+                            task_count: 0,
+                            awaiting_approval: false,
                         }
                     });
                     entry.status = Some(*status);
                     entry.stop_requested = false;
+                    entry.awaiting_approval = false;
                     entry.active_tool = None;
                     if *steps_used > 0 {
                         entry.step = entry.step.max(*steps_used);
@@ -5033,6 +5080,33 @@ impl RuntimeBridge {
                             None,
                             cx,
                         );
+                    }
+                }
+                RuntimeEvent::SwarmPlanUpdated {
+                    parent_session_id,
+                    goal_title,
+                    goal_line,
+                    workers,
+                } => {
+                    if goal_title.is_some() || goal_line.is_some() {
+                        self.swarm_goals.insert(
+                            parent_session_id.clone(),
+                            (goal_title.clone(), goal_line.clone()),
+                        );
+                    }
+                    for meta in workers {
+                        if let Some(entry) = self.subagents.get_mut(&meta.id) {
+                            let clean_title = sanitize_mission_headline(&meta.title);
+                            if !clean_title.is_empty() {
+                                entry.mission = clean_title;
+                            }
+                            if meta.task_preview.is_some() {
+                                entry.task_preview = meta.task_preview.clone();
+                            }
+                            if meta.task_count > 0 {
+                                entry.task_count = meta.task_count;
+                            }
+                        }
                     }
                 }
                 RuntimeEvent::AgentPreferencesUpdated(prefs) => {
@@ -5346,14 +5420,19 @@ impl RuntimeBridge {
             .map(|fp| (&fp.rel_path, fp.mode as u8, fp.staged))
             .hash(&mut h);
         self.focused_subagent_id.hash(&mut h);
+        self.active_swarm_goal().hash(&mut h);
         self.subagent_order.len().hash(&mut h);
         for id in &self.subagent_order {
             id.hash(&mut h);
             if let Some(sa) = self.subagents.get(id) {
                 sa.status.map(|s| s.label()).hash(&mut h);
+                sa.mission.hash(&mut h);
                 sa.step.hash(&mut h);
                 sa.max_steps.hash(&mut h);
                 sa.active_tool.hash(&mut h);
+                sa.summary_line.hash(&mut h);
+                sa.task_count.hash(&mut h);
+                sa.awaiting_approval.hash(&mut h);
                 sa.stop_requested.hash(&mut h);
                 sa.logs.len().hash(&mut h);
                 (sa.elapsed_ms / 1000).hash(&mut h);
@@ -5683,6 +5762,7 @@ impl RuntimeBridge {
             id.hash(&mut h);
             if let Some(sa) = self.subagents.get(id) {
                 sa.status.map(|s| s.label()).hash(&mut h);
+                sa.awaiting_approval.hash(&mut h);
                 sa.step.hash(&mut h);
             }
         }
@@ -10806,7 +10886,6 @@ impl RuntimeBridge {
             .unwrap_or((0, 0));
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = if staged || mode == FilePreviewMode::Diff {
             InspectorTab::Changes
@@ -10841,7 +10920,6 @@ impl RuntimeBridge {
     ) {
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = InspectorTab::Files;
         if let Some(sid) = self.active_session_id.clone() {
@@ -10928,7 +11006,7 @@ impl RuntimeBridge {
     }
 
     pub fn toggle_overview_popover(&mut self, cx: &mut Context<Self>) {
-        if self.inspector_open {
+        if self.inspector_open && self.inspector_overview_mode {
             self.close_inspector(cx);
             return;
         }
@@ -10976,7 +11054,6 @@ impl RuntimeBridge {
     }
 
     pub fn open_inspector_tool(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
-        self.overview_popover_open = false;
         self.inspector_overview_mode = false;
         if tab == InspectorTab::Terminal {
             self.open_inspector_terminal(cx);
@@ -10986,7 +11063,6 @@ impl RuntimeBridge {
     }
 
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
-        self.overview_popover_open = false;
         if self.inspector_open {
             self.close_inspector(cx);
         } else {
@@ -11005,7 +11081,6 @@ impl RuntimeBridge {
     }
 
     pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
-        self.overview_popover_open = false;
         self.inspector_open = false;
         self.agents_changes_open = false;
         self.auto_surface_inspector_pending = false;
@@ -11023,7 +11098,6 @@ impl RuntimeBridge {
         self.inspector_tab = tab;
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.file_preview = None;
         if let Some(sid) = self.active_session_id.clone() {
@@ -11141,7 +11215,6 @@ impl RuntimeBridge {
         self.inspector_tab = InspectorTab::Agents;
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.focused_subagent_id = Some(id.to_owned());
         if let Some(sid) = self.active_session_id.clone() {
@@ -11192,6 +11265,11 @@ impl RuntimeBridge {
         if viewport_width_px < INSPECTOR_AUTO_SURFACE_MIN_VIEWPORT_PX {
             return false;
         }
+        // Keep the user in Overview (floating or docked) when swarm workers appear;
+        // Overview already renders the live Swarm section directly.
+        if self.overview_popover_open || (self.inspector_open && self.inspector_overview_mode) {
+            return false;
+        }
         if let Some(sid) = self.active_session_id.as_ref() {
             if self.inspector_pinned_closed_sessions.contains(sid) {
                 return false;
@@ -11199,7 +11277,6 @@ impl RuntimeBridge {
         }
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = InspectorTab::Agents;
         true
@@ -11305,10 +11382,17 @@ impl RuntimeBridge {
         self.last_auto_opened_task_turn_key.insert(sid, turn_key);
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = InspectorTab::Tasks;
         true
+    }
+
+    /// Active session's latest ACP swarm goal title, if enriched from `plan.json`.
+    pub fn active_swarm_goal(&self) -> Option<&str> {
+        let sid = self.active_session_id.as_ref()?;
+        self.swarm_goals
+            .get(sid)
+            .and_then(|(title, _)| title.as_deref())
     }
 
     /// Subagents belonging to the active session, in spawn order.
@@ -11423,8 +11507,12 @@ impl RuntimeBridge {
                         elapsed_ms: 0,
                         logs: Vec::new(),
                         stop_requested: false,
+                        task_preview: None,
+                        task_count: 0,
+                        awaiting_approval: false,
                     }
                 });
+                entry.awaiting_approval = false;
                 entry.summary_line = Some(ticker.clone());
                 entry.active_tool = Some(tool_name.clone());
                 entry.push_log(SubagentLogEntry {
@@ -11441,6 +11529,7 @@ impl RuntimeBridge {
                 ..
             } => {
                 if let Some(entry) = self.subagents.get_mut(child_id) {
+                    entry.awaiting_approval = false;
                     let clean = skarn_ai::strip_think_blocks(result_summary);
                     let snippet = if clean.chars().count() > 220 {
                         let clipped: String = clean.chars().take(219).collect();
@@ -11461,6 +11550,18 @@ impl RuntimeBridge {
                 }
             }
             _ => {}
+        }
+        if let SubagentActivityDto::StateChanged {
+            child_id, state, ..
+        } = activity
+        {
+            if let Some(entry) = self.subagents.get_mut(child_id) {
+                let waiting = matches!(state, skarn_protocol::SubagentRunState::AwaitingApproval);
+                entry.awaiting_approval = waiting;
+                if waiting {
+                    entry.summary_line = Some("Waiting approval".to_string());
+                }
+            }
         }
     }
 
@@ -11573,7 +11674,6 @@ impl RuntimeBridge {
         }
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.inspector_tab = InspectorTab::Terminal;
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
@@ -11613,7 +11713,6 @@ impl RuntimeBridge {
         self.settings_open = false;
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.inspector_tab = InspectorTab::Terminal;
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
@@ -11748,7 +11847,6 @@ impl RuntimeBridge {
     pub fn open_inspector_terminal(&mut self, cx: &mut Context<Self>) {
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.inspector_tab = InspectorTab::Terminal;
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
