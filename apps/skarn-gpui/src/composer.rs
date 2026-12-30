@@ -14208,14 +14208,16 @@ mod tests {
         let (_window, mut vcx, root, bridge) =
             open_hud_test_window(cx, ws.path(), 960.0, 640.0, Vec::new()).await;
 
-        // Force Antigravity unavailable via a missing absolute override so the Setup button renders.
+        // Force Antigravity unavailable via deterministic mock metadata so no real
+        // PlaneUpdater Tokio probe runs on Linux's strict headless test scheduler.
         bridge.update(&mut vcx, |b, cx| {
-            let missing = ws.path().join("no-such-agy").to_string_lossy().into_owned();
-            let _ = b.save_plane_binary_override(
-                skarn_protocol::PlaneId::antigravity_acp(),
-                Some(missing),
-                cx,
+            let agy_missing = make_antigravity_descriptor(
+                false,
+                skarn_protocol::PlaneAuthState::NotInstalled,
+                None,
             );
+            b.set_cached_planes_for_test(vec![PlaneDescriptor::native_skarn(), agy_missing], cx);
+            b.set_plane_updates_for_test(std::collections::BTreeMap::new(), cx);
         });
         vcx.update(|window, cx| {
             root.update(cx, |v, cx| {
