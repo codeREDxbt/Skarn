@@ -1361,7 +1361,7 @@ fn codex_app_server_round_trip_worktree_approval_and_interrupt() {
     assert_eq!(done1.approved, 1);
     assert_eq!(
         text,
-        format!("codex-cwd={};codex-approved", wt_root.display())
+        format!("codex-cwd={};\n\ncodex-approved", wt_root.display())
     );
     // Passive `account/rateLimits/updated` notification updated Codex usage snapshot.
     let codex_usage = runtime.plane_usage(&PlaneId::codex_app_server());
