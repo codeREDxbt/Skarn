@@ -6,7 +6,7 @@ Skarn's application to the [SignPath Foundation](https://signpath.org/) for free
 
 Until SignPath signing is active:
 
-- Official Windows installers (`Skarn-Setup-<version>.exe`) are distributed **unsigned** (`NotSigned`) and accompanied by a `.sha256` checksum file for download integrity verification (see [README.md](README.md#windows-installation--verification)).
+- Official Windows installers (`Skarn-Setup-<version>.exe`) are distributed **unsigned** (`NotSigned`) and covered by the signed checksum manifest. See [download verification](docs/install.md#verify-your-download).
 - Automatic in-app updates are **enabled** (`UPDATES_ENABLED = true`) using fail-closed **Minisign (Ed25519)** verification pinned to public key `RWSPUSkEXyMLHsSHQDxachHHzZ45tlakVEOV0eW9WK/N79UVFRqw4ZlI` over `SHA256SUMS.txt.minisig` (with `tag:` and `repo:` trusted-comment verification) signed via the protected `release-signing` GitHub Environment.
 - Windows Authenticode enforcement (`REQUIRE_AUTHENTICODE = false`) remains **log-only** while SignPath Foundation approval is pending and never bypasses Minisign verification.
 
@@ -53,13 +53,9 @@ All project members listed above enforce two-factor authentication (2FA) on thei
 
 Skarn Studio **does not collect** analytics, telemetry, usage metrics, or crash reports, and **does not phone home** to any developer-operated server.
 
-Provider API keys are stored exclusively in **Windows Credential Manager** (`skarn-ide`) and are never written to workspace configuration files or plaintext logs.
+Skarn uses the operating system keyring for provider keys when available. A plaintext `.api_key` fallback and the optional Brave Search key in `settings.json` require care when sharing settings or backups. See [credential storage](SECURITY.md#workspace-trust-model).
 
-Skarn initiates outbound network connections **only** when explicitly requested or configured by the user:
-
-1. **AI model providers:** User-configured BYOK API endpoints or local inference servers selected for a session. Enabling workspace `local-only` mode blocks outbound cloud inference at the orchestrator boundary.
-2. **User-triggered tools and URLs:** Explicit user-initiated `git`, LSP, MCP, or workflow commands, and URLs opened on demand in the lazy Live Browser.
-3. **GitHub Releases updates:** Checking for and downloading Minisign-verified releases from `https://github.com/codeREDxbt/Skarn` (`UPDATES_ENABLED = true`). Every release manifest (`SHA256SUMS.txt`) must pass fail-closed Ed25519 verification against the pinned public key before installation proceeds.
+Network activity can include provider requests, CLI authentication, tool and browser traffic, and automatic or manual update checks for Skarn and external CLIs. External programs have their own network and credential policies.
 
 ## Reporting Security Issues or Certificate Misuse
 
