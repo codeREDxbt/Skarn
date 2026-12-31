@@ -32,8 +32,9 @@ use skarn_protocol::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::file_attachments::{PendingFileAttachment, MAX_FILES_PER_MESSAGE};
 use crate::image_attachments::{
-    filter_supported_image_paths, format_byte_size, from_clipboard_image, from_file_path,
+    format_byte_size, from_clipboard_image, from_file_path, is_supported_image_path,
     PendingImageAttachment, MAX_IMAGES_PER_MESSAGE,
 };
 use crate::image_preview_window::open_image_preview_window;
@@ -1976,6 +1977,7 @@ pub struct ComposerView {
     slash_items: Vec<SlashItem>,
     completion_index: usize,
     pending_images: Vec<PendingImageAttachment>,
+    pending_files: Vec<PendingFileAttachment>,
     pending_snippets: Vec<PendingTextSnippet>,
     snippet_seq: u64,
     undo_stack: Vec<ComposerUndoEntry>,
@@ -2059,6 +2061,7 @@ impl ComposerView {
                                 text: this.content.to_string(),
                                 reply_to,
                                 images: this.pending_images.clone(),
+                                files: this.pending_files.clone(),
                                 snippets: this.pending_snippets.clone(),
                             });
                     }
@@ -2070,6 +2073,7 @@ impl ComposerView {
                     this.scroll_y = px(0.0);
                     this.scroll_to_caret = true;
                     this.pending_images.clear();
+                    this.pending_files.clear();
                     this.pending_snippets.clear();
                     this.undo_stack.clear();
                     this.set_active_popover(None, cx.reduce_motion());
@@ -2092,6 +2096,7 @@ impl ComposerView {
                     this.selection_reversed = false;
                     this.marked_range = None;
                     this.pending_images = draft.images;
+                    this.pending_files = draft.files;
                     this.pending_snippets = draft.snippets;
                     this.undo_stack.clear();
                     if let Some(reply) = draft.reply_to {
@@ -2184,6 +2189,7 @@ impl ComposerView {
             slash_items: Vec::new(),
             completion_index: 0,
             pending_images: Vec::new(),
+            pending_files: Vec::new(),
             pending_snippets: Vec::new(),
             snippet_seq: 0,
             undo_stack: Vec::new(),
@@ -2729,30 +2735,30 @@ impl ComposerView {
         }
     }
 
-    /// Filter and attach dropped/pasted/picked image file paths, notifying cleanly on unsupported types.
-    pub fn attach_image_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> usize {
-        let (accepted, rejected) = filter_supported_image_paths(&paths);
-        if !rejected.is_empty() {
-            let sample = rejected
-                .iter()
-                .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.bridge.update(cx, |b, cx| {
-                b.push_toast(
-                    ToastTone::Warn,
-                    "Unsupported file ignored",
-                    Some(format!(
-                        "{sample} — supported: .png, .jpg, .jpeg, .webp, .gif"
-                    )),
-                    None,
-                    cx,
-                );
-            });
+    pub fn remove_pending_file(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.pending_files.iter().position(|f| f.id == id) {
+            self.pending_files.remove(pos);
+            cx.notify();
         }
+    }
+
+    /// Partition and attach dropped/pasted/picked paths:
+    /// raster images keep the multimodal pipeline; other regular files attach as lightweight
+    /// `AttachmentKindDto::File` references (metadata-only, deduplicated, capped).
+    pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> usize {
+        let workspace_root = self.bridge.read(cx).workspace_root().map(PathBuf::from);
+        let mut image_paths = Vec::new();
+        let mut file_paths = Vec::new();
+        for path in paths {
+            if is_supported_image_path(&path) {
+                image_paths.push(path);
+            } else {
+                file_paths.push(path);
+            }
+        }
+
         let mut attached = 0usize;
-        for path in accepted {
+        for path in image_paths {
             if self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
                 self.bridge.update(cx, |b, cx| {
                     b.push_toast(
@@ -2786,6 +2792,44 @@ impl ComposerView {
                 }
             }
         }
+
+        for path in file_paths {
+            if self.pending_files.len() >= MAX_FILES_PER_MESSAGE {
+                self.bridge.update(cx, |b, cx| {
+                    b.push_toast(
+                        ToastTone::Warn,
+                        "File limit reached",
+                        Some(format!(
+                            "You can attach up to {MAX_FILES_PER_MESSAGE} files per message."
+                        )),
+                        None,
+                        cx,
+                    );
+                });
+                break;
+            }
+            match PendingFileAttachment::from_path(&path, workspace_root.as_deref()) {
+                Ok(att) => {
+                    if self.pending_files.iter().any(|f| f.path == att.path) {
+                        continue;
+                    }
+                    self.pending_files.push(att);
+                    attached += 1;
+                }
+                Err(err) => {
+                    self.bridge.update(cx, |b, cx| {
+                        b.push_toast(
+                            ToastTone::Warn,
+                            "Could not attach file",
+                            Some(err),
+                            None,
+                            cx,
+                        );
+                    });
+                }
+            }
+        }
+
         if attached > 0 {
             cx.notify();
         }
@@ -2797,12 +2841,12 @@ impl ComposerView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Attach images".into()),
+            prompt: Some("Attach files".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = prompt_rx.await {
                 let _ = this.update(cx, |view, cx| {
-                    view.attach_image_paths(paths, cx);
+                    view.attach_paths(paths, cx);
                 });
             }
         })
@@ -2946,6 +2990,97 @@ impl ComposerView {
                                 .text_color(t.ink_muted)
                                 .child(div().min_w_0().truncate().child(dims))
                                 .child(div().min_w_0().truncate().child(size_lbl)),
+                        )
+                })),
+        )
+    }
+
+    fn render_pending_file_tray(
+        &self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if self.pending_files.is_empty() {
+            return None;
+        }
+        let items: Vec<_> = self.pending_files.to_vec();
+        Some(
+            div()
+                .id("composer-file-tray")
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(SPACE_2))
+                .children(items.into_iter().enumerate().map(|(idx, att)| {
+                    let remove_id = att.id.clone();
+                    let size_lbl = att.formatted_size();
+                    div()
+                        .id(("pending-file-chip", idx))
+                        .h(px(26.0))
+                        .max_w(px(280.0))
+                        .pl(px(SPACE_2))
+                        .pr(px(SPACE_1))
+                        .rounded(px(RADIUS_SM))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.grid_major)
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_1))
+                        .tooltip(studio_tooltip(t, att.display_path.clone()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(RADIUS_1))
+                                .bg(t.well)
+                                .border_1()
+                                .border_color(t.grid_minor)
+                                .font_family(FONT_MONO)
+                                .text_size(px(TYPE_BADGE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.pyrite)
+                                .child(att.ext),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(FONT_MONO)
+                                .text_size(px(TYPE_META))
+                                .text_color(t.ink_bright)
+                                .child(att.name),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_BADGE))
+                                .text_color(t.ink_muted)
+                                .child(size_lbl),
+                        )
+                        .child(
+                            div()
+                                .id(("pending-file-remove", idx))
+                                .flex_shrink_0()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(RADIUS_1))
+                                .hover(|s| s.bg(t.err_well))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(studio_tooltip(t, "Remove file"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_pending_file(&remove_id, cx);
+                                }))
+                                .child(icon(StudioIcon::Close, ICON_XS, t.ink_secondary)),
                         )
                 })),
         )
@@ -3160,6 +3295,7 @@ impl ComposerView {
         self.selection_reversed = false;
         self.marked_range = None;
         self.pending_images.clear();
+        self.pending_files.clear();
         self.pending_snippets.clear();
         self.set_active_popover(None, cx.reduce_motion());
         self.undo_stack.clear();
@@ -3174,8 +3310,9 @@ impl ComposerView {
         let raw_text = self.content.to_string();
         let reply_to = self.bridge.read(cx).active_reply_target().cloned();
         let has_images = !self.pending_images.is_empty();
+        let has_files = !self.pending_files.is_empty();
         let has_snippets = !self.pending_snippets.is_empty();
-        if raw_text.trim().is_empty() && !has_images && !has_snippets {
+        if raw_text.trim().is_empty() && !has_images && !has_files && !has_snippets {
             return;
         }
         let is_running = self.bridge.read(cx).is_active_turn_running();
@@ -3196,9 +3333,10 @@ impl ComposerView {
             return;
         };
         let images = self.pending_images.clone();
+        let files = self.pending_files.clone();
         let snippets = self.pending_snippets.clone();
         let queued_id = self.bridge.update(cx, |b, cx| {
-            b.enqueue_prompt(session_id, raw_text, reply_to, images, snippets, cx)
+            b.enqueue_prompt(session_id, raw_text, reply_to, images, files, snippets, cx)
         });
         if queued_id.is_some() {
             // Zero-Loss Invariant: clear composer only AFTER the prompt is safely queued.
@@ -3219,6 +3357,7 @@ impl ComposerView {
             self.scroll_y = px(0.0);
             self.scroll_to_caret = true;
             self.pending_images = draft.images;
+            self.pending_files = draft.files;
             self.pending_snippets = draft.snippets;
             self.undo_stack.clear();
             let reply = draft.reply_to;
@@ -3238,8 +3377,9 @@ impl ComposerView {
     fn submit_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw_text = self.content.to_string();
         let has_images = !self.pending_images.is_empty();
+        let has_files = !self.pending_files.is_empty();
         let has_snippets = !self.pending_snippets.is_empty();
-        if raw_text.trim().is_empty() && !has_images && !has_snippets {
+        if raw_text.trim().is_empty() && !has_images && !has_files && !has_snippets {
             return;
         }
         if has_images && !self.bridge.read(cx).active_model_supports_vision() {
@@ -3271,11 +3411,12 @@ impl ComposerView {
             }
             let prompt =
                 format_prompt_with_reply_and_snippets(&raw_text, None, &self.pending_snippets);
-            let attachments = self
+            let mut attachments = self
                 .pending_images
                 .iter()
                 .map(|img| img.to_attachment_dto())
                 .collect::<Vec<_>>();
+            attachments.extend(self.pending_files.iter().map(|f| f.to_attachment_dto()));
             let edit_res = self.bridge.update(cx, |b, cx| {
                 b.edit_message_checked(edit.session_id, edit.message_id, prompt, attachments, cx)
             });
@@ -3301,6 +3442,7 @@ impl ComposerView {
         }
         if is_running {
             let images = self.pending_images.clone();
+            let files = self.pending_files.clone();
             let snippets = self.pending_snippets.clone();
             if can_steer {
                 let steer_res = self.bridge.update(cx, |b, cx| {
@@ -3308,6 +3450,7 @@ impl ComposerView {
                         raw_text.clone(),
                         reply_to.clone(),
                         images.clone(),
+                        files.clone(),
                         snippets.clone(),
                         cx,
                     )
@@ -3323,7 +3466,7 @@ impl ComposerView {
             // auto-enqueue into the per-session Follow-Up Queue instead of dropping!
             if let Some(sid) = active_sid {
                 let queued_id = self.bridge.update(cx, |b, cx| {
-                    let id = b.enqueue_prompt(sid, raw_text, reply_to, images, snippets, cx);
+                    let id = b.enqueue_prompt(sid, raw_text, reply_to, images, files, snippets, cx);
                     if id.is_some() {
                         b.push_toast(
                             ToastTone::Info,
@@ -3357,11 +3500,12 @@ impl ComposerView {
             reply_to.as_ref(),
             &self.pending_snippets,
         );
-        let attachments = self
+        let mut attachments = self
             .pending_images
             .iter()
             .map(|img| img.to_attachment_dto())
             .collect::<Vec<_>>();
+        attachments.extend(self.pending_files.iter().map(|f| f.to_attachment_dto()));
         let send_res = self.bridge.update(cx, |b, cx| {
             b.send_prompt_with_attachments_checked(prompt, attachments, cx)
         });
@@ -3575,7 +3719,7 @@ impl ComposerView {
                 return;
             }
         }
-        // 2. Check Explorer-copied image file paths before falling back to text paste.
+        // 2. Check Explorer-copied file/image paths before falling back to text paste.
         let mut pasted_paths = Vec::new();
         for entry in item.entries() {
             if let ClipboardEntry::ExternalPaths(ext_paths) = entry {
@@ -3583,11 +3727,8 @@ impl ComposerView {
             }
         }
         if !pasted_paths.is_empty() {
-            let (accepted, _) = filter_supported_image_paths(&pasted_paths);
-            if !accepted.is_empty() {
-                self.attach_image_paths(pasted_paths, cx);
-                return;
-            }
+            self.attach_paths(pasted_paths, cx);
+            return;
         }
         // 3. Fallback to smart plain-text paste (large-paste guard + script auto-fencing).
         if let Some(text) = item.text() {
@@ -3702,7 +3843,7 @@ impl ComposerView {
             }
         }
         if !pasted_paths.is_empty() {
-            self.attach_image_paths(pasted_paths, cx);
+            self.attach_paths(pasted_paths, cx);
         }
     }
 
@@ -3721,9 +3862,7 @@ impl ComposerView {
                 let text = item.text().is_some_and(|t| !t.is_empty());
                 let img = item.entries().iter().any(|entry| match entry {
                     ClipboardEntry::Image(_) => true,
-                    ClipboardEntry::ExternalPaths(p) => {
-                        !filter_supported_image_paths(&p.0).0.is_empty()
-                    }
+                    ClipboardEntry::ExternalPaths(p) => !p.0.is_empty(),
                     _ => false,
                 });
                 (text, img)
@@ -10486,9 +10625,10 @@ impl Render for ComposerView {
             self.render_queued_prompts_strip(t, sid, queued_prompts, queue_paused, can_steer, cx)
         });
         let has_images = !self.pending_images.is_empty();
+        let has_files = !self.pending_files.is_empty();
         let has_snippets = !self.pending_snippets.is_empty();
         let vision_blocked = has_images && !vision_supported;
-        let can_send = (has_text || has_images || has_snippets) && !vision_blocked;
+        let can_send = (has_text || has_images || has_files || has_snippets) && !vision_blocked;
         let dynamic_placeholder: SharedString = if is_running {
             if can_steer {
                 "Steer now (Enter) or queue follow-up (Ctrl+Enter)…".into()
@@ -10510,6 +10650,7 @@ impl Render for ComposerView {
         let mention_popover = self.render_mention_popover(t, cx);
         let slash_popover = self.render_slash_popover(t, cx);
         let pending_image_tray = self.render_pending_image_tray(t, cx);
+        let pending_file_tray = self.render_pending_file_tray(t, cx);
         let pending_snippet_tray = self.render_pending_snippet_tray(t, cx);
 
         let menu_el = self.context_menu.clone();
@@ -10574,7 +10715,7 @@ impl Render for ComposerView {
                     })
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                         this.is_drag_over = false;
-                        this.attach_image_paths(paths.0.to_vec(), cx);
+                        this.attach_paths(paths.0.to_vec(), cx);
                     }))
                     .p(px(card_pad))
                     .flex()
@@ -10605,6 +10746,7 @@ impl Render for ComposerView {
                     .when_some(mention_popover, |el, pop| el.child(pop))
                     .when_some(slash_popover, |el, pop| el.child(pop))
                     .when_some(pending_image_tray, |el, tray| el.child(tray))
+                    .when_some(pending_file_tray, |el, tray| el.child(tray))
                     .when_some(pending_snippet_tray, |el, tray| el.child(tray))
                     // Quiet grounding strip: Build / Plan mode toggle + queued steering chips
                     .child(
@@ -10946,7 +11088,7 @@ impl Render for ComposerView {
                                     .h(px(28.0))
                                     .flex_shrink_0()
                                     .rounded(px(RADIUS_SM))
-                                    .tooltip(studio_tooltip(t, "Attach image (or paste Ctrl+V)"))
+                                    .tooltip(studio_tooltip(t, "Attach files or images (or paste Ctrl+V)"))
                                     .hover(|s| s.bg(t.surface_hover))
                                     .active(|s| s.bg(t.surface_active))
                                     .cursor_pointer()
@@ -10980,7 +11122,7 @@ impl Render for ComposerView {
                                     .child(icon(
                                         StudioIcon::Image,
                                         ICON_MD,
-                                        if has_images {
+                                        if has_images || has_files {
                                             t.pyrite
                                         } else {
                                             t.ink_secondary
@@ -14946,6 +15088,7 @@ mod tests {
                         sid.clone(),
                         "Second step".into(),
                         Some(reply),
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         cx,

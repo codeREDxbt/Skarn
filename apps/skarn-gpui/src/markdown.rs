@@ -530,7 +530,79 @@ pub fn is_shell_language(lang: Option<&str>) -> bool {
     )
 }
 
-/// Lightweight heuristic checking whether an inline code or link token could be a workspace file path.
+/// Decode `%XX` percent escapes in a local path token into UTF-8 text.
+/// Malformed `%` sequences are kept verbatim.
+fn percent_decode_path(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Normalize a markdown link destination, image path, or inline code token into
+/// a candidate local file path (supporting spaces, `%20`, `file:///` URIs, `./`,
+/// and `:line[:col]` suffixes). Never returns web/script/data schemes.
+pub fn normalize_local_file_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '<' | '>'));
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+    {
+        return None;
+    }
+    let candidate = if lower.starts_with("file://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        let path = parsed.to_file_path().ok()?;
+        path.to_string_lossy().replace('\\', "/")
+    } else {
+        let stripped = trimmed
+            .strip_prefix("./")
+            .or_else(|| trimmed.strip_prefix(".\\"))
+            .unwrap_or(trimmed);
+        percent_decode_path(stripped)
+    };
+    let path_part = crate::runtime_bridge::strip_line_col_suffix(&candidate).trim();
+    (!path_part.is_empty() && !path_part.contains('\0')).then(|| path_part.to_string())
+}
+
+/// Lightweight heuristic checking whether an inline code token could be a workspace file path.
+/// Intentionally rejects spaces so prose snippets in backticks do not probe the filesystem.
 pub fn looks_like_file_path(raw: &str) -> bool {
     let trimmed = raw
         .trim()
@@ -554,6 +626,55 @@ pub fn looks_like_file_path(raw: &str) -> bool {
         core.rsplit_once('.')
             .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() <= 12)
     }
+}
+
+/// Broader local file heuristic for explicit markdown links/images (`[label](<dir with spaces/file.pdf>)`
+/// or `![alt](out/chart.png)` or `file:///...`). Allows spaces and percent-encoding.
+pub fn looks_like_link_file_path(raw: &str) -> bool {
+    let Some(core) = normalize_local_file_candidate(raw) else {
+        return false;
+    };
+    core.contains('/') || core.contains('\\') || {
+        core.rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() <= 12)
+    }
+}
+
+/// Extract deduplicated local file path candidates referenced in markdown via links,
+/// images, or inline code tokens, preserving first-seen order.
+pub fn extract_referenced_local_paths(markdown: &str) -> Vec<String> {
+    if markdown.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |raw: &str| {
+        if let Some(norm) = normalize_local_file_candidate(raw) {
+            if seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+    };
+    for ev in Parser::new_ext(markdown, options) {
+        match ev {
+            Event::Start(Tag::Link { dest_url, .. })
+            | Event::Start(Tag::Image { dest_url, .. }) => {
+                if looks_like_link_file_path(&dest_url) {
+                    push(&dest_url);
+                }
+            }
+            Event::Code(c) if looks_like_file_path(&c) => {
+                push(&c);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Parse GFM Markdown into a clean block tree for GPUI rendering.
@@ -1015,6 +1136,35 @@ fn parse_inline_until(
                 style.link = style.link.saturating_sub(1);
                 if style.link == 0 {
                     style.link_dest = None;
+                }
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                style.link += 1;
+                style.link_dest = Some(dest_url.to_string());
+                let prev_len = out.len();
+                *idx += 1;
+                while *idx < events.len() {
+                    match &events[*idx] {
+                        Event::End(TagEnd::Image) => {
+                            if out.len() == prev_len {
+                                let label = dest_url
+                                    .rsplit(['/', '\\'])
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("image");
+                                push_span(&mut out, label, &style, false);
+                            }
+                            style.link = style.link.saturating_sub(1);
+                            if style.link == 0 {
+                                style.link_dest = None;
+                            }
+                            break;
+                        }
+                        Event::Text(t) => push_span(&mut out, t, &style, false),
+                        Event::Code(c) => push_span(&mut out, c, &style, true),
+                        _ => {}
+                    }
+                    *idx += 1;
                 }
             }
             Event::Text(t) => push_span(&mut out, t, &style, false),
@@ -1520,7 +1670,10 @@ pub struct CodePillStyle {
 
 #[inline]
 fn inline_code_pill_colors(theme: StudioTheme) -> (Hsla, Hsla) {
-    (theme.code_inline_bg.into(), theme.code_inline_border.into())
+    let mut bg: Hsla = theme.code_inline_bg.into();
+    bg.a = if theme.variant.is_light() { 0.85 } else { 0.72 };
+    let border = Hsla::transparent_black();
+    (bg, border)
 }
 
 #[inline]
@@ -2489,6 +2642,11 @@ impl Element for SelectableText {
                 ) else {
                     continue;
                 };
+                let pill_border_w = if pill.border.a > 0.001 {
+                    border_w
+                } else {
+                    Edges::all(px(0.0))
+                };
                 if (f32::from(p_end.y) - f32::from(p_start.y)).abs() <= 1.0 {
                     let w = (p_end.x - p_start.x).max(px(0.0));
                     if w > px(0.5) {
@@ -2496,7 +2654,7 @@ impl Element for SelectableText {
                             Bounds::new(point(p_start.x, p_start.y + inset_y), size(w, pill_h)),
                             radii,
                             pill.bg,
-                            border_w,
+                            pill_border_w,
                             pill.border,
                             BorderStyle::Solid,
                         ));
@@ -2521,7 +2679,7 @@ impl Element for SelectableText {
                                 Bounds::new(point(seg_left, y + inset_y), size(w, pill_h)),
                                 radii,
                                 pill.bg,
-                                border_w,
+                                pill_border_w,
                                 pill.border,
                                 BorderStyle::Solid,
                             ));
@@ -2830,7 +2988,7 @@ fn render_inline_paragraph(
         } else if span.link {
             span.link_dest
                 .as_deref()
-                .filter(|d| looks_like_file_path(d))
+                .filter(|d| looks_like_link_file_path(d))
         } else {
             None
         };
@@ -2869,18 +3027,18 @@ fn render_inline_paragraph(
                 font: Font {
                     family: FONT_MONO.into(),
                     weight: if theme.variant.is_light() {
-                        FontWeight(500.0)
+                        FontWeight(450.0)
                     } else {
-                        FontWeight::MEDIUM
+                        FontWeight::NORMAL
                     },
                     style: FontStyle::Normal,
                     ..Default::default()
                 },
-                color: theme.pyrite.into(),
+                color: theme.ink_primary.into(),
                 background_color: None,
                 underline: Some(UnderlineStyle {
                     thickness: px(1.0),
-                    color: Some(theme.pyrite.alpha(0.55).into()),
+                    color: Some(theme.ink_muted.alpha(0.45).into()),
                     wavy: false,
                 }),
                 strikethrough: span.strikethrough.then_some(StrikethroughStyle {
@@ -4262,8 +4420,9 @@ pub fn render() -> bool { true }
                 .find(|r| r.font.family.as_ref() == FONT_MONO)
                 .expect("inline code must use FONT_MONO");
             assert_eq!(code_run.color, gpui::Hsla::from(t.code_inline_ink));
-            assert_eq!(pills[0].bg, gpui::Hsla::from(t.code_inline_bg));
-            assert_eq!(pills[0].border, gpui::Hsla::from(t.code_inline_border));
+            let (expected_pill_bg, expected_pill_border) = inline_code_pill_colors(t);
+            assert_eq!(pills[0].bg, expected_pill_bg);
+            assert_eq!(pills[0].border, expected_pill_border);
 
             // Sweep every single byte offset (including mid-UTF-8 continuation bytes!)
             // as stale fade boundaries and verify zero panic + exact byte coverage.
@@ -4420,8 +4579,9 @@ pub fn render() -> bool { true }
                 .find(|r| r.font.family.as_ref() == FONT_MONO)
                 .expect("inline code must use FONT_MONO");
             assert_eq!(code_run.color, gpui::Hsla::from(t.code_inline_ink));
-            assert_eq!(pills[0].bg, gpui::Hsla::from(t.code_inline_bg));
-            assert_eq!(pills[0].border, gpui::Hsla::from(t.code_inline_border));
+            let (expected_pill_bg, expected_pill_border) = inline_code_pill_colors(t);
+            assert_eq!(pills[0].bg, expected_pill_bg);
+            assert_eq!(pills[0].border, expected_pill_border);
 
             // Nested list item italic side-note steps down to `prose_muted`.
             let MdBlock::List {
@@ -4532,5 +4692,72 @@ pub fn render() -> bool { true }
             window.refresh();
             let _ = window.draw(cx);
         });
+    }
+
+    #[test]
+    fn local_path_normalization_and_extraction_support_spaces_images_and_filter_schemes() {
+        assert_eq!(
+            normalize_local_file_candidate(
+                "  <01_sample_project/Draft Edition/Quarterly Report 2027 - Notes.pdf>  "
+            ),
+            Some("01_sample_project/Draft Edition/Quarterly Report 2027 - Notes.pdf".to_string())
+        );
+        assert_eq!(
+            normalize_local_file_candidate("./out/Quarterly%20Report%202027.pdf:12:4"),
+            Some("out/Quarterly Report 2027.pdf".to_string())
+        );
+        assert_eq!(
+            normalize_local_file_candidate("https://example.com/a.pdf"),
+            None
+        );
+        assert_eq!(
+            normalize_local_file_candidate("http://example.com/a.png"),
+            None
+        );
+        assert_eq!(normalize_local_file_candidate("javascript:alert(1)"), None);
+        assert_eq!(
+            normalize_local_file_candidate("data:image/png;base64,AAAA"),
+            None
+        );
+
+        assert!(looks_like_link_file_path(
+            "01_sample_project/Draft Edition/Quarterly Report 2027 - Notes.pdf"
+        ));
+        assert!(!looks_like_link_file_path("https://example.com/file.pdf"));
+
+        let md = "\
+- [Quarterly Report 2027 – Notes](<01_sample_project/Draft Edition/Quarterly Report 2027 - Notes.pdf>)\n\
+- ![Preview chart](out/render%20v1.png)\n\
+- [Docs](https://example.com/docs.pdf)\n\
+- Updated `src/main.rs:42` and [again](<01_sample_project/Draft Edition/Quarterly Report 2027 - Notes.pdf>).\n";
+
+        let extracted = extract_referenced_local_paths(md);
+        assert_eq!(
+            extracted,
+            vec![
+                "01_sample_project/Draft Edition/Quarterly Report 2027 - Notes.pdf",
+                "out/render v1.png",
+                "src/main.rs",
+            ]
+        );
+
+        let parsed = parse_markdown("![Chart](out/chart.png)\n\n![](out/fallback.png)");
+        let first_para = match &parsed[0] {
+            MdBlock::Paragraph(spans) => spans,
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+        assert_eq!(first_para[0].text, "Chart");
+        assert!(first_para[0].link);
+        assert_eq!(first_para[0].link_dest.as_deref(), Some("out/chart.png"));
+        let second_para = match &parsed[1] {
+            MdBlock::Paragraph(spans) => spans,
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+        assert_eq!(second_para[0].text, "fallback.png");
+        assert!(second_para[0].link);
+        assert_eq!(
+            second_para[0].link_dest.as_deref(),
+            Some("out/fallback.png")
+        );
     }
 }

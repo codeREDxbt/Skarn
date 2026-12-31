@@ -50,6 +50,10 @@ pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 pub const TODOS_FILE: &str = "todos.json";
 /// The session metadata file.
 pub const STATE_FILE: &str = "state.json";
+/// Non-destructive tombstone file inside `.skarn/agent-sessions` recording
+/// deleted legacy session IDs so the read-only legacy fallback stays intact
+/// without resurrecting deleted threads on resync or restart.
+const DELETED_LEGACY_FILE: &str = ".deleted-legacy.json";
 /// The on-disk schema. A bump refuses to load older stores.
 pub const SESSION_SCHEMA: u32 = 1;
 
@@ -773,18 +777,74 @@ impl AgentSessionStore {
         Ok(self.root.join(session_id))
     }
 
+    /// Path to `<root>/.deleted-legacy.json` when this store has a legacy fallback.
+    fn deleted_legacy_path(&self) -> Option<PathBuf> {
+        self.legacy_root
+            .as_ref()
+            .map(|_| self.root.join(DELETED_LEGACY_FILE))
+    }
+
+    fn load_deleted_legacy(&self) -> HashSet<String> {
+        let Some(path) = self.deleted_legacy_path() else {
+            return HashSet::new();
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return HashSet::new();
+        };
+        serde_json::from_str::<Vec<String>>(&text)
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn save_deleted_legacy(&self, ids: &HashSet<String>) -> Result<(), SkarnError> {
+        let Some(path) = self.deleted_legacy_path() else {
+            return Ok(());
+        };
+        fs::create_dir_all(&self.root)?;
+        let mut sorted: Vec<&String> = ids.iter().collect();
+        sorted.sort();
+        let json = serde_json::to_string_pretty(&sorted)
+            .map_err(|error| SkarnError::Config(format!("deleted legacy tombstones: {error}")))?;
+        atomic_write(&path, json.as_bytes())
+    }
+
+    fn record_deleted_legacy(&self, session_id: &str) -> Result<(), SkarnError> {
+        let mut ids = self.load_deleted_legacy();
+        if ids.insert(session_id.to_owned()) {
+            self.save_deleted_legacy(&ids)?;
+        }
+        Ok(())
+    }
+
+    fn clear_deleted_legacy(&self, session_id: &str) -> Result<(), SkarnError> {
+        let Some(path) = self.deleted_legacy_path() else {
+            return Ok(());
+        };
+        if !path.is_file() {
+            return Ok(());
+        }
+        let mut ids = self.load_deleted_legacy();
+        if ids.remove(session_id) {
+            self.save_deleted_legacy(&ids)?;
+        }
+        Ok(())
+    }
+
     /// Resolve the session directory for reads: primary `.skarn/agent-sessions`
     /// wins, falling back non-destructively to legacy `.selora/agent-sessions` // skarn-v1-migration-compat
-    /// when the primary store has no `state.json` for `session_id`.
+    /// when the primary store has no `state.json` for `session_id` and the id
+    /// has not been tombstoned by [`Self::delete`].
     fn read_session_dir(&self, session_id: &str) -> Result<PathBuf, SkarnError> {
         let primary = self.session_dir(session_id)?;
         if primary.join(STATE_FILE).is_file() {
             return Ok(primary);
         }
         if let Some(legacy_root) = &self.legacy_root {
-            let legacy = legacy_root.join(session_id);
-            if legacy.join(STATE_FILE).is_file() {
-                return Ok(legacy);
+            if !self.load_deleted_legacy().contains(session_id) {
+                let legacy = legacy_root.join(session_id);
+                if legacy.join(STATE_FILE).is_file() {
+                    return Ok(legacy);
+                }
             }
         }
         Ok(primary)
@@ -842,15 +902,24 @@ impl AgentSessionStore {
             let file = File::create(&transcript)?;
             file.sync_all()?;
         }
+        self.clear_deleted_legacy(session_id)?;
         Ok(state)
     }
 
     /// Remove a session directory and its transcript. Missing directories are
-    /// a no-op so a stale tab can still close.
+    /// a no-op so a stale tab can still close. When `session_id` exists in the
+    /// read-only legacy fallback root, record a tombstone in `.skarn` so the
+    /// legacy files stay untouched while the session never resurrects on
+    /// resync or restart.
     pub fn delete(&self, session_id: &str) -> Result<(), SkarnError> {
         let dir = self.session_dir(session_id)?;
         if dir.exists() {
             fs::remove_dir_all(dir)?;
+        }
+        if let Some(legacy_root) = &self.legacy_root {
+            if legacy_root.join(session_id).join(STATE_FILE).is_file() {
+                self.record_deleted_legacy(session_id)?;
+            }
         }
         Ok(())
     }
@@ -1061,11 +1130,12 @@ impl AgentSessionStore {
     pub fn list(&self) -> Result<Vec<AgentSessionSummary>, SkarnError> {
         let mut summaries = Vec::new();
         let mut seen = HashSet::new();
-        let mut roots = vec![self.root.as_path()];
+        let tombstones = self.load_deleted_legacy();
+        let mut roots = vec![(self.root.as_path(), false)];
         if let Some(legacy_root) = &self.legacy_root {
-            roots.push(legacy_root.as_path());
+            roots.push((legacy_root.as_path(), true));
         }
-        for dir in roots {
+        for (dir, is_legacy) in roots {
             if !dir.is_dir() {
                 continue;
             }
@@ -1080,6 +1150,9 @@ impl AgentSessionStore {
                 let Some(session_id) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
+                if is_legacy && tombstones.contains(&session_id) {
+                    continue;
+                }
                 if !seen.insert(session_id.clone()) {
                     continue;
                 }
@@ -2885,10 +2958,37 @@ mod tests {
             .expect("shared summary");
         assert_eq!(shared.title, "New Primary Title");
 
-        // Delete is scoped strictly to `.skarn` and never deletes legacy files.
-        store.delete("sess-legacy").expect("delete no-op");
+        // Delete never destroys legacy files on disk, yet tombstones deleted
+        // legacy & shadowed sessions so they stay deleted across resync/restart.
+        store.delete("sess-legacy").expect("delete legacy");
         assert!(legacy_dir.join(STATE_FILE).is_file());
         assert!(legacy_shadow_dir.join(STATE_FILE).is_file());
+        assert!(!store.exists("sess-legacy"));
+        assert!(store.load("sess-legacy").expect("load legacy").is_none());
+
+        let reloaded = AgentSessionStore::new(&root);
+        let reloaded_ids: Vec<String> = reloaded
+            .list()
+            .expect("list reloaded")
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert!(!reloaded_ids.iter().any(|id| id == "sess-legacy"));
+        assert!(reloaded_ids.iter().any(|id| id == "sess-fresh"));
+        assert!(reloaded_ids.iter().any(|id| id == "sess-shared"));
+
+        // Deleting a shadowed session removes `.skarn` AND suppresses the legacy shadow.
+        reloaded.delete("sess-shared").expect("delete shared");
+        assert!(!root.join(".skarn/agent-sessions/sess-shared").exists());
+        assert!(legacy_shadow_dir.join(STATE_FILE).is_file());
+        assert!(!reloaded.exists("sess-shared"));
+        let after_shared: Vec<String> = AgentSessionStore::new(&root)
+            .list()
+            .expect("list after shared delete")
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert!(!after_shared.iter().any(|id| id == "sess-shared"));
 
         let _ = fs::remove_dir_all(&root);
     }

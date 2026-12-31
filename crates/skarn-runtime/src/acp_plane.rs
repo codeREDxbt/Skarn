@@ -1307,7 +1307,8 @@ impl ExecutionPlane for AcpPlane {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(conn.close_gracefully());
             } else {
-                crate::async_rt::block_on(conn.close_gracefully());
+                // Never block the GPUI UI thread on subprocess teardown.
+                drop(crate::async_rt::spawn(conn.close_gracefully()));
             }
         }
     }
@@ -1928,9 +1929,10 @@ async fn wait_acp_response(
 }
 
 async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSessionConn>) {
-    let message_id = MessageId::new(format!("msg-{}", Uuid::new_v4())).expect("uuid msg id");
+    let mut message_id = MessageId::new(format!("msg-{}", Uuid::new_v4())).expect("uuid msg id");
     let mut seq: u64 = 0;
     let mut streamed_text = String::new();
+    let mut last_non_empty_segment: Option<(MessageId, String)> = None;
     let mut started_tools: BTreeSet<String> = BTreeSet::new();
     let mut num_tools: u32 = 0;
     let mut approved: u32 = 0;
@@ -2413,6 +2415,22 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
                                         }
                                         AcpUpdateEvent::ToolCall { call_id, subagent_id, tool_name, args_json } => {
                                             if started_tools.insert(call_id.clone()) {
+                                                // Rotate message_id when a tool call arrives after
+                                                // visible prose so mid-turn progress updates stay
+                                                // inside the work drawer as InterimNarration rather
+                                                // than concatenating into the final summary.
+                                                if !streamed_text.trim().is_empty() {
+                                                    last_non_empty_segment = Some((
+                                                        message_id.clone(),
+                                                        std::mem::take(&mut streamed_text),
+                                                    ));
+                                                    message_id = MessageId::new(format!(
+                                                        "msg-{}",
+                                                        Uuid::new_v4()
+                                                    ))
+                                                    .expect("uuid msg id");
+                                                    seq = 0;
+                                                }
                                                 num_tools = num_tools.saturating_add(1);
                                                 if let Some(worker_id) = subagent_id.as_deref() {
                                                     swarm_tracker.on_tool_call(
@@ -2451,7 +2469,10 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
                                             }
                                         }
                                         AcpUpdateEvent::ToolCallUpdate { call_id, subagent_id, status, summary } => {
-                                            let is_terminal = matches!(status.as_str(), "completed" | "failed" | "error");
+                                            let is_terminal = matches!(
+                                                status.as_str(),
+                                                "completed" | "failed" | "error" | "cancelled" | "canceled"
+                                            );
                                             if let Some(worker_id) = subagent_id.as_deref() {
                                                 swarm_tracker.on_tool_call_update(
                                                     &ctx.log,
@@ -2469,7 +2490,10 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
                                                         turn_id: ctx.turn_id.clone(),
                                                         call_id,
                                                         result_summary: sanitize_diagnostic_text(&summary),
-                                                        is_err: matches!(status.as_str(), "failed" | "error"),
+                                                        is_err: matches!(
+                                                            status.as_str(),
+                                                            "failed" | "error" | "cancelled" | "canceled"
+                                                        ),
                                                         policy_blocked: false,
                                                     }),
                                                     Some(ctx.request_id.clone()),
@@ -2539,7 +2563,7 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
     };
 
     let assistant_message = if streamed_text.trim().is_empty() {
-        None
+        last_non_empty_segment.map(|(mid, text)| (mid, text, None))
     } else {
         Some((message_id, streamed_text, None))
     };

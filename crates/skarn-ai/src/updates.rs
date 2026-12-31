@@ -77,6 +77,8 @@ pub struct ReleaseInfo {
     pub linux_tarball: Option<ReleaseAsset>,
     /// The Linux x86_64 Debian package (`skarn_<ver>_amd64.deb`).
     pub linux_deb: Option<ReleaseAsset>,
+    /// Optional release notes markdown body from the GitHub Releases API.
+    pub body: Option<String>,
 }
 
 /// One file attached to a GitHub release.
@@ -92,6 +94,8 @@ pub struct ReleaseAsset {
 struct ReleaseJson {
     tag_name: String,
     html_url: String,
+    #[serde(default)]
+    body: Option<String>,
     #[serde(default)]
     assets: Vec<AssetJson>,
 }
@@ -190,6 +194,7 @@ pub async fn check_latest_release_at(url: &str, current: &str) -> Result<Release
         checksums_signature: asset("SHA256SUMS.txt.minisig"),
         linux_tarball: asset(&linux_tar_name),
         linux_deb: asset(&linux_deb_name),
+        body: release.body,
     })
 }
 

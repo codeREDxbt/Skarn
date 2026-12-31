@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use gpui::{
     actions, div, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context,
-    CursorStyle, Entity, FocusHandle, Focusable, FontWeight, Image as GpuiImage, KeyBinding,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Point, Render,
-    ScrollDelta, ScrollEvent, Task, Window, WindowBounds, WindowControlArea, WindowOptions,
+    CursorStyle, Entity, FocusHandle, Focusable, FontWeight, Image as GpuiImage, ImageSource,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Point,
+    Render, RenderImage, ScrollDelta, ScrollEvent, Task, Window, WindowBounds, WindowControlArea,
+    WindowOptions,
 };
 
 use crate::image_attachments::{format_byte_size, gpui_format_for_mime};
@@ -47,9 +48,21 @@ pub struct PreviewImageData {
     pub byte_size: usize,
     pub encoded_bytes: Vec<u8>,
     pub render_image: Arc<GpuiImage>,
+    /// Pre-decoded, downscaled BGRA `RenderImage` for disk-backed previews so GPUI
+    /// never caches a full-resolution bitmap in its global asset cache.
+    pub decoded_image: Option<Arc<RenderImage>>,
+    /// Backing file path used to load bytes lazily on Copy Image without keeping raw bytes in RAM.
+    pub source_path: Option<std::path::PathBuf>,
 }
 
 impl PreviewImageData {
+    pub fn image_source(&self) -> ImageSource {
+        match &self.decoded_image {
+            Some(decoded) => ImageSource::Render(Arc::clone(decoded)),
+            None => ImageSource::Image(Arc::clone(&self.render_image)),
+        }
+    }
+
     pub fn dimensions_label(&self) -> String {
         format!("{} × {}", self.width, self.height)
     }
@@ -67,6 +80,16 @@ impl PreviewImageData {
         GpuiImage {
             format: gpui_format_for_mime(&self.mime_type),
             bytes: self.encoded_bytes.clone(),
+            id: self.id.bytes().fold(0u64, |acc, b| {
+                acc.wrapping_mul(1099511628211).wrapping_add(u64::from(b))
+            }),
+        }
+    }
+
+    pub fn to_clipboard_image_with_bytes(&self, bytes: Vec<u8>) -> GpuiImage {
+        GpuiImage {
+            format: gpui_format_for_mime(&self.mime_type),
+            bytes,
             id: self.id.bytes().fold(0u64, |acc, b| {
                 acc.wrapping_mul(1099511628211).wrapping_add(u64::from(b))
             }),
@@ -151,7 +174,22 @@ impl ImagePreviewWindow {
     }
 
     fn copy_image(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_image(&self.data.to_clipboard_image()));
+        let clip_img = if !self.data.encoded_bytes.is_empty() {
+            Some(self.data.to_clipboard_image())
+        } else if let Some(path) = &self.data.source_path {
+            std::fs::read(path)
+                .ok()
+                .filter(|b| {
+                    !b.is_empty() && b.len() as u64 <= crate::image_attachments::MAX_DISK_READ_BYTES
+                })
+                .map(|bytes| self.data.to_clipboard_image_with_bytes(bytes))
+        } else {
+            None
+        };
+        let Some(clip_img) = clip_img else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_image(&clip_img));
         self.copied = true;
         cx.notify();
         self._copy_reset_task = cx.spawn(async move |this, cx| {
@@ -466,14 +504,14 @@ impl Render for ImagePreviewWindow {
                             .left(px(self.pan.x))
                             .top(px(self.pan.y))
                             .child(
-                                img(self.data.render_image.clone())
+                                img(self.data.image_source())
                                     .w(px(w))
                                     .h(px(h))
                                     .object_fit(ObjectFit::Contain),
                             )
                             .into_any_element()
                     } else {
-                        img(self.data.render_image.clone())
+                        img(self.data.image_source())
                             .size_full()
                             .object_fit(ObjectFit::Contain)
                             .into_any_element()
@@ -549,9 +587,13 @@ pub fn open_image_preview_window(
     let options = preview_window_options(&data, cx);
     let task = cx.open_window(options, move |window, cx| {
         crate::apply_window_icon(window);
+        let decoded_on_close = data.decoded_image.clone();
         let root = cx.new(|cx| ImagePreviewWindow::new(data, bridge.clone(), cx));
         let win_handle = window.window_handle();
         cx.observe_release(&root, move |_, cx| {
+            if let Some(ri) = &decoded_on_close {
+                cx.drop_image(Arc::clone(ri), None);
+            }
             crate::remove_preview_window_handle(win_handle, cx);
         })
         .detach();

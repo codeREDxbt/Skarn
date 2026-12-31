@@ -31,7 +31,7 @@ use crate::ui::{
     ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioKeycap, StudioModal,
     StudioTextInput, StudioToggleRow, BRAND_MD, ICON_MD, ICON_SM, ICON_XS,
 };
-use crate::updates::{UpdateStatus, CURRENT_VERSION, REPOSITORY_URL};
+use crate::updates::{current_version_highlights, UpdateStatus, CURRENT_VERSION, REPOSITORY_URL};
 
 pub(crate) const UPDATES_CHECKING_DETAIL: &str =
     "Checking GitHub Releases for a newer version of Skarn.";
@@ -270,6 +270,7 @@ pub struct SettingsModalView {
     model_filter_query: String,
     selected_preset: Option<&'static str>,
     reveal_key: bool,
+    highlights_expanded: bool,
     content_scroll: gpui::ScrollHandle,
     last_observer_key: u64,
     last_theme_variant: ThemeVariant,
@@ -473,6 +474,7 @@ impl SettingsModalView {
             model_filter_query: String::new(),
             selected_preset: None,
             reveal_key: false,
+            highlights_expanded: false,
             content_scroll: gpui::ScrollHandle::new(),
             last_observer_key: initial_observer_key,
             last_theme_variant: initial_theme_variant,
@@ -4651,6 +4653,60 @@ impl SettingsModalView {
         section
     }
 
+    fn render_release_notes_box(
+        id: &'static str,
+        notes: &str,
+        max_h_px: f32,
+        t: StudioTheme,
+    ) -> gpui::AnyElement {
+        div()
+            .id(id)
+            .w_full()
+            .min_w_0()
+            .max_h(px(max_h_px))
+            .overflow_y_scroll()
+            .px(px(SPACE_3))
+            .py(px(SPACE_2))
+            .rounded(px(RADIUS_SM))
+            .bg(t.well)
+            .border_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_1))
+            .children(notes.lines().map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return div().h(px(SPACE_1)).flex_shrink_0().into_any_element();
+                }
+                let is_bullet = trimmed.starts_with("• ");
+                let is_heading = !is_bullet
+                    && matches!(
+                        trimmed,
+                        "Added" | "Fixed" | "Changed" | "Removed" | "Security"
+                    );
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .when(is_bullet, |el| el.pl(px(SPACE_2)))
+                    .text_size(px(if is_heading { TYPE_BADGE } else { TYPE_META }))
+                    .font_weight(if is_heading {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_heading {
+                        t.ink_bright
+                    } else {
+                        t.ink_secondary
+                    })
+                    .child(trimmed.to_string())
+                    .into_any_element()
+            }))
+            .into_any_element()
+    }
+
     fn render_updates_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let (local_only, auto_check, status) = self.bridge.read_with(cx, |b, _| {
             (
@@ -4765,6 +4821,17 @@ impl SettingsModalView {
             UpdateStatus::Downloading { downloaded, total } => Some((*downloaded, *total)),
             _ => None,
         };
+        let available_release_notes = match &status {
+            UpdateStatus::UpdateAvailable(info) => Some((
+                info.latest_tag.clone(),
+                info.release_notes.clone().unwrap_or_else(|| {
+                    "No release notes provided for this release. Open GitHub Releases for details."
+                        .to_string()
+                }),
+            )),
+            _ => None,
+        };
+        let current_highlights = self.highlights_expanded.then(current_version_highlights);
 
         let version_card = div()
             .relative()
@@ -5070,8 +5137,94 @@ impl SettingsModalView {
                         })),
                 )
             })
+            .when_some(available_release_notes, |col, (tag, notes)| {
+                col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_2))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(TYPE_BADGE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink_muted)
+                                .child(format!("WHAT'S NEW IN {tag}")),
+                        )
+                        .child(Self::render_release_notes_box(
+                            "settings-update-whats-new",
+                            &notes,
+                            180.0,
+                            t,
+                        )),
+                )
+            })
             // Automatic startup check toggle
             .child(auto_update_card)
+            // Collapsible current-version highlights
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .id("settings-current-highlights-toggle")
+                            .w_full()
+                            .min_w_0()
+                            .px(px(SPACE_3))
+                            .py(px(SPACE_2))
+                            .rounded(px(RADIUS_SM))
+                            .bg(t.surface)
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_2))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.highlights_expanded = !this.highlights_expanded;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(TYPE_META))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.ink_primary)
+                                    .child(format!(
+                                        "Current version (v{CURRENT_VERSION}) highlights"
+                                    )),
+                            )
+                            .child(icon(
+                                if self.highlights_expanded {
+                                    StudioIcon::ChevronDown
+                                } else {
+                                    StudioIcon::ChevronRight
+                                },
+                                ICON_SM,
+                                t.ink_muted,
+                            )),
+                    )
+                    .when_some(current_highlights, |sec, notes| {
+                        sec.child(Self::render_release_notes_box(
+                            "settings-current-highlights-body",
+                            &notes,
+                            200.0,
+                            t,
+                        ))
+                    }),
+            )
             // Coding Plane CLIs (PR #35 updater controls)
             .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(t.grid_minor))
             .child(self.render_cli_updates_section(t, local_only, cx))
@@ -5349,6 +5502,7 @@ mod tests {
                     download_url: "https://example.invalid/SHA256SUMS.txt.minisig".into(),
                     size: 256,
                 }),
+                release_notes: Some("• Faster thumbnails\n• Release notes in Settings".into()),
             });
             cx.notify();
         });
@@ -5623,6 +5777,7 @@ mod tests {
                     download_url: "https://example.invalid/SHA256SUMS.txt.minisig".into(),
                     size: 256,
                 }),
+                release_notes: Some("• Faster thumbnails\n• Release notes in Settings".into()),
             });
             cx.notify();
         });
