@@ -31,6 +31,9 @@ pub const FADE_MIN_ALPHA: f32 = 0.0;
 /// Maximum retained recently-revealed spans in the active tail ring buffer
 /// (deep enough for ~15–25+ trailing words to form one seamless gradient).
 pub const MAX_FADE_SPANS: usize = 64;
+/// Maximum duration (seconds) for the capped finish-drain glide when a turn completes
+/// with unrevealed buffered text (prevents a full-page single-frame pop-in).
+pub const FINISH_DRAIN_MAX_SECS: f32 = 0.350;
 /// Maximum inline Markdown marker lookback (chars) before flushing a stray unclosed token.
 const MAX_EDGE_HOLD_CHARS: usize = 96;
 
@@ -327,6 +330,7 @@ pub struct StreamPacer {
     fade_spans: VecDeque<FadeSpan>,
     rendered_fade_spans: VecDeque<FadeSpan>,
     preserve_markdown_edges: bool,
+    finish_drain_min_cps: Option<f32>,
 }
 
 impl Default for StreamPacer {
@@ -347,6 +351,7 @@ impl StreamPacer {
             fade_spans: VecDeque::with_capacity(MAX_FADE_SPANS),
             rendered_fade_spans: VecDeque::with_capacity(MAX_FADE_SPANS),
             preserve_markdown_edges: true,
+            finish_drain_min_cps: None,
         }
     }
 
@@ -387,8 +392,33 @@ impl StreamPacer {
         self.revealed_byte_len = byte_len;
         self.pending_char_frac = 0.0;
         self.smoothed_cps = BASE_CPS;
+        self.finish_drain_min_cps = None;
         self.fade_spans.clear();
         self.rendered_fade_spans.clear();
+    }
+
+    /// Begin a capped finish-drain glide so remaining buffered characters reveal smoothly
+    /// within `max_secs` (typically [`FINISH_DRAIN_MAX_SECS`]) instead of snapping in one frame.
+    /// Returns `true` when unrevealed text remains and the drain was started.
+    pub fn start_finish_drain(&mut self, full_text: &str, max_secs: f32) -> bool {
+        self.target_byte_len = full_text.len();
+        let rev = floor_char_boundary(full_text, self.revealed_byte_len);
+        self.revealed_byte_len = rev;
+        let backlog_chars = full_text[rev..].chars().count();
+        if backlog_chars == 0 || !max_secs.is_finite() || max_secs <= 0.0 {
+            self.finish_drain_min_cps = None;
+            return !self.is_settled();
+        }
+        let min_cps = (backlog_chars as f32 / max_secs).max(MIN_CPS);
+        self.finish_drain_min_cps = Some(min_cps);
+        self.smoothed_cps = self.smoothed_cps.max(min_cps);
+        true
+    }
+
+    /// Returns `true` while executing a post-turn finish-drain glide.
+    #[inline]
+    pub fn is_finish_draining(&self) -> bool {
+        self.finish_drain_min_cps.is_some()
     }
 
     /// Synchronize against the latest received text for the active block.
@@ -424,16 +454,29 @@ impl StreamPacer {
         self.revealed_byte_len = prev_rev;
 
         if prev_rev < full_text.len() {
-            let target_cps = self.current_cps(full_text);
-            let ema_alpha = (1.0 - (-dt / CPS_EMA_TAU_SECS).exp()).clamp(0.0, 1.0);
-            self.smoothed_cps = (self.smoothed_cps + (target_cps - self.smoothed_cps) * ema_alpha)
-                .clamp(MIN_CPS, MAX_CPS);
-            self.pending_char_frac += self.smoothed_cps * dt;
+            let effective_cps = if let Some(min_cps) = self.finish_drain_min_cps {
+                // During post-turn finish drain, bypass MAX_CPS clamp so huge pages still
+                // finish smoothly inside FINISH_DRAIN_MAX_SECS.
+                let target = self.current_cps(full_text).max(min_cps);
+                self.smoothed_cps = self.smoothed_cps.max(target);
+                self.smoothed_cps
+            } else {
+                let target_cps = self.current_cps(full_text);
+                let ema_alpha = (1.0 - (-dt / CPS_EMA_TAU_SECS).exp()).clamp(0.0, 1.0);
+                self.smoothed_cps = (self.smoothed_cps
+                    + (target_cps - self.smoothed_cps) * ema_alpha)
+                    .clamp(MIN_CPS, MAX_CPS);
+                self.smoothed_cps
+            };
+            self.pending_char_frac += effective_cps * dt;
             let whole_chars = self.pending_char_frac.floor() as usize;
             if whole_chars > 0 {
                 let desired = advance_chars(full_text, prev_rev, whole_chars);
                 let word_candidate = word_boundary_commit_edge(full_text, prev_rev, desired);
-                let next_rev = if self.preserve_markdown_edges
+                let next_rev = if self.finish_drain_min_cps.is_some() {
+                    // Ensure drain completes deterministically without markdown edge stalling.
+                    desired.max(word_candidate)
+                } else if self.preserve_markdown_edges
                     && word_candidate > prev_rev
                     && word_candidate < full_text.len()
                 {
@@ -459,9 +502,13 @@ impl StreamPacer {
                     }
                 }
             }
+            if self.revealed_byte_len >= full_text.len() {
+                self.finish_drain_min_cps = None;
+            }
         } else {
             self.pending_char_frac = 0.0;
             self.smoothed_cps = BASE_CPS;
+            self.finish_drain_min_cps = None;
         }
 
         !self.is_settled()
@@ -489,6 +536,7 @@ impl StreamPacer {
     ) {
         self.pending_char_frac = 0.0;
         self.smoothed_cps = BASE_CPS;
+        self.finish_drain_min_cps = None;
         self.last_rendered_len = 0;
         self.fade_spans.clear();
         self.rendered_fade_spans.clear();
@@ -770,5 +818,37 @@ mod tests {
             }
         }
         assert!(settled && burst.is_settled() && burst.active_fade_alphas().is_empty());
+    }
+
+    #[test]
+    fn finish_drain_glides_large_burst_within_cap_and_settles_idle() {
+        let mut pacer = StreamPacer::new_markdown();
+        let big = (0..300)
+            .map(|i| format!("token{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        pacer.sync_target(&big, true, false);
+        assert_eq!(pacer.revealed_byte_len(), 0);
+        assert!(pacer.start_finish_drain(&big, FINISH_DRAIN_MAX_SECS));
+        assert!(pacer.is_finish_draining());
+
+        // First frame reveals a smooth slice, not the entire buffer instantaneously.
+        let still_active = pacer.step_dt(&big, 1.0 / 60.0);
+        assert!(still_active);
+        let after_one = pacer.revealed_byte_len();
+        assert!(after_one > 0 && after_one < big.len());
+
+        // Finishes revealing and settles all fades cleanly within FINISH_DRAIN_MAX_SECS + FADE_DURATION_SECS.
+        let max_steps =
+            ((FINISH_DRAIN_MAX_SECS + FADE_DURATION_SECS) / (1.0 / 60.0)).ceil() as usize + 8;
+        let mut settled = false;
+        for _ in 0..max_steps {
+            if !pacer.step_dt(&big, 1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled && pacer.is_settled() && !pacer.is_finish_draining());
+        assert_eq!(pacer.revealed_byte_len(), big.len());
     }
 }

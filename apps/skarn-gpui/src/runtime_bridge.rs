@@ -357,6 +357,7 @@ fn make_single_line_preview(
     text: &str,
     reply_to: Option<&ComposerReplyTarget>,
     image_count: usize,
+    file_count: usize,
     snippet_count: usize,
 ) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -368,6 +369,13 @@ fn make_single_line_preview(
             "1 image attachment".to_string()
         } else {
             format!("{image_count} image attachments")
+        };
+    }
+    if file_count > 0 {
+        return if file_count == 1 {
+            "1 file attachment".to_string()
+        } else {
+            format!("{file_count} file attachments")
         };
     }
     if snippet_count > 0 {
@@ -393,6 +401,7 @@ pub struct SteeringNote {
     pub wire_text: String,
     pub reply_to: Option<ComposerReplyTarget>,
     pub images: Vec<crate::image_attachments::PendingImageAttachment>,
+    pub files: Vec<crate::file_attachments::PendingFileAttachment>,
     pub snippets: Vec<QueuedTextSnippet>,
 }
 
@@ -409,6 +418,7 @@ pub struct QueuedPrompt {
     pub text: String,
     pub reply_to: Option<ComposerReplyTarget>,
     pub images: Vec<crate::image_attachments::PendingImageAttachment>,
+    pub files: Vec<crate::file_attachments::PendingFileAttachment>,
     pub snippets: Vec<QueuedTextSnippet>,
 }
 
@@ -422,6 +432,7 @@ impl QueuedPrompt {
             &self.text,
             self.reply_to.as_ref(),
             self.images.len(),
+            self.files.len(),
             self.snippets.len(),
         )
     }
@@ -433,6 +444,7 @@ pub struct ComposerDraftRestore {
     pub text: String,
     pub reply_to: Option<ComposerReplyTarget>,
     pub images: Vec<crate::image_attachments::PendingImageAttachment>,
+    pub files: Vec<crate::file_attachments::PendingFileAttachment>,
     pub snippets: Vec<QueuedTextSnippet>,
 }
 
@@ -3888,7 +3900,16 @@ impl RuntimeBridge {
                         }
                         if this
                             .update(cx, |bridge, cx| {
+                                let started = std::time::Instant::now();
+                                let batch_len = batch.len();
                                 let should_notify = bridge.apply_runtime_events(batch, cx);
+                                let elapsed_ms = started.elapsed().as_millis();
+                                if elapsed_ms >= 1_500 {
+                                    skarn_runtime::crash_log::record_stall(
+                                        &format!("apply_runtime_events(batch={batch_len})"),
+                                        elapsed_ms,
+                                    );
+                                }
                                 if should_notify {
                                     crate::perf::record_bridge_notify(
                                         crate::perf::NotifyTrigger::Events,
@@ -6152,6 +6173,13 @@ impl RuntimeBridge {
         self.theme_variant.hash(&mut h);
         self.file_preview_revision.hash(&mut h);
         self.file_tree_revision.hash(&mut h);
+        self.inspector_open.hash(&mut h);
+        self.inspector_overview_mode.hash(&mut h);
+        (self.inspector_tab as u8).hash(&mut h);
+        self.settings_open.hash(&mut h);
+        self.command_palette_open.hash(&mut h);
+        self.quick_open_visible.hash(&mut h);
+        self.overview_popover_open.hash(&mut h);
         self.file_preview
             .as_ref()
             .map(|fp| (&fp.rel_path, fp.mode as u8, fp.staged))
@@ -8443,6 +8471,7 @@ impl RuntimeBridge {
         cx: &mut Context<Self>,
     ) {
         let prev_root = self.active_effective_workspace_root().map(str::to_owned);
+        let was_active = self.active_session_id.as_ref() == Some(&session_id);
         let env = self.envelope(
             FrontendCommand::DeleteSession {
                 session_id: session_id.clone(),
@@ -8455,17 +8484,27 @@ impl RuntimeBridge {
         let ok = res.is_ok();
         self.record_result(res);
         if ok {
+            self.projection.remove_session(&session_id);
             self.unread_sessions.remove(&session_id);
+            self.active_turn_anchor.remove(&session_id);
+            self.pending_turn_start_ms.remove(&session_id);
+            self.user_cancelled_sessions.remove(&session_id);
+            if was_active {
+                self.last_stream_message_id = None;
+                self.clear_reply_state();
+            }
         }
         self.resync_from_runtime();
-        // Ensure safe fallback if active session was deleted
-        if ok && self.active_session_id.as_ref() == Some(&session_id) {
-            self.active_session_id = self
-                .snapshot
-                .sessions
-                .iter()
-                .find(|s| s.session_id != session_id)
-                .map(|s| s.session_id.clone());
+        // Ensure safe fallback if active session was deleted (never leave a dangling id).
+        if ok && (was_active || self.active_session_id.as_ref() == Some(&session_id)) {
+            if self.active_session_id.as_ref() == Some(&session_id) {
+                self.active_session_id = self
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id != session_id)
+                    .map(|s| s.session_id.clone());
+            }
             self.last_stream_message_id = None;
             self.clear_reply_state();
         }
@@ -8802,24 +8841,25 @@ impl RuntimeBridge {
     /// Queue a mid-flight steering note for the active session while a turn is running.
     /// Returns `false` honestly when the runtime rejects the note (never fabricates a fake chip).
     pub fn queue_steering_note(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        self.queue_steering_note_inner(text, None, Vec::new(), Vec::new(), cx)
+        self.queue_steering_note_inner(text, None, Vec::new(), Vec::new(), Vec::new(), cx)
             .is_ok()
     }
 
-    /// Queue a live mid-flight steering note preserving `reply_to`, images, and snippets.
+    /// Queue a live mid-flight steering note preserving `reply_to`, images, files, and snippets.
     /// Returns `Err(reason)` if live steering is unavailable or rejected by the runtime.
     pub fn steer_turn_with_context(
         &mut self,
         text: String,
         reply_to: Option<ComposerReplyTarget>,
         images: Vec<crate::image_attachments::PendingImageAttachment>,
+        files: Vec<crate::file_attachments::PendingFileAttachment>,
         snippets: Vec<QueuedTextSnippet>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if !self.can_steer_active_turn() {
             return Err("Live steering is unavailable for the current turn state.".to_string());
         }
-        self.queue_steering_note_inner(text, reply_to, images, snippets, cx)
+        self.queue_steering_note_inner(text, reply_to, images, files, snippets, cx)
     }
 
     fn queue_steering_note_inner(
@@ -8827,12 +8867,13 @@ impl RuntimeBridge {
         text: String,
         reply_to: Option<ComposerReplyTarget>,
         images: Vec<crate::image_attachments::PendingImageAttachment>,
+        files: Vec<crate::file_attachments::PendingFileAttachment>,
         snippets: Vec<QueuedTextSnippet>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let wire_text = format_prompt_with_reply_and_snippets(&text, reply_to.as_ref(), &snippets);
         let trimmed_wire = wire_text.trim();
-        if trimmed_wire.is_empty() && images.is_empty() {
+        if trimmed_wire.is_empty() && images.is_empty() && files.is_empty() {
             return Err("Steering note cannot be empty.".to_string());
         }
         let Some(sid) = self.active_session_id.clone() else {
@@ -8844,8 +8885,13 @@ impl RuntimeBridge {
         else {
             return Err("Active session could not accept a steering note.".to_string());
         };
-        let display_text =
-            make_single_line_preview(&text, reply_to.as_ref(), images.len(), snippets.len());
+        let display_text = make_single_line_preview(
+            &text,
+            reply_to.as_ref(),
+            images.len(),
+            files.len(),
+            snippets.len(),
+        );
         self.steering_notes
             .entry(sid)
             .or_default()
@@ -8856,6 +8902,7 @@ impl RuntimeBridge {
                 wire_text: runtime_note.text,
                 reply_to,
                 images,
+                files,
                 snippets,
             });
         cx.notify();
@@ -8864,16 +8911,22 @@ impl RuntimeBridge {
 
     /// Append a composed prompt to the session's FIFO Follow-Up Queue.
     /// Always succeeds while a turn is running (streaming, tool call, approval-paused, or external plane).
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_prompt(
         &mut self,
         session_id: SessionId,
         text: String,
         reply_to: Option<ComposerReplyTarget>,
         images: Vec<crate::image_attachments::PendingImageAttachment>,
+        files: Vec<crate::file_attachments::PendingFileAttachment>,
         snippets: Vec<QueuedTextSnippet>,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        if text.trim().is_empty() && images.is_empty() && snippets.is_empty() && reply_to.is_none()
+        if text.trim().is_empty()
+            && images.is_empty()
+            && files.is_empty()
+            && snippets.is_empty()
+            && reply_to.is_none()
         {
             return None;
         }
@@ -8886,6 +8939,7 @@ impl RuntimeBridge {
                 text,
                 reply_to,
                 images,
+                files,
                 snippets,
             });
         cx.notify();
@@ -8946,6 +9000,7 @@ impl RuntimeBridge {
                 text: item.text.clone(),
                 reply_to: item.reply_to.clone(),
                 images: item.images.clone(),
+                files: item.files.clone(),
                 snippets: item.snippets.clone(),
             });
             self.pending_composer_focus = true;
@@ -8975,6 +9030,7 @@ impl RuntimeBridge {
             item.text.clone(),
             item.reply_to.clone(),
             item.images.clone(),
+            item.files.clone(),
             item.snippets.clone(),
             cx,
         ) {
@@ -9058,6 +9114,7 @@ impl RuntimeBridge {
                     text: local.raw_text.clone(),
                     reply_to: local.reply_to.clone(),
                     images: local.images.clone(),
+                    files: local.files.clone(),
                     snippets: local.snippets.clone(),
                 });
             } else {
@@ -9066,6 +9123,7 @@ impl RuntimeBridge {
                     text: rt_note.text,
                     reply_to: None,
                     images: Vec::new(),
+                    files: Vec::new(),
                     snippets: Vec::new(),
                 });
             }
@@ -9119,11 +9177,12 @@ impl RuntimeBridge {
             item.reply_to.as_ref(),
             &item.snippets,
         );
-        let attachments = item
+        let mut attachments = item
             .images
             .iter()
             .map(|img| img.to_attachment_dto())
             .collect::<Vec<_>>();
+        attachments.extend(item.files.iter().map(|f| f.to_attachment_dto()));
         match self.send_prompt_to_session_checked(session_id.clone(), formatted, attachments, cx) {
             Ok(()) => true,
             Err(err) => {
@@ -9241,7 +9300,10 @@ impl RuntimeBridge {
         let has_images = attachments
             .iter()
             .any(|a| a.kind == skarn_protocol::AttachmentKindDto::Image);
-        if trimmed.is_empty() && !has_images {
+        let has_files = attachments
+            .iter()
+            .any(|a| a.kind == skarn_protocol::AttachmentKindDto::File);
+        if trimmed.is_empty() && !has_images && !has_files {
             return Err("Message cannot be empty.".to_string());
         }
         if has_images && !self.active_model_supports_vision() {
@@ -13831,5 +13893,81 @@ mod tests {
                 .is_some_and(|bg| before.rfind("this.update(").is_none_or(|upd| bg > upd)),
             "install_verified_update must execute on background_executor(), not inside this.update()"
         );
+    }
+
+    #[gpui::test]
+    async fn delete_session_removes_inactive_and_active_without_resurrection_on_resync(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bridge = cx.update(|cx| cx.new(|cx| RuntimeBridge::with_runtime(rt, false, cx)));
+
+        let (sid_a, sid_b) = cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                b.new_session(cx);
+                let a = b.active_session_id.clone().expect("sid_a");
+                b.new_session(cx);
+                let b_id = b.active_session_id.clone().expect("sid_b");
+                b.last_stream_message_id = Some("msg-stale".into());
+                (a, b_id)
+            })
+        });
+        assert_ne!(sid_a, sid_b);
+
+        // 1. Delete inactive session (sid_a) -> active session (sid_b) remains selected.
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| b.delete_session(sid_a.clone(), cx));
+        });
+        cx.read(|cx| {
+            let b = bridge.read(cx);
+            assert_eq!(b.active_session_id.as_ref(), Some(&sid_b));
+            assert!(b.snapshot.sessions.iter().all(|s| s.session_id != sid_a));
+            assert!(b
+                .bootstrap
+                .agent_sessions
+                .iter()
+                .all(|s| s.session_id != sid_a));
+        });
+
+        // 2. Resync does not resurrect sid_a.
+        cx.update(|cx| {
+            bridge.update(cx, |b, _| b.resync_from_runtime());
+        });
+        cx.read(|cx| {
+            let b = bridge.read(cx);
+            assert!(b.snapshot.sessions.iter().all(|s| s.session_id != sid_a));
+            assert!(b
+                .bootstrap
+                .agent_sessions
+                .iter()
+                .all(|s| s.session_id != sid_a));
+        });
+
+        // 3. Delete active session (sid_b) -> resets cleanly to empty state & clears last_stream_message_id.
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| b.delete_session(sid_b.clone(), cx));
+        });
+        cx.read(|cx| {
+            let b = bridge.read(cx);
+            assert!(b.active_session_id.is_none());
+            assert!(b.last_stream_message_id.is_none());
+            assert!(b.snapshot.sessions.is_empty());
+            assert!(b.bootstrap.agent_sessions.is_empty());
+        });
+
+        // 4. Resync after deleting the last session keeps state cleanly empty.
+        cx.update(|cx| {
+            bridge.update(cx, |b, _| b.resync_from_runtime());
+        });
+        cx.read(|cx| {
+            let b = bridge.read(cx);
+            assert!(b.active_session_id.is_none());
+            assert!(b.snapshot.sessions.is_empty());
+            assert!(b.bootstrap.agent_sessions.is_empty());
+        });
     }
 }

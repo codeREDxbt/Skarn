@@ -549,7 +549,8 @@ impl ExecutionPlane for CodexAppServerPlane {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(conn.close());
             } else {
-                crate::async_rt::block_on(conn.close());
+                // Never block the GPUI UI thread on subprocess teardown.
+                drop(crate::async_rt::spawn(conn.close()));
             }
         }
     }
@@ -1553,6 +1554,8 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
     let message_id = MessageId::new(format!("msg-{}", Uuid::new_v4())).expect("uuid msg id");
     let mut seq: u64 = 0;
     let mut streamed_text = String::new();
+    let mut last_message_item_id: Option<String> = None;
+    let mut saw_tool_since_last_text = false;
     let mut delta_items: BTreeSet<String> = BTreeSet::new();
     let mut started_tools: BTreeSet<String> = BTreeSet::new();
     let mut num_tools: u32 = 0;
@@ -1927,10 +1930,26 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                                 match parse_codex_notification(&method, &params) {
                                     CodexEvent::AgentDelta { item_id, text } => {
                                         if !text.is_empty() {
+                                            let is_new_item = saw_tool_since_last_text
+                                                || (item_id.is_some()
+                                                    && last_message_item_id.is_some()
+                                                    && item_id != last_message_item_id);
+                                            let sep = separator_between_codex_messages(
+                                                &streamed_text,
+                                                &text,
+                                                is_new_item,
+                                            );
                                             if let Some(id) = item_id {
-                                                delta_items.insert(id);
+                                                delta_items.insert(id.clone());
+                                                last_message_item_id = Some(id);
                                             }
-                                            streamed_text.push_str(&text);
+                                            saw_tool_since_last_text = false;
+                                            let chunk = if sep.is_empty() {
+                                                text
+                                            } else {
+                                                format!("{sep}{text}")
+                                            };
+                                            streamed_text.push_str(&chunk);
                                             seq += 1;
                                             ctx.log.record_session(
                                                 FrontendEvent::ChatDelta(ChatDeltaDto {
@@ -1939,7 +1958,7 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                                                     turn_id: ctx.turn_id.clone(),
                                                     message_id: message_id.clone(),
                                                     sequence: seq,
-                                                    text,
+                                                    text: chunk,
                                                 }),
                                                 Some(ctx.request_id.clone()),
                                                 ctx.session_id.clone(),
@@ -1951,7 +1970,25 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                                             .as_deref()
                                             .is_some_and(|id| delta_items.contains(id));
                                         if !already_streamed && !text.is_empty() {
-                                            streamed_text.push_str(&text);
+                                            let is_new_item = saw_tool_since_last_text
+                                                || (item_id.is_some()
+                                                    && last_message_item_id.is_some()
+                                                    && item_id != last_message_item_id);
+                                            let sep = separator_between_codex_messages(
+                                                &streamed_text,
+                                                &text,
+                                                is_new_item,
+                                            );
+                                            if let Some(id) = item_id {
+                                                last_message_item_id = Some(id);
+                                            }
+                                            saw_tool_since_last_text = false;
+                                            let chunk = if sep.is_empty() {
+                                                text
+                                            } else {
+                                                format!("{sep}{text}")
+                                            };
+                                            streamed_text.push_str(&chunk);
                                             seq += 1;
                                             ctx.log.record_session(
                                                 FrontendEvent::ChatDelta(ChatDeltaDto {
@@ -1960,7 +1997,7 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                                                     turn_id: ctx.turn_id.clone(),
                                                     message_id: message_id.clone(),
                                                     sequence: seq,
-                                                    text,
+                                                    text: chunk,
                                                 }),
                                                 Some(ctx.request_id.clone()),
                                                 ctx.session_id.clone(),
@@ -1981,6 +2018,7 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                                         );
                                     }
                                     CodexEvent::ToolStarted { call_id, tool_name, args_json } => {
+                                        saw_tool_since_last_text = true;
                                         if started_tools.insert(call_id.clone()) {
                                             num_tools = num_tools.saturating_add(1);
                                             ctx.log.record_session(
@@ -2009,6 +2047,7 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                                         }
                                     }
                                     CodexEvent::ToolCompleted { call_id, summary, is_err } => {
+                                        saw_tool_since_last_text = true;
                                         ctx.log.record_session(
                                             FrontendEvent::ToolResult(ToolResultDto {
                                                 request_id: ctx.request_id.clone(),
@@ -2120,6 +2159,22 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
     };
 
     (outcome, reusable)
+}
+
+/// Insert clean paragraph breaks when Codex emits distinct `agentMessage`
+/// items (or resumes prose after tool execution) inside one turn so replies
+/// never fuse sentences together like `"PDFs.I found..."`.
+fn separator_between_codex_messages(existing: &str, next: &str, new_item: bool) -> &'static str {
+    if !new_item || existing.trim().is_empty() || next.is_empty() {
+        return "";
+    }
+    if existing.ends_with("\n\n") || next.starts_with('\n') {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    }
 }
 
 /// Normalized events parsed from Codex App Server notifications.
@@ -2560,5 +2615,37 @@ mod tests {
             None,
         );
         assert!(params_none.get("effort").is_none());
+    }
+
+    #[test]
+    fn separator_between_codex_messages_inserts_paragraph_breaks_across_items() {
+        assert_eq!(
+            separator_between_codex_messages("verify the updated PDFs.", "I found seven.", true),
+            "\n\n"
+        );
+        assert_eq!(
+            separator_between_codex_messages("verify the updated PDFs.\n", "I found seven.", true),
+            "\n"
+        );
+        assert_eq!(
+            separator_between_codex_messages(
+                "verify the updated PDFs.\n\n",
+                "I found seven.",
+                true
+            ),
+            ""
+        );
+        assert_eq!(
+            separator_between_codex_messages("verify the updated PDFs.", "\nI found seven.", true),
+            ""
+        );
+        assert_eq!(
+            separator_between_codex_messages("", "First message.", true),
+            ""
+        );
+        assert_eq!(
+            separator_between_codex_messages("Streaming", " chunk", false),
+            ""
+        );
     }
 }

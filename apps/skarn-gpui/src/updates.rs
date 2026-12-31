@@ -236,6 +236,140 @@ fn updates_disabled_error() -> UpdateError {
     UpdateError::Disabled(UPDATES_DISABLED_MESSAGE.into())
 }
 
+/// Embedded changelog used to show current-version highlights inside Settings -> Updates.
+pub const EMBEDDED_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+
+/// Maximum characters surfaced in an inline release-notes card.
+pub const MAX_RELEASE_NOTES_CHARS: usize = 4_000;
+
+/// Maximum rendered lines surfaced in an inline release-notes card.
+pub const MAX_RELEASE_NOTES_LINES: usize = 40;
+
+fn strip_inline_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            out.push('[');
+            rest = after_open;
+            continue;
+        };
+        let label = &after_open[..close];
+        let after_close = &after_open[close + 1..];
+        if let Some(after_paren) = after_close.strip_prefix('(') {
+            if let Some(end_paren) = after_paren.find(')') {
+                out.push_str(label);
+                rest = &after_paren[end_paren + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        out.push_str(label);
+        out.push(']');
+        rest = after_close;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Normalize GitHub release notes or changelog markdown into compact, bounded
+/// plaintext lines suitable for Settings -> Updates. Returns `None` when empty.
+pub fn format_release_notes(raw: Option<&str>) -> Option<String> {
+    let text = raw?;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_blank = true;
+    let mut total_chars = 0usize;
+    let mut truncated = false;
+
+    for raw_line in normalized.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank && !lines.is_empty() {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+
+        let cleaned = if let Some(rest) = trimmed.strip_prefix('#') {
+            rest.trim_start_matches('#').trim().to_string()
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            format!("• {}", rest.trim())
+        } else {
+            trimmed.to_string()
+        };
+
+        let plain = strip_inline_markdown_links(&cleaned)
+            .replace("**", "")
+            .replace('`', "");
+        let plain = plain.trim().to_string();
+        if plain.is_empty() {
+            continue;
+        }
+        if lines.len() >= MAX_RELEASE_NOTES_LINES
+            || total_chars + plain.len() + 1 > MAX_RELEASE_NOTES_CHARS
+        {
+            truncated = true;
+            break;
+        }
+        total_chars += plain.len() + 1;
+        lines.push(plain);
+    }
+
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut result = lines.join("\n");
+    if truncated {
+        result.push_str("\n…");
+    }
+    Some(result)
+}
+
+/// Extract the `## [<version>]` section from Keep-a-Changelog formatted markdown.
+pub fn extract_changelog_section(changelog_md: &str, version: &str) -> Option<String> {
+    let ver = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let prefix_exact = format!("## [{ver}]");
+    let mut collecting = false;
+    let mut collected = Vec::new();
+    for line in changelog_md.lines() {
+        let trimmed = line.trim();
+        if !collecting {
+            if trimmed == prefix_exact
+                || trimmed.starts_with(&format!("{prefix_exact} "))
+                || trimmed.starts_with(&format!("{prefix_exact}-"))
+            {
+                collecting = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("## [") {
+            break;
+        }
+        collected.push(line);
+    }
+    if !collecting {
+        return None;
+    }
+    format_release_notes(Some(&collected.join("\n")))
+}
+
+/// Formatted highlights for the running version embedded at compile time.
+pub fn current_version_highlights() -> String {
+    extract_changelog_section(EMBEDDED_CHANGELOG, CURRENT_VERSION)
+        .unwrap_or_else(|| "See GitHub Releases for the full changelog.".to_string())
+}
+
 /// Result of checking the release feed against [`CURRENT_VERSION`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpdateCheckResult {
@@ -253,6 +387,8 @@ pub struct UpdateCheckResult {
     pub checksums_manifest: Option<ReleaseAsset>,
     /// Detached Ed25519 Minisign signature `SHA256SUMS.txt.minisig` (mandatory).
     pub checksums_signature: Option<ReleaseAsset>,
+    /// Bounded plaintext/bullet summary from GitHub release `body`, when present.
+    pub release_notes: Option<String>,
 }
 
 /// UI state machine surfaced in Settings -> Updates.
@@ -395,6 +531,7 @@ pub fn evaluate_release_info(current: &str, info: ReleaseInfo) -> UpdateCheckRes
         checksum,
         checksums_manifest,
         checksums_signature,
+        release_notes: format_release_notes(info.body.as_deref()),
     }
 }
 
@@ -990,6 +1127,7 @@ trusted comment: tag:v0.2.1 repo:attacker/Skarn
                 download_url: url,
                 size: TEST_SIG_VALID_V021.len() as u64,
             }),
+            release_notes: None,
         }
     }
 
@@ -1129,6 +1267,7 @@ trusted comment: tag:v0.2.1 repo:attacker/Skarn
                 download_url: "https://example.invalid/linux.deb".into(),
                 size: 30,
             }),
+            body: None,
         };
 
         assert_eq!(
@@ -1243,6 +1382,7 @@ trusted comment: tag:v0.2.1 repo:attacker/Skarn
                 }),
                 linux_tarball: None,
                 linux_deb: None,
+                body: None,
             },
         );
         assert!(!evaluated.newer);
@@ -1469,5 +1609,34 @@ trusted comment: tag:v0.2.1 repo:attacker/Skarn
         assert_eq!(first, second);
         #[cfg(not(target_os = "linux"))]
         assert_eq!(first, LinuxInstallKind::Tarball);
+    }
+
+    #[test]
+    fn release_notes_and_changelog_extraction_format_and_fallback_cleanly() {
+        assert_eq!(format_release_notes(None), None);
+        assert_eq!(format_release_notes(Some("   \r\n\t  ")), None);
+
+        let sample = "## Added\r\n\r\n- **Faster thumbnails** ([PR #70](https://example.com/70))\r\n* `LRU` cache cap\r\n\r\n\r\nFixed leak\r\n";
+        let formatted = format_release_notes(Some(sample)).expect("formatted notes");
+        assert_eq!(
+            formatted,
+            "Added\n\n• Faster thumbnails (PR #70)\n• LRU cache cap\n\nFixed leak"
+        );
+
+        let changelog = "\
+# Changelog\n\n\
+## [Unreleased]\n\n\
+## [0.2.1] - 2026-12-31\n\
+### Added\n\
+- **Reasoning controls**\n\n\
+## [0.2.0] - 2026-12-30\n\
+- Older entry\n";
+        let section = extract_changelog_section(changelog, "v0.2.1").expect("section");
+        assert!(section.contains("Reasoning controls"));
+        assert!(!section.contains("Older entry"));
+        assert_eq!(extract_changelog_section(changelog, "9.9.9"), None);
+
+        let current = current_version_highlights();
+        assert!(!current.trim().is_empty());
     }
 }

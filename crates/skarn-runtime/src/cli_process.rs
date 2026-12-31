@@ -46,6 +46,10 @@ const SIGTERM_GRACE_WINDOW: Duration = Duration::from_millis(250);
 /// Maximum time to wait for the background stderr drain task after exit.
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
+/// Hard upper bound for process-tree teardown (`taskkill` / child wait) so
+/// closing or switching sessions can never wedge teardown indefinitely.
+const PROCESS_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Canonicalize `cwd` (when it exists on disk) and strip Windows `\\?\` /
 /// `\\?\UNC\` verbatim prefixes so external runtimes accept it cleanly.
 pub fn canonical_cwd_path(cwd: &Path) -> PathBuf {
@@ -830,7 +834,7 @@ impl ManagedChild {
             }
             if let Some(child) = self.child.as_mut() {
                 let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = tokio::time::timeout(PROCESS_TEARDOWN_TIMEOUT, child.wait()).await;
             }
             self.reaped = true;
         }
@@ -866,7 +870,7 @@ impl ManagedChild {
             }
             if let Some(child) = self.child.as_mut() {
                 let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = tokio::time::timeout(PROCESS_TEARDOWN_TIMEOUT, child.wait()).await;
             }
             self.reaped = true;
         }
@@ -874,7 +878,7 @@ impl ManagedChild {
         {
             if let Some(child) = self.child.as_mut() {
                 let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = tokio::time::timeout(PROCESS_TEARDOWN_TIMEOUT, child.wait()).await;
             }
             self.reaped = true;
         }
@@ -922,7 +926,23 @@ fn taskkill_windows_tree(pid: u32) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _ = cmd.status();
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + PROCESS_TEARDOWN_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.try_wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 /// Synchronously terminate a live child process tree owned by this runtime.

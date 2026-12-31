@@ -21,19 +21,25 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, ClipboardItem, Context, FontWeight, Render,
-    StyledText, Task, TextRun, Window,
+    canvas, div, prelude::*, px, uniform_list, AnyElement, ClipboardItem, Context, FontWeight,
+    Render, StyledText, Task, TextRun, Window,
 };
 
 use crate::diff_view::{flatten_file_diff, parse_unified_diff, render_diff_rows_only, DiffRow};
+use crate::image_preview_window::open_image_preview_window;
 use crate::markdown::{
     parse_markdown, render_markdown_blocks, syntax_color, tokenize_code_line, CopyCodeCallback,
     MdBlock,
 };
+use crate::media_preview::{
+    drop_render_image, is_image_preview_path, is_pdf_path, load_decoded_image_from_path,
+    render_binary_or_pdf_card, render_inline_image_surface, BoundedMediaImageCache,
+    DecodedMediaImage, PdfWebViewHost, PREVIEW_IMAGE_CACHE_CAPACITY, PREVIEW_MAX_EDGE_PX,
+};
 use crate::open_or_focus_editor_window;
 use crate::runtime_bridge::{
     binary_file_type_label, format_file_size_bytes, FilePreviewMode, FilePreviewState,
-    RuntimeBridge,
+    InspectorTab, RuntimeBridge,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3,
@@ -41,8 +47,8 @@ use crate::theme::{
 };
 use crate::toasts::ToastTone;
 use crate::ui::{
-    context_menu::open_file_externally, icon, ButtonVariant, StudioButton, StudioEmptyState,
-    StudioIcon, ICON_SM,
+    context_menu::{open_file_externally, reveal_in_file_explorer},
+    icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon, ICON_SM,
 };
 
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
@@ -177,6 +183,41 @@ struct BinaryPreviewMeta {
     abs_path: PathBuf,
 }
 
+fn resolve_workspace_media_path(
+    ws_root: &str,
+    rel_path: &str,
+) -> Result<(PathBuf, u64, Option<SystemTime>), String> {
+    let root_canon =
+        std::fs::canonicalize(ws_root).map_err(|e| format!("Workspace root unavailable: {e}"))?;
+    let candidate = root_canon.join(rel_path);
+    let target_canon =
+        std::fs::canonicalize(&candidate).map_err(|e| format!("Could not open {rel_path}: {e}"))?;
+    if !target_canon.starts_with(&root_canon) {
+        return Err("Blocked path outside active workspace root.".to_string());
+    }
+    let meta = std::fs::metadata(&target_canon)
+        .map_err(|e| format!("Could not read metadata for {rel_path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{rel_path} is not a regular file."));
+    }
+    Ok((target_canon, meta.len(), meta.modified().ok()))
+}
+
+fn pdf_slot_visible(b: &RuntimeBridge) -> bool {
+    b.inspector_open
+        && !b.inspector_overview_mode
+        && b.inspector_tab == InspectorTab::Files
+        && !b.settings_open
+        && !b.command_palette_open
+        && !b.quick_open_visible
+        && !b.overview_popover_open
+        && b.file_preview.as_ref().is_some_and(|fp| {
+            fp.inline_content.is_none()
+                && fp.mode == FilePreviewMode::Preview
+                && is_pdf_path(&fp.rel_path)
+        })
+}
+
 pub struct FilePreviewPaneView {
     bridge: gpui::Entity<RuntimeBridge>,
     loaded_key: Option<(String, bool, bool)>, // (rel_path, staged, is_inline)
@@ -190,9 +231,19 @@ pub struct FilePreviewPaneView {
     is_markdown: bool,
     language: Option<&'static str>,
     binary_meta: Option<BinaryPreviewMeta>,
+    image_preview: Option<(PathBuf, DecodedMediaImage)>,
+    image_cache: BoundedMediaImageCache<DecodedMediaImage>,
+    image_cache_scope: (Option<String>, Option<String>),
+    image_loading: bool,
+    image_load_gen: u64,
+    pdf_meta: Option<BinaryPreviewMeta>,
+    pdf_host: Option<PdfWebViewHost>,
+    last_pdf_rect: Option<(f32, f32, f32, f32)>,
+    pdf_init_error: Option<String>,
     load_error: Option<String>,
     added_lines: HashSet<u32>,
     copied_key: Option<String>,
+    _image_load_task: Task<()>,
     _copy_reset_task: Task<()>,
     last_observer_key: u64,
 }
@@ -201,7 +252,13 @@ impl FilePreviewPaneView {
     pub fn new(bridge: gpui::Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
         let initial_key = bridge.read(cx).file_preview_observer_key();
         cx.observe(&bridge, |this, b, cx| {
-            let key = b.read(cx).file_preview_observer_key();
+            let (key, show_pdf) = b.read_with(cx, |br, _| {
+                (br.file_preview_observer_key(), pdf_slot_visible(br))
+            });
+            if !show_pdf && this.pdf_host.is_some() {
+                this.pdf_host = None;
+                this.last_pdf_rect = None;
+            }
             if key == this.last_observer_key {
                 return;
             }
@@ -223,14 +280,61 @@ impl FilePreviewPaneView {
             is_markdown: false,
             language: None,
             binary_meta: None,
+            image_preview: None,
+            image_cache: BoundedMediaImageCache::new(PREVIEW_IMAGE_CACHE_CAPACITY),
+            image_cache_scope: (None, None),
+            image_loading: false,
+            image_load_gen: 0,
+            pdf_meta: None,
+            pdf_host: None,
+            last_pdf_rect: None,
+            pdf_init_error: None,
             load_error: None,
             added_lines: HashSet::new(),
             copied_key: None,
+            _image_load_task: Task::ready(()),
             _copy_reset_task: Task::ready(()),
             last_observer_key: initial_key,
         };
         view.sync_from_bridge(true, cx);
         view
+    }
+
+    fn ensure_pdf_host_for_slot(
+        &mut self,
+        abs_path: &Path,
+        slot: (f32, f32, f32, f32),
+        window: &mut Window,
+    ) {
+        if self.pdf_init_error.is_some() {
+            return;
+        }
+        if let Some(host) = &self.pdf_host {
+            if host.abs_path == abs_path {
+                let changed = self.last_pdf_rect.is_none_or(|prev| {
+                    (slot.0 - prev.0).abs() >= 1.5
+                        || (slot.1 - prev.1).abs() >= 1.5
+                        || (slot.2 - prev.2).abs() >= 1.5
+                        || (slot.3 - prev.3).abs() >= 1.5
+                });
+                if changed {
+                    host.set_bounds(slot);
+                    self.last_pdf_rect = Some(slot);
+                }
+                return;
+            }
+            self.pdf_host = None;
+            self.last_pdf_rect = None;
+        }
+        match PdfWebViewHost::create(window, abs_path, slot) {
+            Ok(host) => {
+                self.last_pdf_rect = Some(slot);
+                self.pdf_host = Some(host);
+            }
+            Err(err) => {
+                self.pdf_init_error = Some(err);
+            }
+        }
     }
 
     /// Force-reload the currently previewed file from disk and refresh added-line markers.
@@ -275,26 +379,47 @@ impl FilePreviewPaneView {
         cx.notify();
     }
 
+    fn drop_active_image(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, old)) = self.image_preview.take() {
+            drop_render_image(old.render_image, cx);
+        }
+    }
+
+    fn clear_image_cache(&mut self, cx: &mut Context<Self>) {
+        self.drop_active_image(cx);
+        for (_, old) in self.image_cache.clear() {
+            drop_render_image(old.render_image, cx);
+        }
+    }
+
     fn sync_from_bridge(&mut self, force: bool, cx: &mut Context<Self>) {
-        let (preview, ws_root, rev, tree_rev, diff_rows) = self.bridge.read_with(cx, |b, _| {
-            let preview = b.file_preview.clone();
-            let ws_root = b.active_effective_workspace_root().map(|s| s.to_string());
-            let rev = b.file_preview_revision;
-            let tree_rev = b.file_tree_revision;
-            let rows = preview
-                .as_ref()
-                .filter(|fp| fp.inline_content.is_none())
-                .and_then(|fp| b.diff_for(&fp.rel_path, fp.staged))
-                .map(|d| {
-                    if !d.file_diff.is_empty() || d.file_diff.truncated {
-                        flatten_file_diff(&d.file_diff)
-                    } else {
-                        parse_unified_diff(&d.fallback_unified)
-                    }
-                })
-                .unwrap_or_default();
-            (preview, ws_root, rev, tree_rev, rows)
-        });
+        let (preview, ws_root, session_id, rev, tree_rev, diff_rows) =
+            self.bridge.read_with(cx, |b, _| {
+                let preview = b.file_preview.clone();
+                let ws_root = b.active_effective_workspace_root().map(|s| s.to_string());
+                let session_id = b.active_session_id.as_ref().map(|s| s.as_str().to_string());
+                let rev = b.file_preview_revision;
+                let tree_rev = b.file_tree_revision;
+                let rows = preview
+                    .as_ref()
+                    .filter(|fp| fp.inline_content.is_none())
+                    .and_then(|fp| b.diff_for(&fp.rel_path, fp.staged))
+                    .map(|d| {
+                        if !d.file_diff.is_empty() || d.file_diff.truncated {
+                            flatten_file_diff(&d.file_diff)
+                        } else {
+                            parse_unified_diff(&d.fallback_unified)
+                        }
+                    })
+                    .unwrap_or_default();
+                (preview, ws_root, session_id, rev, tree_rev, rows)
+            });
+
+        let next_scope = (ws_root.clone(), session_id);
+        if self.image_cache_scope != next_scope {
+            self.image_cache_scope = next_scope;
+            self.clear_image_cache(cx);
+        }
 
         let Some(fp) = preview else {
             self.loaded_key = None;
@@ -303,6 +428,14 @@ impl FilePreviewPaneView {
             self.md_blocks.clear();
             self.added_lines.clear();
             self.binary_meta = None;
+            self.clear_image_cache(cx);
+            self.image_loading = false;
+            self.image_load_gen = self.image_load_gen.wrapping_add(1);
+            self._image_load_task = Task::ready(());
+            self.pdf_meta = None;
+            self.pdf_host = None;
+            self.last_pdf_rect = None;
+            self.pdf_init_error = None;
             self.load_error = None;
             return;
         };
@@ -340,6 +473,12 @@ impl FilePreviewPaneView {
                 self.lines = inline.split('\n').map(|s| s.to_string()).collect();
                 self.content = inline;
                 self.binary_meta = None;
+                self.clear_image_cache(cx);
+                self.image_loading = false;
+                self.pdf_meta = None;
+                self.pdf_host = None;
+                self.last_pdf_rect = None;
+                self.pdf_init_error = None;
                 self.load_error = None;
                 self.loaded_key = Some(next_key);
                 self.loaded_revision = rev;
@@ -351,6 +490,12 @@ impl FilePreviewPaneView {
 
         let Some(root) = ws_root else {
             self.binary_meta = None;
+            self.clear_image_cache(cx);
+            self.image_loading = false;
+            self.pdf_meta = None;
+            self.pdf_host = None;
+            self.last_pdf_rect = None;
+            self.pdf_init_error = None;
             self.load_error = Some("Open a workspace folder to preview files from disk.".into());
             self.loaded_key = Some(next_key);
             self.loaded_revision = rev;
@@ -376,6 +521,139 @@ impl FilePreviewPaneView {
         self.loaded_key = Some(next_key);
         self.loaded_revision = rev;
         self.loaded_tree_revision = Some(tree_rev);
+
+        // Handle PDFs and raster images directly without the 2 MB text-preview cap.
+        if is_pdf_path(&fp.rel_path) {
+            self.content.clear();
+            self.lines.clear();
+            self.md_blocks.clear();
+            self.binary_meta = None;
+            self.clear_image_cache(cx);
+            self.image_loading = false;
+            self.image_load_gen = self.image_load_gen.wrapping_add(1);
+            self._image_load_task = Task::ready(());
+            self.pdf_host = None;
+            self.last_pdf_rect = None;
+            self.pdf_init_error = None;
+            match resolve_workspace_media_path(&root, &fp.rel_path) {
+                Ok((abs_path, size_bytes, mtime)) => {
+                    let (leaf, _) = split_leaf_and_dir(&fp.rel_path);
+                    self.pdf_meta = Some(BinaryPreviewMeta {
+                        file_name: leaf.to_string(),
+                        file_type: binary_file_type_label(&fp.rel_path).to_string(),
+                        size_bytes,
+                        abs_path,
+                    });
+                    self.last_mtime = mtime;
+                    self.last_len = size_bytes;
+                    self.load_error = None;
+                }
+                Err(err) => {
+                    self.pdf_meta = None;
+                    self.last_mtime = None;
+                    self.last_len = 0;
+                    self.load_error = Some(err);
+                }
+            }
+            return;
+        }
+
+        if is_image_preview_path(&fp.rel_path) {
+            self.content.clear();
+            self.lines.clear();
+            self.md_blocks.clear();
+            self.binary_meta = None;
+            self.pdf_meta = None;
+            self.pdf_host = None;
+            self.last_pdf_rect = None;
+            self.pdf_init_error = None;
+            match resolve_workspace_media_path(&root, &fp.rel_path) {
+                Ok((abs_path, size_bytes, mtime)) => {
+                    let prev_mtime = self.last_mtime;
+                    let prev_len = self.last_len;
+                    self.last_mtime = mtime;
+                    self.last_len = size_bytes;
+                    self.load_error = None;
+                    let cache_key = format!(
+                        "{}:{}:{}",
+                        abs_path.display(),
+                        size_bytes,
+                        mtime
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0)
+                    );
+                    if let Some(cached) = self.image_cache.get_touch(&cache_key).cloned() {
+                        if let Some((old_path, old)) =
+                            self.image_preview.replace((abs_path, cached))
+                        {
+                            if old_path != self.image_preview.as_ref().unwrap().0
+                                || prev_mtime != mtime
+                                || prev_len != size_bytes
+                            {
+                                drop_render_image(old.render_image, cx);
+                            }
+                        }
+                        self.image_loading = false;
+                        return;
+                    }
+                    self.image_loading = true;
+                    self.drop_active_image(cx);
+                    self.image_load_gen = self.image_load_gen.wrapping_add(1);
+                    let gen = self.image_load_gen;
+                    let seed = format!("preview-img-{cache_key}");
+                    let path_for_task = abs_path.clone();
+                    let task = cx.background_executor().spawn(async move {
+                        load_decoded_image_from_path(&path_for_task, &seed, PREVIEW_MAX_EDGE_PX)
+                    });
+                    self._image_load_task = cx.spawn(async move |this, cx| {
+                        let outcome = task.await;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.image_load_gen != gen {
+                                if let Ok(stale) = outcome {
+                                    drop_render_image(stale.render_image, cx);
+                                }
+                                return;
+                            }
+                            view.image_loading = false;
+                            match outcome {
+                                Ok(data) => {
+                                    let evicted = view.image_cache.insert(cache_key, data.clone());
+                                    for (_, old) in evicted {
+                                        drop_render_image(old.render_image, cx);
+                                    }
+                                    view.drop_active_image(cx);
+                                    view.image_preview = Some((abs_path, data));
+                                    view.load_error = None;
+                                }
+                                Err(err) => {
+                                    view.drop_active_image(cx);
+                                    view.load_error = Some(err);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
+                Err(err) => {
+                    self.drop_active_image(cx);
+                    self.image_loading = false;
+                    self.last_mtime = None;
+                    self.last_len = 0;
+                    self.load_error = Some(err);
+                }
+            }
+            return;
+        }
+
+        self.clear_image_cache(cx);
+        self.image_loading = false;
+        self.image_load_gen = self.image_load_gen.wrapping_add(1);
+        self._image_load_task = Task::ready(());
+        self.pdf_meta = None;
+        self.pdf_host = None;
+        self.last_pdf_rect = None;
+        self.pdf_init_error = None;
 
         match read_workspace_file_safe(&root, &fp.rel_path) {
             Ok((_path, content, mtime, len)) => {
@@ -854,7 +1132,7 @@ impl FilePreviewPaneView {
 
 impl Render for FilePreviewPaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (t, preview, diff_rows) = self.bridge.read_with(cx, |b, _| {
+        let (t, preview, diff_rows, show_pdf_slot) = self.bridge.read_with(cx, |b, _| {
             let preview = b.file_preview.clone();
             let rows = preview
                 .as_ref()
@@ -868,7 +1146,7 @@ impl Render for FilePreviewPaneView {
                     }
                 })
                 .unwrap_or_default();
-            (b.theme(), preview, rows)
+            (b.theme(), preview, rows, pdf_slot_visible(b))
         });
 
         let Some(fp) = preview else {
@@ -888,40 +1166,164 @@ impl Render for FilePreviewPaneView {
         let body = match fp.mode {
             FilePreviewMode::Diff => render_diff_rows_only("file-preview-diff", diff_rows, t),
             FilePreviewMode::Preview => {
-                if let Some(meta) = self.binary_meta.clone() {
-                    let abs = meta.abs_path.clone();
-                    let detail = format!(
-                        "{} · {}",
-                        meta.file_type,
-                        format_file_size_bytes(meta.size_bytes)
-                    );
+                if let Some((abs_path, data)) = self.image_preview.clone() {
+                    let bridge_for_pop = self.bridge.clone();
+                    let pop_data = data.to_preview_data();
+                    render_inline_image_surface("file-preview", &data, abs_path, t, move |_, cx| {
+                        open_image_preview_window(pop_data.clone(), bridge_for_pop.clone(), cx);
+                    })
+                } else if self.image_loading {
                     div()
-                        .id("file-preview-binary-card")
+                        .id("file-preview-image-loading")
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .bg(t.well)
                         .child(StudioEmptyState::render(
                             t,
-                            StudioIcon::File,
-                            meta.file_name,
-                            detail,
-                            Some(
-                                StudioButton::new(
-                                    "file-preview-open-external",
-                                    "Open externally",
-                                    t,
-                                    ButtonVariant::Hairline,
-                                    Some(StudioIcon::PopOut),
-                                    false,
-                                )
-                                .on_click(move |_, _, _| {
-                                    open_file_externally(&abs);
-                                })
-                                .into_any_element(),
-                            ),
+                            StudioIcon::Image,
+                            "Loading image…",
+                            fp.rel_path.clone(),
+                            None,
                         ))
                         .into_any_element()
+                } else if let Some(meta) = self.pdf_meta.clone() {
+                    let abs_for_slot = meta.abs_path.clone();
+                    let abs_for_reveal = meta.abs_path.clone();
+                    let abs_for_ext = meta.abs_path.clone();
+                    let weak_self = cx.entity().downgrade();
+                    let pdf_area = if show_pdf_slot
+                        && cfg!(all(windows, not(test)))
+                        && self.pdf_init_error.is_none()
+                    {
+                        let slot_probe = canvas(
+                            move |bounds, window, cx| {
+                                let x = f32::from(bounds.origin.x);
+                                let y = f32::from(bounds.origin.y);
+                                let w = f32::from(bounds.size.width);
+                                let h = f32::from(bounds.size.height);
+                                if w > 40.0 && h > 40.0 {
+                                    let path = abs_for_slot.clone();
+                                    let _ = weak_self.update(cx, |this, _| {
+                                        this.ensure_pdf_host_for_slot(&path, (x, y, w, h), window);
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full();
+                        div()
+                            .id("file-preview-pdf-host")
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .bg(t.well)
+                            .child(slot_probe)
+                            .into_any_element()
+                    } else {
+                        let subtitle = self.pdf_init_error.clone();
+                        render_binary_or_pdf_card(
+                            "file-preview-pdf",
+                            meta.file_name.clone(),
+                            &meta.file_type,
+                            meta.size_bytes,
+                            Some(meta.abs_path.clone()),
+                            subtitle,
+                            t,
+                        )
+                    };
+                    let footer = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .border_t_1()
+                        .border_color(t.grid_minor)
+                        .bg(t.surface)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_META))
+                                .text_color(t.ink_muted)
+                                .child(format!(
+                                    "PDF · {}",
+                                    format_file_size_bytes(meta.size_bytes)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .child(
+                                    StudioButton::new(
+                                        "file-preview-pdf-reveal",
+                                        "Reveal",
+                                        t,
+                                        ButtonVariant::Ghost,
+                                        Some(StudioIcon::Folder),
+                                        false,
+                                    )
+                                    .h(px(22.0))
+                                    .px(px(SPACE_2))
+                                    .text_size(px(TYPE_BADGE))
+                                    .on_click(
+                                        move |_, _, _| {
+                                            reveal_in_file_explorer(&abs_for_reveal);
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    StudioButton::new(
+                                        "file-preview-pdf-external",
+                                        "Open externally",
+                                        t,
+                                        ButtonVariant::Hairline,
+                                        Some(StudioIcon::PopOut),
+                                        false,
+                                    )
+                                    .h(px(22.0))
+                                    .px(px(SPACE_2))
+                                    .text_size(px(TYPE_BADGE))
+                                    .on_click(
+                                        move |_, _, _| {
+                                            open_file_externally(&abs_for_ext);
+                                        },
+                                    ),
+                                ),
+                        );
+                    div()
+                        .id("file-preview-pdf-root")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .bg(t.well)
+                        .child(pdf_area)
+                        .child(footer)
+                        .into_any_element()
+                } else if let Some(meta) = self.binary_meta.clone() {
+                    render_binary_or_pdf_card(
+                        "file-preview-binary",
+                        meta.file_name,
+                        &meta.file_type,
+                        meta.size_bytes,
+                        Some(meta.abs_path),
+                        None,
+                        t,
+                    )
                 } else if let Some(err) = self.load_error.clone() {
                     div()
                         .flex_1()

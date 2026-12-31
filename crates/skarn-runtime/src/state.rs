@@ -1792,6 +1792,14 @@ impl EventLog {
             .consume_question(question_id);
     }
 
+    pub fn remove_agent_session(&self, session_id: &SessionId) {
+        let _order = self.emit_lock.lock().expect("emit lock");
+        self.agents
+            .lock()
+            .expect("agents projection lock")
+            .remove_session(session_id);
+    }
+
     /// The bootstrap's `snapshot_sequence`: every event recorded so far.
     pub fn snapshot_sequence(&self) -> u64 {
         *self.sequence.lock().expect("sequence lock")
@@ -5512,7 +5520,13 @@ impl SkarnRuntime {
             };
         }
         let request_id = envelope.request_id.clone();
+        let started = Instant::now();
+        let cmd_kind = std::mem::discriminant(&envelope.payload);
         let result = self.dispatch_result_once(envelope)?;
+        let elapsed_ms = started.elapsed().as_millis();
+        if elapsed_ms >= 1_500 {
+            crate::crash_log::record_stall(&format!("dispatch_result:{cmd_kind:?}"), elapsed_ms);
+        }
         self.sessions
             .action_results
             .lock()
@@ -6152,6 +6166,7 @@ impl SkarnRuntime {
                     cleanup_worktree,
                     force_worktree,
                 )?;
+                self.log.remove_agent_session(&session_id);
                 self.publish_chat_bootstrap(Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }

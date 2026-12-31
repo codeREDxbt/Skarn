@@ -434,18 +434,20 @@ impl SidebarView {
                     .child(row.title.clone()),
             )
             // Quiet "Needs you" micro-label when waiting on approval (zero bordered pill).
-            .when(row.status == SidebarStatus::NeedsApproval, |el| {
-                el.child(
-                    div()
-                        .debug_selector(|| "sidebar-needs-you".to_string())
-                        .flex_shrink_0()
-                        .group_hover(group_name.clone(), |s| s.opacity(0.0))
-                        .text_size(px(TYPE_BADGE))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.pyrite)
-                        .child("Needs you"),
-                )
-            })
+            .when(
+                row.status == SidebarStatus::NeedsApproval && !show_actions,
+                |el| {
+                    el.child(
+                        div()
+                            .debug_selector(|| "sidebar-needs-you".to_string())
+                            .flex_shrink_0()
+                            .text_size(px(TYPE_BADGE))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.pyrite)
+                            .child("Needs you"),
+                    )
+                },
+            )
             // Attention badge when session has pending interactive question(s)
             .when(pending_q > 0, |el| {
                 el.child(
@@ -500,18 +502,20 @@ impl SidebarView {
                     )
                 },
             )
-            // Overlay hover/focus row actions — mounted ONLY when hovered or focused
-            // so unhovered rows never expose an invisible Delete hit-target.
+            // In-flow right flex-slot row actions — swaps cleanly with timestamp/pin
+            // when hovered or focused (NO `.occlude()` overlay, so hovering the buttons
+            // keeps the parent row's `on_hover` stable with zero flicker/oscillation).
             .when(show_actions, |el| {
                 el.child(
                     div()
-                        .absolute()
-                        .right(px(4.0))
-                        .top(px(4.0))
+                        .flex_shrink_0()
                         .h(px(22.0))
                         .px(px(SPACE_HALF))
                         .rounded(px(RADIUS_2))
                         .bg(if is_active { t.elevated } else { t.faint })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .flex()
                         .items_center()
                         .gap(px(SPACE_HALF))
@@ -564,11 +568,15 @@ impl SidebarView {
                                 t.err,
                                 t.err_well,
                             )
+                            .debug_selector(|| "sidebar-row-delete".to_string())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     let target = delete_sid.clone();
                                     this.hovered_session_id = None;
+                                    if this.focused_session_id.as_ref() == Some(&target) {
+                                        this.focused_session_id = None;
+                                    }
                                     this.bridge.update(cx, |b, cx| {
                                         b.delete_session(target, cx);
                                     });
@@ -1655,5 +1663,154 @@ mod tests {
         });
         assert_eq!(radar_after.label(), "1 running");
         assert_eq!(radar_after.target_session_id, s_working);
+    }
+
+    #[gpui::test]
+    async fn sidebar_trash_button_deletes_inactive_and_active_sessions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(300.0), px(520.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                crate::ui::register_context_menu_keybindings(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.new_session(cx);
+                            b.new_session(cx);
+                            b.new_session(cx);
+                        });
+                        cx.new(|cx| SidebarView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open sidebar window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let sidebar = window.root(&mut vcx).expect("sidebar root");
+        let bridge = sidebar.read_with(&vcx, |s, _| s.bridge.clone());
+        let rendered_count = |vcx: &gpui::VisualTestContext| -> usize {
+            bridge.read_with(vcx, |b, _| {
+                b.filtered_project_groups()
+                    .iter()
+                    .map(|g| g.sessions.len())
+                    .sum()
+            })
+        };
+        assert_eq!(rendered_count(&vcx), 3);
+
+        let (sid_inactive, sid_fallback, sid_active) = bridge.read_with(&vcx, |b, _| {
+            let active = b.active_session_id.clone().expect("active");
+            let others: Vec<SessionId> = b
+                .snapshot
+                .sessions
+                .iter()
+                .filter(|s| s.session_id != active)
+                .map(|s| s.session_id.clone())
+                .collect();
+            assert_eq!(others.len(), 2);
+            (others[0].clone(), others[1].clone(), active)
+        });
+
+        // 1. Hover unselected row, move mouse DIRECTLY onto Trash button, verify hover stays
+        //    stable (zero oscillation / occlusion flicker), then click to delete it.
+        vcx.update(|_, cx| {
+            sidebar.update(cx, |s, cx| {
+                s.hovered_session_id = Some(sid_inactive.clone());
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let del_inactive = vcx
+            .debug_bounds("sidebar-row-delete")
+            .expect("trash button must render when unselected row is hovered");
+        vcx.simulate_mouse_move(del_inactive.center(), None, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        // Repeat frames to ensure hover does not oscillate off the parent row.
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        sidebar.read_with(&vcx, |s, _| {
+            assert_eq!(
+                s.hovered_session_id.as_ref(),
+                Some(&sid_inactive),
+                "hovering directly over row-delete must keep parent row hovered without oscillation"
+            );
+        });
+        let del_inactive_stable = vcx
+            .debug_bounds("sidebar-row-delete")
+            .expect("trash button must remain mounted while cursor is over it");
+        vcx.simulate_click(del_inactive_stable.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(rendered_count(&vcx), 2);
+        bridge.read_with(&vcx, |b, _| {
+            assert_eq!(b.active_session_id.as_ref(), Some(&sid_active));
+            assert!(b
+                .snapshot
+                .sessions
+                .iter()
+                .all(|s| s.session_id != sid_inactive));
+            assert!(b
+                .bootstrap
+                .agent_sessions
+                .iter()
+                .all(|s| s.session_id != sid_inactive));
+        });
+
+        // 2. Hover & focus the active session, move mouse onto Trash, confirm hover stability,
+        //    click to delete it, and verify clean fallback to remaining session.
+        vcx.update(|_, cx| {
+            sidebar.update(cx, |s, cx| {
+                s.focused_session_id = Some(sid_active.clone());
+                s.hovered_session_id = Some(sid_active.clone());
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let del_active = vcx
+            .debug_bounds("sidebar-row-delete")
+            .expect("trash button must render for active hovered/focused row");
+        vcx.simulate_mouse_move(del_active.center(), None, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        sidebar.read_with(&vcx, |s, _| {
+            assert_eq!(s.hovered_session_id.as_ref(), Some(&sid_active));
+        });
+        vcx.simulate_click(del_active.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(rendered_count(&vcx), 1);
+        bridge.read_with(&vcx, |b, _| {
+            assert_eq!(b.active_session_id.as_ref(), Some(&sid_fallback));
+            assert!(b
+                .snapshot
+                .sessions
+                .iter()
+                .all(|s| s.session_id != sid_active));
+            assert!(b
+                .bootstrap
+                .agent_sessions
+                .iter()
+                .all(|s| s.session_id != sid_active));
+        });
+        sidebar.read_with(&vcx, |s, _| {
+            assert!(s.focused_session_id.is_none());
+            // The deleted row must not remain hovered (the fallback row may now
+            // naturally sit under the stationary pointer).
+            assert_ne!(s.hovered_session_id.as_ref(), Some(&sid_active));
+        });
     }
 }

@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/codeREDxbt/Skarn"
@@ -67,9 +67,15 @@ skarn-runtime = { path = "crates/skarn-runtime" }
 async-trait = "0.1"
 proptest = "1"
 
-# Compile external dependencies with optimization in dev builds so GPUI/Taffy stay responsive.
+# Keep file:line panic frames in local crates while avoiding massive PDB bloat on dev/test links.
+[profile.dev]
+debug = "line-tables-only"
+
+# Compile external dependencies with optimization in dev builds so GPUI/Taffy stay responsive,
+# and drop dependency debuginfo to keep Windows PDB sizes and link times small.
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
 
 # Release profile per ARCHITECTURE.md §14.
 [profile.release]

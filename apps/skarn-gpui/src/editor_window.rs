@@ -10,8 +10,8 @@
 //!    `TranscriptView` + `ComposerView` bound to the active session.
 
 use gpui::{
-    actions, div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Render, Window,
+    actions, canvas, div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable,
+    FontWeight, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Render, Task, Window,
     WindowControlArea,
 };
 use skarn_runtime::AppSurface;
@@ -23,7 +23,13 @@ use crate::decisions_pane::DecisionsPaneView;
 use crate::diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel};
 use crate::explorer_pane::{ExplorerPaneView, QuickOpenModal};
 use crate::git_pane::GitPaneView;
+use crate::image_preview_window::open_image_preview_window;
 use crate::live_browser::LiveBrowserView;
+use crate::media_preview::{
+    drop_render_image, is_image_preview_path, is_pdf_path, load_decoded_image_from_path,
+    render_binary_or_pdf_card, render_inline_image_surface, BoundedMediaImageCache,
+    DecodedMediaImage, PdfWebViewHost, PREVIEW_IMAGE_CACHE_CAPACITY, PREVIEW_MAX_EDGE_PX,
+};
 use crate::open_or_focus_agents_window;
 use crate::runtime_bridge::{
     format_file_size_bytes, BottomDockTab, EditorLeftTab, EditorTabKind, RuntimeBridge, SettingsTab,
@@ -38,8 +44,9 @@ use crate::theme::{
 use crate::toasts::render_toast_stack;
 use crate::transcript::TranscriptView;
 use crate::ui::{
-    context_menu::open_file_externally, icon, ButtonVariant, CalloutTone, StudioButton,
-    StudioCallout, StudioEmptyState, StudioIcon, ICON_LG, ICON_SM,
+    context_menu::{open_file_externally, reveal_in_file_explorer},
+    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioIcon,
+    ICON_LG, ICON_SM,
 };
 use crate::workflows_pane::WorkflowsPaneView;
 
@@ -114,6 +121,15 @@ pub struct EditorWindow {
     pub(crate) command_palette: Entity<CommandPaletteModal>,
     settings_modal: Entity<SettingsModalView>,
     resize_drag: Option<(ResizeDrag, f32, f32)>,
+    binary_image_path: Option<std::path::PathBuf>,
+    binary_image_data: Option<DecodedMediaImage>,
+    binary_image_cache: BoundedMediaImageCache<DecodedMediaImage>,
+    binary_image_error: Option<String>,
+    binary_image_gen: u64,
+    _binary_image_task: Task<()>,
+    pdf_host: Option<PdfWebViewHost>,
+    last_pdf_rect: Option<(f32, f32, f32, f32)>,
+    pdf_init_error: Option<String>,
     last_observer_key: u64,
     pub focus_handle: FocusHandle,
 }
@@ -152,9 +168,22 @@ impl EditorWindow {
 
         let initial_key = bridge.read(cx).editor_window_observer_key();
         cx.observe(&bridge, |this, b, cx| {
-            let (key, settings_open) = b.read_with(cx, |br, _| {
-                (br.editor_window_observer_key(), br.settings_open)
+            let (key, settings_open, show_pdf) = b.read_with(cx, |br, _| {
+                let show_pdf = !br.live_browser_open
+                    && !br.settings_open
+                    && !br.command_palette_open
+                    && !br.quick_open_visible
+                    && matches!(
+                        br.active_tab,
+                        Some(EditorTabKind::Binary { ref path, .. })
+                            if is_pdf_path(path.as_str())
+                    );
+                (br.editor_window_observer_key(), br.settings_open, show_pdf)
             });
+            if !show_pdf && this.pdf_host.is_some() {
+                this.pdf_host = None;
+                this.last_pdf_rect = None;
+            }
             if key == this.last_observer_key {
                 return;
             }
@@ -163,11 +192,12 @@ impl EditorWindow {
                 this.settings_modal
                     .update(cx, |m, cx| m.sync_from_runtime(cx));
             }
+            this.sync_active_binary_media(cx);
             cx.notify();
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             bridge,
             explorer,
             git_pane,
@@ -182,8 +212,186 @@ impl EditorWindow {
             command_palette,
             settings_modal,
             resize_drag: None,
+            binary_image_path: None,
+            binary_image_data: None,
+            binary_image_cache: BoundedMediaImageCache::new(PREVIEW_IMAGE_CACHE_CAPACITY),
+            binary_image_error: None,
+            binary_image_gen: 0,
+            _binary_image_task: Task::ready(()),
+            pdf_host: None,
+            last_pdf_rect: None,
+            pdf_init_error: None,
             last_observer_key: initial_key,
             focus_handle: cx.focus_handle(),
+        };
+        view.sync_active_binary_media(cx);
+        view
+    }
+
+    fn resolve_active_binary_abs(
+        bridge: &Entity<RuntimeBridge>,
+        rel_path: &str,
+        cx: &App,
+    ) -> Option<std::path::PathBuf> {
+        let root = bridge.read(cx).workspace_root()?.to_string();
+        let root_canon = std::fs::canonicalize(&root).ok()?;
+        let target_canon = std::fs::canonicalize(root_canon.join(rel_path)).ok()?;
+        (target_canon.starts_with(&root_canon) && target_canon.is_file()).then_some(target_canon)
+    }
+
+    fn drop_active_binary_image(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.binary_image_data.take() {
+            drop_render_image(old.render_image, cx);
+        }
+    }
+
+    fn sync_active_binary_media(&mut self, cx: &mut Context<Self>) {
+        let (active_binary, open_binary_paths) = self.bridge.read_with(cx, |b, _| {
+            let active = match &b.active_tab {
+                Some(EditorTabKind::Binary { path, .. }) => Some(path.as_str().replace('\\', "/")),
+                _ => None,
+            };
+            let open_set: std::collections::HashSet<String> = b
+                .open_tabs
+                .iter()
+                .filter_map(|tab| match tab {
+                    EditorTabKind::Binary { path, .. } => Some(path.as_str().replace('\\', "/")),
+                    _ => None,
+                })
+                .collect();
+            (active, open_set)
+        });
+        let evicted_closed = self
+            .binary_image_cache
+            .retain_and_take_evicted(|key| open_binary_paths.contains(key));
+        for (_, old) in evicted_closed {
+            drop_render_image(old.render_image, cx);
+        }
+        let Some(rel) = active_binary else {
+            self.binary_image_path = None;
+            self.drop_active_binary_image(cx);
+            self.binary_image_error = None;
+            self.binary_image_gen = self.binary_image_gen.wrapping_add(1);
+            self._binary_image_task = Task::ready(());
+            self.pdf_host = None;
+            self.last_pdf_rect = None;
+            self.pdf_init_error = None;
+            return;
+        };
+        if is_pdf_path(&rel) {
+            self.binary_image_path = None;
+            self.drop_active_binary_image(cx);
+            self.binary_image_error = None;
+            self.binary_image_gen = self.binary_image_gen.wrapping_add(1);
+            self._binary_image_task = Task::ready(());
+            let abs = Self::resolve_active_binary_abs(&self.bridge, &rel, cx);
+            if self.pdf_host.as_ref().map(|h| &h.abs_path) != abs.as_ref() {
+                self.pdf_host = None;
+                self.last_pdf_rect = None;
+                self.pdf_init_error = None;
+            }
+            return;
+        }
+        self.pdf_host = None;
+        self.last_pdf_rect = None;
+        self.pdf_init_error = None;
+        if !is_image_preview_path(&rel) {
+            self.binary_image_path = None;
+            self.drop_active_binary_image(cx);
+            self.binary_image_error = None;
+            self.binary_image_gen = self.binary_image_gen.wrapping_add(1);
+            self._binary_image_task = Task::ready(());
+            return;
+        }
+        let Some(abs) = Self::resolve_active_binary_abs(&self.bridge, &rel, cx) else {
+            self.binary_image_path = None;
+            self.drop_active_binary_image(cx);
+            self.binary_image_error = Some("File is unavailable or outside workspace.".to_string());
+            return;
+        };
+        if self.binary_image_path.as_ref() == Some(&abs) && self.binary_image_data.is_some() {
+            return;
+        }
+        if let Some(cached) = self.binary_image_cache.get_touch(&rel).cloned() {
+            self.binary_image_path = Some(abs);
+            self.drop_active_binary_image(cx);
+            self.binary_image_data = Some(cached);
+            self.binary_image_error = None;
+            return;
+        }
+        self.binary_image_path = Some(abs.clone());
+        self.drop_active_binary_image(cx);
+        self.binary_image_error = None;
+        self.binary_image_gen = self.binary_image_gen.wrapping_add(1);
+        let gen = self.binary_image_gen;
+        let seed = format!("editor-img-{}", rel);
+        let rel_for_cache = rel;
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_decoded_image_from_path(&abs, &seed, PREVIEW_MAX_EDGE_PX) });
+        self._binary_image_task = cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.binary_image_gen != gen {
+                    if let Ok(stale) = outcome {
+                        drop_render_image(stale.render_image, cx);
+                    }
+                    return;
+                }
+                match outcome {
+                    Ok(data) => {
+                        let evicted = view.binary_image_cache.insert(rel_for_cache, data.clone());
+                        for (_, old) in evicted {
+                            drop_render_image(old.render_image, cx);
+                        }
+                        view.drop_active_binary_image(cx);
+                        view.binary_image_data = Some(data);
+                        view.binary_image_error = None;
+                    }
+                    Err(err) => {
+                        view.drop_active_binary_image(cx);
+                        view.binary_image_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn ensure_pdf_host_for_slot(
+        &mut self,
+        abs_path: &std::path::Path,
+        slot: (f32, f32, f32, f32),
+        window: &mut Window,
+    ) {
+        if self.pdf_init_error.is_some() {
+            return;
+        }
+        if let Some(host) = &self.pdf_host {
+            if host.abs_path == abs_path {
+                let changed = self.last_pdf_rect.is_none_or(|prev| {
+                    (slot.0 - prev.0).abs() >= 1.5
+                        || (slot.1 - prev.1).abs() >= 1.5
+                        || (slot.2 - prev.2).abs() >= 1.5
+                        || (slot.3 - prev.3).abs() >= 1.5
+                });
+                if changed {
+                    host.set_bounds(slot);
+                    self.last_pdf_rect = Some(slot);
+                }
+                return;
+            }
+            self.pdf_host = None;
+            self.last_pdf_rect = None;
+        }
+        match PdfWebViewHost::create(window, abs_path, slot) {
+            Ok(host) => {
+                self.last_pdf_rect = Some(slot);
+                self.pdf_host = Some(host);
+            }
+            Err(err) => {
+                self.pdf_init_error = Some(err);
+            }
         }
     }
 
@@ -1227,38 +1435,186 @@ impl EditorWindow {
                                     .rsplit_once('/')
                                     .map(|(_, f)| f.to_string())
                                     .unwrap_or_else(|| p.clone());
-                                let abs_path = self
-                                    .bridge
-                                    .read(cx)
-                                    .workspace_root()
-                                    .map(|root| std::path::PathBuf::from(root).join(&p));
-                                let detail =
-                                    format!("{file_type} · {}", format_file_size_bytes(size_bytes));
-                                div()
-                                    .id("editor-binary-preview-card")
-                                    .size_full()
-                                    .bg(t.well)
-                                    .child(StudioEmptyState::render(
-                                        t,
-                                        StudioIcon::File,
-                                        file_name,
-                                        detail,
-                                        abs_path.map(|abs| {
-                                            StudioButton::new(
-                                                "editor-binary-open-external",
-                                                "Open externally",
-                                                t,
-                                                ButtonVariant::Hairline,
-                                                Some(StudioIcon::PopOut),
-                                                false,
-                                            )
-                                            .on_click(move |_, _, _| {
-                                                open_file_externally(&abs);
-                                            })
+                                let abs_path =
+                                    Self::resolve_active_binary_abs(&self.bridge, &p, cx);
+                                if is_image_preview_path(&p) {
+                                    if let (Some(abs), Some(data)) =
+                                        (abs_path.clone(), self.binary_image_data.clone())
+                                    {
+                                        let bridge_for_pop = self.bridge.clone();
+                                        let pop_data = data.to_preview_data();
+                                        render_inline_image_surface(
+                                            "editor-binary",
+                                            &data,
+                                            abs,
+                                            t,
+                                            move |_, cx| {
+                                                open_image_preview_window(
+                                                    pop_data.clone(),
+                                                    bridge_for_pop.clone(),
+                                                    cx,
+                                                );
+                                            },
+                                        )
+                                    } else {
+                                        let subtitle = self
+                                            .binary_image_error
+                                            .clone()
+                                            .unwrap_or_else(|| "Loading image…".to_string());
+                                        render_binary_or_pdf_card(
+                                            "editor-binary-img-fallback",
+                                            file_name,
+                                            &file_type,
+                                            size_bytes,
+                                            abs_path,
+                                            Some(subtitle),
+                                            t,
+                                        )
+                                    }
+                                } else if is_pdf_path(&p) {
+                                    let show_pdf = self.bridge.read_with(cx, |b, _| {
+                                        !b.live_browser_open
+                                            && !b.settings_open
+                                            && !b.command_palette_open
+                                            && !b.quick_open_visible
+                                    });
+                                    let pdf_area = if show_pdf
+                                        && cfg!(all(windows, not(test)))
+                                        && self.pdf_init_error.is_none()
+                                        && abs_path.is_some()
+                                    {
+                                        let abs_for_slot = abs_path.clone().expect("checked");
+                                        let weak_self = cx.entity().downgrade();
+                                        let slot_probe = canvas(
+                                            move |bounds, window, cx| {
+                                                let x = f32::from(bounds.origin.x);
+                                                let y = f32::from(bounds.origin.y);
+                                                let w = f32::from(bounds.size.width);
+                                                let h = f32::from(bounds.size.height);
+                                                if w > 40.0 && h > 40.0 {
+                                                    let path = abs_for_slot.clone();
+                                                    let _ = weak_self.update(cx, |this, _| {
+                                                        this.ensure_pdf_host_for_slot(
+                                                            &path,
+                                                            (x, y, w, h),
+                                                            window,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full();
+                                        div()
+                                            .id("editor-binary-pdf-host")
+                                            .relative()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .bg(t.well)
+                                            .child(slot_probe)
                                             .into_any_element()
-                                        }),
-                                    ))
-                                    .into_any_element()
+                                    } else {
+                                        render_binary_or_pdf_card(
+                                            "editor-binary-pdf",
+                                            file_name.clone(),
+                                            &file_type,
+                                            size_bytes,
+                                            abs_path.clone(),
+                                            self.pdf_init_error.clone(),
+                                            t,
+                                        )
+                                    };
+                                    let footer = div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .px(px(SPACE_3))
+                                        .py(px(SPACE_2))
+                                        .border_t_1()
+                                        .border_color(t.grid_minor)
+                                        .bg(t.surface)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(SPACE_2))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(FONT_MONO)
+                                                .font_features(tabular_nums())
+                                                .text_size(px(TYPE_META))
+                                                .text_color(t.ink_muted)
+                                                .child(format!(
+                                                    "PDF · {file_name} · {}",
+                                                    format_file_size_bytes(size_bytes)
+                                                )),
+                                        )
+                                        .when_some(abs_path, |bar, abs| {
+                                            let abs_reveal = abs.clone();
+                                            let abs_ext = abs;
+                                            bar.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_1))
+                                                    .child(
+                                                        StudioButton::new(
+                                                            "editor-pdf-reveal",
+                                                            "Reveal",
+                                                            t,
+                                                            ButtonVariant::Ghost,
+                                                            Some(StudioIcon::Folder),
+                                                            false,
+                                                        )
+                                                        .h(px(22.0))
+                                                        .px(px(SPACE_2))
+                                                        .text_size(px(TYPE_BADGE))
+                                                        .on_click(move |_, _, _| {
+                                                            reveal_in_file_explorer(&abs_reveal);
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        StudioButton::new(
+                                                            "editor-pdf-external",
+                                                            "Open externally",
+                                                            t,
+                                                            ButtonVariant::Hairline,
+                                                            Some(StudioIcon::PopOut),
+                                                            false,
+                                                        )
+                                                        .h(px(22.0))
+                                                        .px(px(SPACE_2))
+                                                        .text_size(px(TYPE_BADGE))
+                                                        .on_click(move |_, _, _| {
+                                                            open_file_externally(&abs_ext);
+                                                        }),
+                                                    ),
+                                            )
+                                        });
+                                    div()
+                                        .id("editor-binary-pdf-root")
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .bg(t.well)
+                                        .child(pdf_area)
+                                        .child(footer)
+                                        .into_any_element()
+                                } else {
+                                    render_binary_or_pdf_card(
+                                        "editor-binary-preview",
+                                        file_name,
+                                        &file_type,
+                                        size_bytes,
+                                        abs_path,
+                                        None,
+                                        t,
+                                    )
+                                }
                             }
                             None => StudioEmptyState::render(
                                 t,

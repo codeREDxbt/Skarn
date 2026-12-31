@@ -1859,60 +1859,69 @@ impl SessionEngine {
     }
 
     pub(crate) fn set_workspace_root(&self, root: Option<PathBuf>) {
-        let mut current = self
-            .workspace_root
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *current != root {
-            let mut external_to_cancel: Vec<(RequestId, SessionId)> = Vec::new();
-            let mut sessions_to_close: Vec<(SessionId, PlaneId)> = Vec::new();
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            for (req_id, active) in &inner.active {
-                match active {
-                    ActiveRequest::Chat { cancel, .. } => {
-                        let _ = cancel.send(true);
-                    }
-                    ActiveRequest::Agent { decisions, .. } => {
-                        let _ = decisions.send((Uuid::nil(), skarn_ai::AgentDecision::Stop));
-                        self.subagents.cancel_parent(active.session_id().as_str());
-                    }
-                    ActiveRequest::External { session_id, .. } => {
-                        external_to_cancel.push((req_id.clone(), session_id.clone()));
-                    }
-                }
-            }
-            for (sid, sess) in &inner.sessions {
-                if !sess.plane_id.is_native_skarn() {
-                    sessions_to_close.push((sid.clone(), sess.plane_id.clone()));
-                }
-            }
-            inner.sessions.clear();
-            inner.active.clear();
-            inner.active_session = None;
-            drop(inner);
-            for (req_id, sid) in external_to_cancel {
-                if let Some(plane_id) = self.planes.plane_for_request(&req_id) {
-                    if let Some(plane) = self.planes.get(&plane_id) {
-                        let _ = plane.cancel_turn(
-                            self,
-                            PlaneCancelRequest {
-                                request_id: req_id,
-                                envelope_session: Some(sid),
-                            },
-                        );
-                    }
-                }
-            }
-            for (sid, plane_id) in sessions_to_close {
-                if let Some(plane) = self.planes.get(&plane_id) {
-                    plane.close_session(&sid);
-                }
-            }
-            self.turn_checkpoints
+        let changed = {
+            let mut current = self
+                .workspace_root
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *current == root {
+                false
+            } else {
+                *current = root.clone();
+                true
+            }
+        };
+        if !changed {
+            return;
         }
+        let mut external_to_cancel: Vec<(RequestId, SessionId)> = Vec::new();
+        let mut sessions_to_close: Vec<(SessionId, PlaneId)> = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for (req_id, active) in &inner.active {
+            match active {
+                ActiveRequest::Chat { cancel, .. } => {
+                    let _ = cancel.send(true);
+                }
+                ActiveRequest::Agent { decisions, .. } => {
+                    let _ = decisions.send((Uuid::nil(), skarn_ai::AgentDecision::Stop));
+                    self.subagents.cancel_parent(active.session_id().as_str());
+                }
+                ActiveRequest::External { session_id, .. } => {
+                    external_to_cancel.push((req_id.clone(), session_id.clone()));
+                }
+            }
+        }
+        for (sid, sess) in &inner.sessions {
+            if !sess.plane_id.is_native_skarn() {
+                sessions_to_close.push((sid.clone(), sess.plane_id.clone()));
+            }
+        }
+        inner.sessions.clear();
+        inner.active.clear();
+        inner.active_session = None;
+        drop(inner);
+        for (req_id, sid) in external_to_cancel {
+            if let Some(plane_id) = self.planes.plane_for_request(&req_id) {
+                if let Some(plane) = self.planes.get(&plane_id) {
+                    let _ = plane.cancel_turn(
+                        self,
+                        PlaneCancelRequest {
+                            request_id: req_id,
+                            envelope_session: Some(sid),
+                        },
+                    );
+                }
+            }
+        }
+        for (sid, plane_id) in sessions_to_close {
+            if let Some(plane) = self.planes.get(&plane_id) {
+                plane.close_session(&sid);
+            }
+        }
+        self.turn_checkpoints
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         match root.as_ref() {
             Some(path) => {
                 let trusted = self.trust.is_trusted();
@@ -1920,7 +1929,6 @@ impl SessionEngine {
             }
             None => self.clear_rules_cache(),
         }
-        *current = root;
     }
 
     pub(crate) fn set_queue_allowed(&self, allowed: bool) {
@@ -5369,6 +5377,7 @@ impl SessionEngine {
             }
             if request.prompt.trim().is_empty()
                 && !has_image_attachments(&request.attachments)
+                && !has_file_attachments(&request.attachments)
                 && request.context_mentions.is_empty()
             {
                 return Err(invalid_queue("A queued prompt cannot be empty."));
@@ -5418,6 +5427,7 @@ impl SessionEngine {
                 if &request.session_id != session_id
                     || (request.prompt.trim().is_empty()
                         && !has_image_attachments(&request.attachments)
+                        && !has_file_attachments(&request.attachments)
                         && request.context_mentions.is_empty())
                 {
                     return Err(invalid_queue(
@@ -9068,19 +9078,36 @@ fn has_image_attachments(attachments: &[skarn_protocol::AttachmentDto]) -> bool 
         .any(|att| att.kind == AttachmentKindDto::Image)
 }
 
+fn has_file_attachments(attachments: &[skarn_protocol::AttachmentDto]) -> bool {
+    attachments
+        .iter()
+        .any(|att| att.kind == AttachmentKindDto::File)
+}
+
 fn validate_attachments(
     attachments: &[skarn_protocol::AttachmentDto],
 ) -> Result<Vec<skarn_ai::ImageAttachment>, ProtocolErrorDto> {
     let mut images = Vec::new();
     for att in attachments {
         match att.kind {
-            AttachmentKindDto::File | AttachmentKindDto::Selection | AttachmentKindDto::Symbol => {
+            AttachmentKindDto::File => {
+                let has_label = att.label.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let has_name = att.name.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if att.path.is_none() && !has_label && !has_name {
+                    return Err(ProtocolErrorDto {
+                        code: "invalid_attachment".into(),
+                        message: "File attachments require a workspace path or file label.".into(),
+                        retryable: false,
+                        ..Default::default()
+                    });
+                }
+            }
+            AttachmentKindDto::Selection | AttachmentKindDto::Symbol => {
                 if att.path.is_none() {
                     return Err(ProtocolErrorDto {
                         code: "invalid_attachment".into(),
-                        message:
-                            "File, selection, and symbol attachments require a workspace path."
-                                .into(),
+                        message: "Selection and symbol attachments require a workspace path."
+                            .into(),
                         retryable: false,
                         ..Default::default()
                     });
@@ -9269,6 +9296,13 @@ fn system_prompt_for_scope_with_mentions(
                 .path
                 .as_ref()
                 .map(|p| p.as_str())
+                .or_else(|| {
+                    attachment
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("<unknown>");
             section.push_str(&format!("\n- [{kind_label}] {path_str}"));
             if let Some(label) = attachment.label.as_deref().filter(|l| !l.trim().is_empty()) {
@@ -13535,6 +13569,12 @@ mod tests {
             FrontendEvent::BootstrapState(snapshot)
                 if snapshot.chat.sessions.is_empty() && snapshot.agent_sessions.is_empty()
         )));
+
+        // A fresh DesktopState pointed at the same workspace must not resurrect either session.
+        let reloaded = DesktopState::with_settings(skarn_settings::Settings::default());
+        reloaded.sessions().set_workspace_root(Some(root.clone()));
+        assert!(reloaded.bootstrap().agent_sessions.is_empty());
+        assert!(reloaded.bootstrap().chat.sessions.is_empty());
 
         let _ = std::fs::remove_dir_all(root);
     }

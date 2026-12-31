@@ -89,6 +89,27 @@ pub fn record_fatal(message: &str) {
     let _ = append_record(&log_dir(), &record);
 }
 
+/// Record a slow UI/runtime operation so future hangs leave actionable context
+/// in `<app-data>/logs/skarn.log` even without a panic or minidump.
+/// Silenced in unit tests to avoid touching the user's app-data log directory.
+pub fn record_stall(context: &str, elapsed_ms: u128) {
+    if cfg!(test) {
+        return;
+    }
+    let record = format_stall_record(context, elapsed_ms, &format_timestamp(SystemTime::now()));
+    let _ = append_record(&log_dir(), &record);
+}
+
+/// Pure formatter for [`record_stall`].
+pub fn format_stall_record(context: &str, elapsed_ms: u128, timestamp: &str) -> String {
+    format!(
+        "----- Skarn stall {timestamp} -----\n\
+         Context: {context}\n\
+         ElapsedMs: {elapsed_ms}\n\
+         ----- end stall -----\n\n"
+    )
+}
+
 /// Format one panic record. Pure so the hook's output shape is testable
 /// without inducing a real panic.
 pub fn format_panic_record(
@@ -362,5 +383,18 @@ mod tests {
             format_timestamp(UNIX_EPOCH + Duration::from_millis(1_234)),
             "1970-01-01T00:00:01.234Z"
         );
+    }
+
+    #[test]
+    fn stall_record_contains_context_elapsed_and_timestamp() {
+        let out = format_stall_record(
+            "dispatch_result:Discriminant(3)",
+            2_450,
+            "2026-12-31T08:16:54.000Z",
+        );
+        assert!(out.contains("----- Skarn stall 2026-12-31T08:16:54.000Z -----"));
+        assert!(out.contains("Context: dispatch_result:Discriminant(3)"));
+        assert!(out.contains("ElapsedMs: 2450"));
+        assert!(out.contains("----- end stall -----"));
     }
 }

@@ -5,6 +5,41 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
+This patch adds general file attachments to the composer and delivers media/file
+preview, transcript, editor window, session deletion, updater, and runtime
+fixes alongside opt-in performance instrumentation.
+[Compare v0.2.1 with v0.2.2](https://github.com/codeREDxbt/Skarn/compare/v0.2.1...v0.2.2) · [Published downloads](https://github.com/codeREDxbt/Skarn/releases/latest)
+
+### Added
+
+- **General File Attachments in Composer**: Added metadata-only drop, paste, and
+  file-picker attachment support for PDF, DOCX/DOC, TXT, MD, CSV, JSON, and
+  source code files alongside raster images via `skarn_protocol::AttachmentKindDto::File`
+  (`apps/skarn-gpui/src/file_attachments.rs`). Inside-workspace files retain
+  strict workspace-relative `WorkspacePath` values while external files pass
+  their normalized path in `AttachmentDto::label`.
+- **Opt-In Performance Instrumentation**: Added zero-overhead opt-in
+  `SKARN_PERF_LOG=1` instrumentation and stress benchmarks in
+  `apps/skarn-gpui/src/perf.rs`.
+
+### Fixed
+
+- **Legacy Session Deletion Tombstoning**: Tombstoned deleted legacy sessions
+  in `crates/skarn-ai/src/agent/session.rs` so removed sessions do not reappear
+  on reload.
+- **Media, File Preview & Desktop UI**: Updated media/file preview handling
+  (`apps/skarn-gpui/src/media_preview.rs`, `file_preview_pane.rs`,
+  `image_preview_window.rs`), editor window (`editor_window.rs`), markdown
+  rendering (`markdown.rs`), transcript (`transcript.rs`), sidebar
+  (`sidebar.rs`), settings modal (`settings_modal.rs`), stream pacer
+  (`stream_pacer.rs`), and updater (`updates.rs`,
+  `crates/skarn-ai/src/updates.rs`).
+- **Runtime & External Plane Hardening**: Fixed runtime event/session/state
+  handling, crash logging, CLI process handling, ACP plane, and Codex plane
+  paths (`crates/skarn-runtime/src/{acp_plane,cli_process,codex_plane,crash_log,events,sessions,state}.rs`).
+
 ## [0.2.1] - 2026-12-31
 
 This patch improves first-run setup, agent controls and Linux responsiveness.

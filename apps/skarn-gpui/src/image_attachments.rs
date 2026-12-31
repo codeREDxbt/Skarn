@@ -8,7 +8,9 @@
 //! - Safe `PreviewImageData` conversion for both the in-app lightbox and frameless `ImagePreviewWindow`
 
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -74,6 +76,8 @@ impl PendingImageAttachment {
             byte_size: self.byte_size,
             encoded_bytes: self.encoded_bytes.clone(),
             render_image: Arc::clone(&self.render_image),
+            decoded_image: None,
+            source_path: None,
         }
     }
 }
@@ -87,6 +91,7 @@ pub fn is_supported_image_path(path: &Path) -> bool {
 }
 
 /// Partition arbitrary dropped/pasted paths into `(accepted_images, rejected_paths)`.
+#[cfg(test)]
 pub fn filter_supported_image_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
@@ -511,6 +516,8 @@ pub fn preview_from_message_dto(
         },
         encoded_bytes: bytes,
         render_image,
+        decoded_image: None,
+        source_path: None,
     })
 }
 

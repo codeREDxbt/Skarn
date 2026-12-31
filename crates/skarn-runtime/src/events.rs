@@ -205,6 +205,10 @@ impl AgentsProjection {
         }
     }
 
+    pub fn remove_session(&mut self, session_id: &SessionId) {
+        self.sessions.remove(session_id);
+    }
+
     pub fn pending_questions(&self, session_id: &SessionId) -> Vec<ApprovalNeededDto> {
         self.sessions
             .get(session_id)

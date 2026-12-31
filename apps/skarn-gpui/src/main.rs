@@ -7,6 +7,7 @@ mod decisions_pane;
 mod diff_view;
 mod editor_window;
 mod explorer_pane;
+mod file_attachments;
 mod file_preview_pane;
 mod git_pane;
 mod image_attachments;
@@ -14,6 +15,7 @@ mod image_preview_window;
 mod inspector_pane;
 mod live_browser;
 mod markdown;
+mod media_preview;
 mod perf;
 mod question_card;
 mod runtime_bridge;
@@ -741,7 +743,7 @@ impl AgentsWindow {
                             .items_center()
                             .justify_center()
                             .child(
-                                img(data.render_image.clone())
+                                img(data.image_source())
                                     .size_full()
                                     .object_fit(ObjectFit::Contain),
                             ),
@@ -1204,7 +1206,7 @@ impl Render for AgentsWindow {
                             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                                 let dropped = paths.0.to_vec();
                                 this.composer
-                                    .update(cx, |c, cx| c.attach_image_paths(dropped, cx));
+                                    .update(cx, |c, cx| c.attach_paths(dropped, cx));
                             }))
                             .child(self.transcript.clone())
                             .child(self.composer.clone())

@@ -836,4 +836,479 @@ mod tests {
             "expected streamed multi-line response to overflow 320px viewport and show scrollbar"
         );
     }
+
+    fn stats_ms(samples: &mut [f64]) -> (f64, f64, f64) {
+        if samples.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = samples.len();
+        let pick = |pct: f64| -> f64 {
+            let idx = ((n as f64 * pct).ceil() as usize)
+                .saturating_sub(1)
+                .min(n - 1);
+            samples[idx]
+        };
+        (pick(0.50), pick(0.95), samples[n - 1])
+    }
+
+    fn make_15k_rust_source() -> String {
+        let mut out = String::with_capacity(600_000);
+        let mut lines = 0usize;
+        let mut idx = 0usize;
+        while lines < 15_000 {
+            let block = format!(
+                "/// Doc comment for item {idx}: stress-testing virtualized viewport and O(N) ops.\n\
+                 pub struct Item{idx} {{\n\
+                     pub id: u64,\n\
+                     pub label: String,\n\
+                 }}\n\
+                 impl Item{idx} {{\n\
+                     pub fn compute(&self, x: usize) -> usize {{\n\
+                         let msg = \"sample string literal {idx}\";\n\
+                         self.id as usize + x + msg.len()\n\
+                     }}\n\
+                 }}\n\n"
+            );
+            lines += block.lines().count();
+            out.push_str(&block);
+            idx += 1;
+        }
+        out
+    }
+
+    #[gpui::test]
+    async fn ui_rigorous_stress_editor_window_15k_lines(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            point, px, size, AppContext, Bounds, Modifiers, ScrollDelta, ScrollEvent,
+            VisualTestContext, WindowBounds, WindowOptions,
+        };
+        use skarn_protocol::{BufferId, BufferSnapshotDto, WorkspacePath};
+        use skarn_runtime::SkarnRuntime;
+        use std::sync::Arc;
+
+        let big_src = make_15k_rust_source();
+        let line_count = big_src.lines().count();
+        let byte_len = big_src.len();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        std::fs::write(ws.join("src/big.rs"), &big_src).expect("write big.rs");
+        let ws_path = ws.to_string_lossy().to_string();
+
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1280.0), px(820.0)),
+        };
+
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::register_global_keybindings(cx);
+                crate::editor_window::register_editor_window_keybindings(cx);
+                crate::code_editor::register_editor_keybindings(cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| {
+                            crate::runtime_bridge::RuntimeBridge::with_runtime(runtime, false, cx)
+                        });
+                        bridge.update(cx, |b, cx| {
+                            b.open_folder_at(ws_path.clone(), cx);
+                            b.open_file_tab("src/big.rs", cx);
+                        });
+                        cx.new(|cx| crate::editor_window::EditorWindow::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open editor window");
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| gpui::div());
+
+        // 1. Measure 60 consecutive scroll + draw frames on EditorWindow with 15k-line file open.
+        let mut frame_ms = Vec::with_capacity(60);
+        let center = point(px(640.0), px(410.0));
+        for i in 0..60usize {
+            let dy = if i < 40 { -200.0 } else { 200.0 };
+            let t0 = Instant::now();
+            vcx.simulate_event(ScrollEvent {
+                position: center,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+            vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| gpui::div());
+            vcx.run_until_parked();
+            frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (p50, p95, max) = stats_ms(&mut frame_ms);
+
+        // 2. Measure isolated O(N) cliffs directly on a 15k-line EditorTabDoc.
+        let snap = BufferSnapshotDto {
+            buffer_id: BufferId::new("stress_buf").expect("id"),
+            path: WorkspacePath::new("src/big.rs").expect("path"),
+            language: "rust".into(),
+            text: big_src,
+            version: 1,
+            dirty: false,
+            selection: None,
+        };
+        let mut doc = crate::code_editor::EditorTabDoc::from_snapshot(&snap);
+        let mut dirty_ms = Vec::with_capacity(60);
+        let mut word_ms = Vec::with_capacity(20);
+        let mut edit_ms = Vec::with_capacity(20);
+        for _ in 0..60 {
+            let t0 = Instant::now();
+            let _ = doc.is_dirty();
+            dirty_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            doc.move_word_right();
+            word_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            doc.replace_selection("x");
+            edit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (dp50, dp95, dmax) = stats_ms(&mut dirty_ms);
+        let (wp50, wp95, wmax) = stats_ms(&mut word_ms);
+        let (ep50, ep95, emax) = stats_ms(&mut edit_ms);
+
+        eprintln!(
+            "[STRESS:EDITOR_15K] lines={line_count} bytes={byte_len} scroll_60f(p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms) \
+             is_dirty_60x(p50={dp50:.2}ms p95={dp95:.2}ms max={dmax:.2}ms) \
+             move_word_right_20x(p50={wp50:.2}ms p95={wp95:.2}ms max={wmax:.2}ms) \
+             replace_selection_20x(p50={ep50:.2}ms p95={ep95:.2}ms max={emax:.2}ms)"
+        );
+    }
+
+    #[gpui::test]
+    async fn ui_rigorous_stress_bursty_markdown_streaming(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            point, px, size, AppContext, Bounds, VisualTestContext, WindowBounds, WindowOptions,
+        };
+        use skarn_protocol::{
+            AgentPhase, AgentStateDto, ChatDeltaDto, CoreInstanceId, EventEnvelope, FrontendEvent,
+            MessageId, RequestId, TurnId, PROTOCOL_VERSION,
+        };
+        use skarn_runtime::{RuntimeEvent, SkarnRuntime};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(900.0), px(600.0)),
+        };
+
+        let bridge_slot: std::rc::Rc<
+            std::cell::RefCell<Option<gpui::Entity<crate::runtime_bridge::RuntimeBridge>>>,
+        > = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_slot_init = bridge_slot.clone();
+
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::register_global_keybindings(cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| {
+                            crate::runtime_bridge::RuntimeBridge::with_runtime(runtime, false, cx)
+                        });
+                        bridge.update(cx, |b, cx| b.new_session(cx));
+                        *bridge_slot_init.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| crate::transcript::TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open transcript window");
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let tv = window.root(&mut vcx).expect("transcript root");
+        let bridge = bridge_slot.borrow().clone().expect("bridge");
+        let sid = bridge.read_with(&vcx, |b, _| b.active_session_id.clone().expect("sid"));
+        let req_id = RequestId::new("req_burst").unwrap();
+        let turn_id = TurnId::new("turn_burst").unwrap();
+        let msg_id = MessageId::new("msg_burst").unwrap();
+        let core_id = CoreInstanceId::new("core_burst").unwrap();
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![RuntimeEvent::AgentStateChanged {
+                        envelope: EventEnvelope {
+                            protocol_version: PROTOCOL_VERSION,
+                            workspace_id: None,
+                            core_instance_id: core_id.clone(),
+                            sequence: 1,
+                            request_id: Some(req_id.clone()),
+                            session_id: Some(sid.clone()),
+                            payload: FrontendEvent::AgentStateChanged(AgentStateDto {
+                                request_id: req_id.clone(),
+                                session_id: sid.clone(),
+                                turn_id: turn_id.clone(),
+                                state: AgentPhase::Thinking,
+                                tool_name: None,
+                            }),
+                        },
+                    }],
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        let chunks = [
+            "Paragraph chunk with **bold**, `inline_code()`, and a [link](https://example.com). ",
+            "More prose streaming rapidly across multiple lines.\n\n",
+            "## Section Heading\n\n| Key | Value | Status |\n| --- | --- | --- |\n| p50 | 1.2ms | ok |\n| p95 | 3.4ms | ok |\n\n",
+            "```rust\npub fn hot_loop(items: &[u64]) -> u64 {\n    items.iter().copied().sum()\n}\n```\n\n",
+        ];
+
+        let mut frame_ms = Vec::with_capacity(240);
+        for i in 0..200usize {
+            let seq = (i + 2) as u64;
+            let chunk = chunks[i % chunks.len()];
+            let t0 = Instant::now();
+            vcx.update(|_, cx| {
+                bridge.update(cx, |b, cx| {
+                    let _ = b.apply_runtime_events(
+                        vec![RuntimeEvent::TurnDelta {
+                            envelope: EventEnvelope {
+                                protocol_version: PROTOCOL_VERSION,
+                                workspace_id: None,
+                                core_instance_id: core_id.clone(),
+                                sequence: seq,
+                                request_id: Some(req_id.clone()),
+                                session_id: Some(sid.clone()),
+                                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                                    request_id: req_id.clone(),
+                                    session_id: sid.clone(),
+                                    turn_id: turn_id.clone(),
+                                    message_id: msg_id.clone(),
+                                    sequence: seq,
+                                    text: chunk.to_string(),
+                                }),
+                            },
+                        }],
+                        cx,
+                    );
+                    b.flush_stream_deltas(cx);
+                });
+            });
+            vcx.executor().advance_clock(Duration::from_millis(8));
+            vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| gpui::div());
+            vcx.run_until_parked();
+            frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Complete the turn so tail pacer flushes and settles immediately.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![RuntimeEvent::AgentStateChanged {
+                        envelope: EventEnvelope {
+                            protocol_version: PROTOCOL_VERSION,
+                            workspace_id: None,
+                            core_instance_id: core_id.clone(),
+                            sequence: 300,
+                            request_id: Some(req_id.clone()),
+                            session_id: Some(sid.clone()),
+                            payload: FrontendEvent::AgentStateChanged(AgentStateDto {
+                                request_id: req_id.clone(),
+                                session_id: sid.clone(),
+                                turn_id: turn_id.clone(),
+                                state: AgentPhase::Done,
+                                tool_name: None,
+                            }),
+                        },
+                    }],
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        let mut settle_ticks = 0usize;
+        for _ in 0..120 {
+            vcx.executor().advance_clock(Duration::from_millis(8));
+            vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| gpui::div());
+            vcx.run_until_parked();
+            settle_ticks += 1;
+            let active = bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations());
+            let (_, _, pacer_settled, fades) = tv.read_with(&vcx, |v, _| v.tail_pacer_snapshot());
+            if active == 0 && pacer_settled && fades == 0 {
+                break;
+            }
+        }
+        let active_after = bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations());
+        let (rev, tgt, pacer_settled, fades) = tv.read_with(&vcx, |v, _| v.tail_pacer_snapshot());
+        let (p50, p95, max) = stats_ms(&mut frame_ms);
+        eprintln!(
+            "[STRESS:STREAM_200] frame(p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms) \
+             settle_ticks={settle_ticks} active_after={active_after} pacer=(rev={rev},tgt={tgt},settled={pacer_settled},fades={fades})"
+        );
+        assert!(
+            pacer_settled && fades == 0,
+            "tail pacer must settle cleanly"
+        );
+        assert_eq!(
+            active_after, 0,
+            "active_animations must return to 0 on settle"
+        );
+
+        // Idle stability check across 10 subsequent idle ticks.
+        let notifies_before = tv.read_with(&vcx, |v, _| v.notify_count);
+        for _ in 0..10 {
+            vcx.executor().advance_clock(Duration::from_millis(16));
+            vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| gpui::div());
+            vcx.run_until_parked();
+        }
+        let notifies_after = tv.read_with(&vcx, |v, _| v.notify_count);
+        let active_idle = bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations());
+        assert_eq!(active_idle, 0, "idle window must keep 0 active animations");
+        assert_eq!(
+            notifies_after, notifies_before,
+            "idle ticks must not trigger extra TranscriptView notifies"
+        );
+    }
+
+    #[gpui::test]
+    async fn ui_rigorous_stress_resize_overview_popover_fuzz(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            point, px, size, AppContext, Bounds, VisualTestContext, WindowBounds, WindowOptions,
+        };
+        use skarn_runtime::SkarnRuntime;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1240.0), px(820.0)),
+        };
+
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::register_global_keybindings(cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let bridge = cx.new(|cx| {
+                            crate::runtime_bridge::RuntimeBridge::with_runtime(runtime, false, cx)
+                        });
+                        bridge.update(cx, |b, cx| b.new_session(cx));
+                        cx.new(|cx| crate::AgentsWindow::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open agents window");
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("root");
+        let bridge = root.read_with(&vcx, |w, _| w.bridge.clone());
+        vcx.run_until_parked();
+
+        // Fuzz right-inspector width across OVERVIEW_MIN_AGENT_PANE_PX (680px) + popovers 50x.
+        let mut frame_ms = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let t0 = Instant::now();
+            vcx.update(|_, cx| {
+                bridge.update(cx, |b, cx| {
+                    // Alternate narrow (<680px agent pane) and wide (>=680px agent pane).
+                    let width = if i % 2 == 0 {
+                        crate::runtime_bridge::OVERVIEW_MIN_AGENT_PANE_PX - 120.0
+                    } else {
+                        360.0
+                    };
+                    b.set_inspector_width(width, cx);
+                    match i % 5 {
+                        0 => b.toggle_overview_popover(cx),
+                        1 => b.toggle_inspector(cx),
+                        2 => b.toggle_sidebar(cx),
+                        3 => b.toggle_command_palette(cx),
+                        _ => b.open_inspector_overview_mode(cx),
+                    }
+                });
+            });
+            vcx.executor().advance_clock(Duration::from_millis(8));
+            vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| gpui::div());
+            vcx.run_until_parked();
+            frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Cleanly close transient overlays & verify zero leaks + zero active animations on settle.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.close_overview_popover(cx);
+                b.close_command_palette(cx);
+                b.close_inspector(cx);
+            });
+        });
+        let mut settle_ticks = 0usize;
+        for _ in 0..160 {
+            vcx.executor().advance_clock(Duration::from_millis(8));
+            vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| gpui::div());
+            vcx.run_until_parked();
+            settle_ticks += 1;
+            if bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations()) == 0 {
+                break;
+            }
+        }
+        let (ov_open, pal_open, active_after) = bridge.read_with(&vcx, |b, _| {
+            (
+                b.overview_popover_open,
+                b.command_palette_open,
+                b.frame_telemetry.active_animations(),
+            )
+        });
+        let (p50, p95, max) = stats_ms(&mut frame_ms);
+        eprintln!(
+            "[STRESS:RESIZE_FUZZ_50] frame(p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms) \
+             settle_ticks={settle_ticks} active_after={active_after} leaked=(overview={ov_open},palette={pal_open})"
+        );
+        assert!(
+            !ov_open && !pal_open,
+            "no popover/palette may remain leaked"
+        );
+        assert_eq!(active_after, 0, "active_animations must be 0 on settle");
+
+        // Idle stability check across 10 subsequent idle ticks.
+        for _ in 0..10 {
+            vcx.executor().advance_clock(Duration::from_millis(16));
+            vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| gpui::div());
+            vcx.run_until_parked();
+            assert_eq!(
+                bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations()),
+                0,
+                "idle tick must schedule 0 animations"
+            );
+        }
+    }
 }
