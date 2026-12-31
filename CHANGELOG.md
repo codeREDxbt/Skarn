@@ -5,6 +5,45 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
+Stability, Linux compatibility, multi-plane UX, and Wayland responsiveness patch
+release covering PRs #65–#67 (`Skarn-Setup-0.2.1.exe`,
+`skarn-0.2.1-x86_64-linux.tar.gz`, and `skarn_0.2.1_amd64.deb`).
+
+### Added
+
+- **Claude & Codex Reasoning Effort Controls (`#67`)**: Added discovery,
+  forwarding, and reconciliation for reasoning-effort modes across Claude Agent
+  and Codex execution planes.
+- **Responsive Overview & ACP `/swarm` Inspector (`#67`)**: Added a responsive
+  top-right Overview panel, live ACP swarm subagent inspector, and tighter
+  model-popover dismissal.
+
+### Fixed
+
+- **Wayland Main-Thread ANR Elimination (`#67`)**: Offloaded
+  `runtime.api_key_status()` (OS keyring / D-Bus Secret Service) from startup
+  and `refresh_runtime_caches()` onto `background_executor()` with in-flight
+  deduplication, moved `install_verified_update()` (`pkexec` / `tar`) out of
+  `this.update(cx, ...)`, and memoized `current_linux_install_kind()` with
+  `OnceLock`.
+- **Linux Agent Shell & Issues `#57`–`#63` (`#65`, `#67`)**: Switched the agent
+  bash tool to a POSIX shell on Unix (#57 — thanks @Vic-41148!), and resolved
+  Linux/cross-platform desktop integration, compaction, updater, and runtime
+  issues `#58`–`#63` alongside idle/launch cleanup hardening.
+- **First-Run Multi-Plane & Popover UX (`#67`)**: Fixed external-plane
+  readiness, model auto-switch, folderless permissions/terminal handling,
+  popover interactions, and instant thinking feedback.
+- **Security Policy Accuracy (`#64`)**: Updated `SECURITY.md` to accurately
+  document OS keyring primary storage alongside the `.api_key` plaintext
+  fallback (`crates/skarn-settings/src/keyring.rs`) and `brave_search_api_key`
+  (`crates/skarn-settings/src/settings.rs`).
+- **CI Determinism (`#67`)**: Fixed a race condition in
+  `plane_installer::tests::uninstall_command_removes_custom_dir_even_in_local_only_and_clears_state`
+  and isolated the right-inspector slide test from spawning a live OS PTY
+  reader thread inside `gpui_scheduler::TestScheduler`.
+
 ## [0.2.0] - 2026-12-30
 
 Multi-plane coding-agent release covering PRs #26–#55 (`Skarn-Setup-0.2.0.exe`,

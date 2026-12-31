@@ -996,7 +996,7 @@ trusted comment: tag:v0.2.1 repo:attacker/Skarn
     #[test]
     fn current_version_and_security_flags_match_v020() {
         let parsed = parse_semver_triple(CURRENT_VERSION).expect("valid semver triple");
-        assert_eq!(parsed, (0, 2, 0), "Current GPUI workspace version is 0.2.0");
+        assert_eq!(parsed, (0, 2, 1), "Current GPUI workspace version is 0.2.1");
         assert_eq!(
             latest_release_url(),
             "https://api.github.com/repos/codeREDxbt/Skarn/releases/latest"
