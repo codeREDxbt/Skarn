@@ -1149,6 +1149,7 @@ mod cases {
         // Verify workspace switcher sources render zero loud Untrusted pill badges.
         for src in [
             include_str!("mod.rs"),
+            include_str!("workspace_hud/isolation_section.rs"),
             include_str!("../sidebar.rs"),
             include_str!("../explorer_pane.rs"),
         ] {
