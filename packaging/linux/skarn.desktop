@@ -7,4 +7,5 @@ Icon=skarn
 Terminal=false
 Type=Application
 Categories=Development;IDE;
+MimeType=inode/directory;
 StartupWMClass=app.skarn.gpui

@@ -2822,6 +2822,8 @@ mod tests {
             description: None,
             base_id: Some("gemini-4-hydrogen".into()),
             effort: Some("high".into()),
+            supported_efforts: Vec::new(),
+            default_effort: None,
         };
 
         // Transition to Authenticated populates both PlaneDiscoveryCache and PlaneUpdateInfoDto.
@@ -2900,6 +2902,8 @@ mod tests {
             description: None,
             base_id: Some("gemini-helium".into()),
             effort: Some("medium".into()),
+            supported_efforts: Vec::new(),
+            default_effort: None,
         };
         updater.discovery_cache().replace(
             &pid,

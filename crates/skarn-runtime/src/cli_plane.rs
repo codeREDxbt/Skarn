@@ -335,21 +335,17 @@ impl ExecutionPlane for ExternalCliPlane {
             .unwrap_or_else(|p| p.into_inner())
             .insert(request.request_id.clone(), cancel_tx);
 
-        let mut args = (self.spec.build_args)(&request.payload.prompt);
-        if self.spec.kind == PlaneKind::ClaudeAgentCli {
-            for flag in claude_permission_args(request.payload.mode) {
-                args.push((*flag).to_owned());
-            }
-            if let Some(model_arg) = request
-                .payload
-                .model_id
-                .as_deref()
-                .and_then(sanitize_claude_model_arg)
-            {
-                args.push("--model".to_owned());
-                args.push(model_arg);
-            }
-        }
+        let base_args = (self.spec.build_args)(&request.payload.prompt);
+        let args = if self.spec.kind == PlaneKind::ClaudeAgentCli {
+            build_claude_turn_args(
+                base_args,
+                request.payload.mode,
+                request.payload.model_id.as_deref(),
+                request.payload.reasoning_effort.as_deref(),
+            )
+        } else {
+            base_args
+        };
         let prompt = request.payload.prompt;
         let env_pairs = self.spec.fixed_env.clone();
         let auth_guidance = self.spec.auth_guidance.clone();
@@ -525,12 +521,48 @@ fn sanitize_claude_model_arg(raw: &str) -> Option<String> {
         return None;
     }
     if lower.starts_with("claude")
-        || matches!(lower.as_str(), "sonnet" | "opus" | "haiku" | "opusplan")
+        || matches!(
+            lower.as_str(),
+            "sonnet" | "opus" | "haiku" | "fable" | "opusplan" | "best"
+        )
     {
         Some(trimmed.to_owned())
     } else {
         None
     }
+}
+
+/// Strictly allow only the effort levels verified from `claude --help`:
+/// `low`, `medium`, `high`, `xhigh`, `max`.
+fn sanitize_claude_effort_arg(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if crate::plane_discovery::CLAUDE_SUPPORTED_EFFORTS.contains(&lower.as_str()) {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+/// Build CLI arguments for a single Claude Agent turn with sanitized permission,
+/// `--model`, and `--effort` flags.
+fn build_claude_turn_args(
+    mut args: Vec<String>,
+    mode: skarn_protocol::AgentModeDto,
+    model_id: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Vec<String> {
+    for flag in claude_permission_args(mode) {
+        args.push((*flag).to_owned());
+    }
+    if let Some(model_arg) = model_id.and_then(sanitize_claude_model_arg) {
+        args.push("--model".to_owned());
+        args.push(model_arg);
+    }
+    if let Some(effort_arg) = reasoning_effort.and_then(sanitize_claude_effort_arg) {
+        args.push("--effort".to_owned());
+        args.push(effort_arg);
+    }
+    args
 }
 
 struct TurnOutcome {
@@ -1489,5 +1521,44 @@ mod tests {
         assert_eq!(sanitize_claude_model_arg("openai/gpt-5.4"), None);
         assert_eq!(sanitize_claude_model_arg("meta/llama-3.3-70b"), None);
         assert_eq!(sanitize_claude_model_arg("claude sonnet"), None);
+    }
+
+    #[test]
+    fn sanitize_and_forward_claude_effort_flag() {
+        for level in ["low", "medium", "high", "xhigh", "max"] {
+            let args = build_claude_turn_args(
+                vec!["-p".to_owned()],
+                skarn_protocol::AgentModeDto::Review,
+                Some("sonnet"),
+                Some(&level.to_ascii_uppercase()),
+            );
+            let idx = args
+                .iter()
+                .position(|a| a == "--effort")
+                .expect("--effort flag present");
+            assert_eq!(args.get(idx + 1).map(String::as_str), Some(level));
+        }
+
+        for invalid in [
+            "",
+            "none",
+            "minimal",
+            "ultra",
+            "persistent",
+            "--effort",
+            "high;id",
+        ] {
+            assert_eq!(sanitize_claude_effort_arg(invalid), None);
+            let args = build_claude_turn_args(
+                vec!["-p".to_owned()],
+                skarn_protocol::AgentModeDto::Review,
+                Some("opus"),
+                Some(invalid),
+            );
+            assert!(
+                !args.iter().any(|a| a == "--effort"),
+                "invalid effort {invalid:?} must be omitted"
+            );
+        }
     }
 }

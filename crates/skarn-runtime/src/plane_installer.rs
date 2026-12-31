@@ -2768,7 +2768,9 @@ mod tests {
         ))
         .expect("uninstall must be allowed in local_only mode");
 
-        // Wait for directory removal and discovery cache clearing.
+        // Wait for directory removal, discovery cache clearing, override clearing,
+        // and install-state removal (the callback clears discovery before updating
+        // `settings_view`, and `installer.states.remove` runs right after).
         crate::async_rt::block_on(async {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -2777,6 +2779,10 @@ mod tests {
                             .plane_updater()
                             .cached_discovery(&PlaneId::antigravity_acp())
                             .is_none()
+                        && rt.bootstrap().settings.plane_binaries.antigravity.is_none()
+                        && !rt
+                            .plane_installs_map()
+                            .contains_key(&PlaneId::antigravity_acp())
                     {
                         break;
                     }
@@ -2784,7 +2790,9 @@ mod tests {
                 }
             })
             .await
-            .expect("uninstall should remove custom dir and clear discovery cache");
+            .expect(
+                "uninstall should remove custom dir, clear discovery cache, clear override, and clear install state",
+            );
         });
 
         assert!(

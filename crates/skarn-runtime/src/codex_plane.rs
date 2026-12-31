@@ -398,9 +398,7 @@ impl ExecutionPlane for CodexAppServerPlane {
             .payload
             .reasoning_effort
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 32 && !s.chars().any(char::is_control))
-            .map(str::to_owned);
+            .and_then(sanitize_codex_effort_arg);
 
         crate::async_rt::spawn(async move {
             let (outcome, reusable_conn) = run_codex_turn(CodexTurnCtx {
@@ -1045,11 +1043,55 @@ fn sanitize_codex_model_arg(raw: &str) -> Option<String> {
         || leaf.starts_with("o1")
         || leaf.starts_with("o3")
         || leaf.starts_with("o4")
+        || leaf.starts_with("o5")
+        || leaf.starts_with("computer-use")
     {
         Some(trimmed.to_owned())
     } else {
         None
     }
+}
+
+/// Sanitize a Codex App Server `turn/start` `effort` override (non-empty token
+/// advertised by `model/list` `supportedReasoningEfforts`, e.g. `low`, `high`,
+/// `xhigh`, `max`, `ultra`, `persistent`).
+fn sanitize_codex_effort_arg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn build_codex_turn_start_params(
+    thread_id: &str,
+    prompt: &str,
+    approval_policy: &str,
+    model_id: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Value {
+    let mut turn_params = json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": prompt }],
+        "approvalPolicy": approval_policy,
+    });
+    if let Some(obj) = turn_params.as_object_mut() {
+        if let Some(model) = model_id.and_then(sanitize_codex_model_arg) {
+            obj.insert("model".to_owned(), json!(model));
+        }
+        if let Some(effort) = reasoning_effort.and_then(sanitize_codex_effort_arg) {
+            obj.insert("effort".to_owned(), json!(effort));
+        }
+    }
+    turn_params
 }
 
 /// Map Skarn's permission mode onto Codex App Server `(approvalPolicy, sandbox)`.
@@ -1586,19 +1628,13 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
     let turn_rpc_id = conn.next_id();
     let (turn_approval_policy, _) =
         codex_permission_params(effective_codex_mode(&ctx.live_mode, ctx.mode));
-    let mut turn_params = json!({
-        "threadId": conn.thread_id,
-        "input": [{ "type": "text", "text": ctx.prompt }],
-        "approvalPolicy": turn_approval_policy,
-    });
-    if let Some(obj) = turn_params.as_object_mut() {
-        if let Some(ref model) = ctx.model_id {
-            obj.insert("model".to_owned(), json!(model));
-        }
-        if let Some(ref effort) = ctx.reasoning_effort {
-            obj.insert("effort".to_owned(), json!(effort));
-        }
-    }
+    let turn_params = build_codex_turn_start_params(
+        &conn.thread_id,
+        &ctx.prompt,
+        turn_approval_policy,
+        ctx.model_id.as_deref(),
+        ctx.reasoning_effort.as_deref(),
+    );
     let turn_req = json!({
         "jsonrpc": "2.0",
         "id": turn_rpc_id,
@@ -2475,5 +2511,54 @@ mod tests {
         assert_eq!(sanitize_codex_model_arg("--model"), None);
         assert_eq!(sanitize_codex_model_arg("claude-sonnet-4-6"), None);
         assert_eq!(sanitize_codex_model_arg("nvidia/nemotron-4-340b"), None);
+    }
+
+    #[test]
+    fn codex_turn_start_params_forwards_sanitized_effort() {
+        for effort in [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ] {
+            let params = build_codex_turn_start_params(
+                "thread-1",
+                "hi",
+                "on-request",
+                Some("gpt-6.3-astra"),
+                Some(effort),
+            );
+            assert_eq!(
+                params.get("model").and_then(Value::as_str),
+                Some("gpt-6.3-astra")
+            );
+            assert_eq!(params.get("effort").and_then(Value::as_str), Some(effort));
+        }
+
+        for invalid in ["", "   ", "--effort", "high depth", "high\nfoo"] {
+            let params = build_codex_turn_start_params(
+                "thread-1",
+                "hi",
+                "on-request",
+                Some("gpt-6.3-astra"),
+                Some(invalid),
+            );
+            assert!(
+                params.get("effort").is_none(),
+                "invalid Codex effort {invalid:?} must be omitted"
+            );
+        }
+
+        let params_none = build_codex_turn_start_params(
+            "thread-1",
+            "hi",
+            "on-request",
+            Some("gpt-6.3-astra"),
+            None,
+        );
+        assert!(params_none.get("effort").is_none());
     }
 }

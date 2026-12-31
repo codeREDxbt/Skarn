@@ -19,6 +19,15 @@ pub struct SubmitUserQuestionAnswer {
     pub text: Option<String>,
 }
 
+/// Metadata describing a single worker thread enriched from an ACP swarm `plan.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmWorkerMeta {
+    pub id: String,
+    pub title: String,
+    pub task_preview: Option<String>,
+    pub task_count: usize,
+}
+
 /// Shell-agnostic runtime event broadcast to any attached UI shell (Tauri IPC
 /// forwarder, future GPUI entity observers, headless runners).
 #[derive(Debug, Clone)]
@@ -91,6 +100,13 @@ pub enum RuntimeEvent {
         elapsed_ms: u64,
         summary: String,
     },
+    /// Event-driven ACP swarm plan metadata (`plan.json`) for the active session.
+    SwarmPlanUpdated {
+        parent_session_id: SessionId,
+        goal_title: Option<String>,
+        goal_line: Option<String>,
+        workers: Vec<SwarmWorkerMeta>,
+    },
     /// Cross-surface agent preferences synchronization (`skarn://agent-preferences`).
     AgentPreferencesUpdated(AgentPreferences),
 }
@@ -135,6 +151,7 @@ impl RuntimeEvent {
             Self::SubagentStarted { .. }
             | Self::SubagentProgress { .. }
             | Self::SubagentFinished { .. }
+            | Self::SwarmPlanUpdated { .. }
             | Self::AgentPreferencesUpdated(_) => None,
         }
     }
@@ -153,6 +170,7 @@ impl RuntimeEvent {
             Self::SubagentStarted { .. }
             | Self::SubagentProgress { .. }
             | Self::SubagentFinished { .. }
+            | Self::SwarmPlanUpdated { .. }
             | Self::AgentPreferencesUpdated(_) => None,
         }
     }
@@ -263,7 +281,10 @@ impl AgentsProjection {
                 session.launch_state = None;
                 Some(AgentTimelineEventDto::ToolCallStarted(dto.clone()))
             }
-            ToolResult(dto) => Some(AgentTimelineEventDto::ToolResult(dto.clone())),
+            ToolResult(dto) => {
+                session.launch_state = None;
+                Some(AgentTimelineEventDto::ToolResult(dto.clone()))
+            }
             ChatCompleted(dto) => {
                 session.launch_state = None;
                 session.approvals.retain(|_, approval| {

@@ -4624,8 +4624,8 @@ impl SkarnRuntime {
     }
 
     /// Persist the permission mode for the currently open workspace (or update the global
-    /// default when in Scratch / No Project mode). Refuses `Auto` / `Autopilot` while
-    /// a workspace is open and untrusted, or when in Scratch mode.
+    /// default when in Scratch / No Project mode). Refuses `Auto` / `Autopilot` only while
+    /// a workspace folder IS open and untrusted.
     pub fn set_permission_mode(
         &self,
         mode: skarn_protocol::AgentModeDto,
@@ -4635,24 +4635,13 @@ impl SkarnRuntime {
             skarn_protocol::AgentModeDto::Auto | skarn_protocol::AgentModeDto::Autopilot
         );
         let ws_id = self.current_workspace_id();
-        if elevated {
-            if ws_id.is_none() {
-                return Err(ProtocolErrorDto {
-                    code: "scratch_workspace".into(),
-                    message: "Open and trust a project folder before enabling Auto or Autopilot."
-                        .into(),
-                    retryable: false,
-                    ..Default::default()
-                });
-            }
-            if !self.trust.is_trusted() {
-                return Err(ProtocolErrorDto {
-                    code: "workspace_untrusted".into(),
-                    message: "Trust this workspace before enabling Auto or Autopilot.".into(),
-                    retryable: false,
-                    ..Default::default()
-                });
-            }
+        if elevated && ws_id.is_some() && !self.trust.is_trusted() {
+            return Err(ProtocolErrorDto {
+                code: "workspace_untrusted".into(),
+                message: "Trust this workspace before enabling Auto or Autopilot.".into(),
+                retryable: false,
+                ..Default::default()
+            });
         }
         if let Some(ws_id) = ws_id {
             let mut overrides = load_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id);
@@ -4830,6 +4819,19 @@ impl SkarnRuntime {
                 retryable: false,
                 ..Default::default()
             })
+    }
+
+    /// Persist a session-scoped model ID without mutating the global Native Skarn
+    /// BYOK `settings.skarn.active_model` setting (used for external coding planes).
+    pub fn set_session_model_only(
+        &self,
+        session_id: &SessionId,
+        model_id: Option<&str>,
+    ) -> Result<(), ProtocolErrorDto> {
+        self.sessions.set_session_model_only(session_id, model_id)?;
+        let snapshot = self.bootstrap();
+        self.record_event(FrontendEvent::BootstrapState(Box::new(snapshot)), None);
+        Ok(())
     }
 
     pub fn persist_skarn_connection(
@@ -5654,7 +5656,10 @@ impl SkarnRuntime {
             FrontendCommand::StopChat {
                 request_id: command_request,
             } => {
-                let target_session = envelope.session_id.clone();
+                let target_session = envelope
+                    .session_id
+                    .clone()
+                    .or_else(|| self.sessions.session_id_for_request(&command_request));
                 self.sessions
                     .stop_chat(&command_request, envelope.session_id)?;
                 if let Some(session_id) = target_session {
@@ -6322,24 +6327,18 @@ impl SkarnRuntime {
                 })?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
-            // Phase 10 — the embedded terminal. Create needs an open
-            // workspace (the shell's cwd) and emits TerminalCreated through
-            // the same event log every other stream uses. Input/resize/close
-            // name a live session; an unknown id is a typed error rather than
-            // a silent no-op.
+            // Phase 10 — the embedded terminal. When a workspace is open,
+            // root the shell there; in folderless ("No project") mode, default
+            // to the user's home directory. Input/resize/close name a live
+            // session; an unknown id is a typed error rather than a silent no-op.
             FrontendCommand::TerminalCreate {
                 request_id: _request_id,
                 cols,
                 rows,
             } => {
-                let root =
-                    self.active_effective_workspace_root()
-                        .ok_or_else(|| ProtocolErrorDto {
-                            code: "no_workspace".into(),
-                            message: "Open a folder first.".into(),
-                            retryable: false,
-                            ..Default::default()
-                        })?;
+                let root = self
+                    .active_effective_workspace_root()
+                    .unwrap_or_else(crate::terminal::default_terminal_cwd);
                 let log = Arc::clone(&self.log);
                 let emit: crate::terminal::Emit = Arc::new(move |event| log.record(event, None));
                 self.terminals.create(&emit, &root, cols, rows)?;
@@ -8584,8 +8583,11 @@ pub fn validate_provider_base_url(raw: &str) -> Result<String, ProtocolErrorDto>
 }
 
 fn mask_key(key: &str) -> String {
-    if key.len() > 8 {
-        format!("{}••••{}", &key[..4], &key[key.len().saturating_sub(4)..])
+    let char_count = key.chars().count();
+    if char_count > 8 {
+        let prefix: String = key.chars().take(4).collect();
+        let suffix: String = key.chars().skip(char_count - 4).collect();
+        format!("{prefix}••••{suffix}")
     } else {
         "••••".to_string()
     }
@@ -14123,24 +14125,82 @@ mod tests {
     // Phase 10 — the embedded terminal through the real dispatch path.
     // ------------------------------------------------------------------
 
+    #[test]
+    fn folderless_permission_modes_allow_auto_and_autopilot_while_untrusted_folder_blocks() {
+        let dir = tempfile::tempdir().expect("settings tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let state = SkarnRuntime::from_settings_path(settings_path);
+
+        // No project open: Review, Auto, and Autopilot all persist cleanly.
+        assert_eq!(
+            state
+                .set_permission_mode(skarn_protocol::AgentModeDto::Auto)
+                .expect("auto allowed in No project mode"),
+            skarn_protocol::AgentModeDto::Auto
+        );
+        assert_eq!(
+            state
+                .set_permission_mode(skarn_protocol::AgentModeDto::Autopilot)
+                .expect("autopilot allowed in No project mode"),
+            skarn_protocol::AgentModeDto::Autopilot
+        );
+        assert_eq!(
+            state.effective_permission_mode(),
+            skarn_protocol::AgentModeDto::Autopilot
+        );
+
+        // Opening an untrusted folder MUST still gate Auto / Autopilot.
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        state
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: ws.path().to_string_lossy().to_string(),
+                },
+            ))
+            .expect("open folder");
+        let err = state
+            .set_permission_mode(skarn_protocol::AgentModeDto::Auto)
+            .expect_err("untrusted folder blocks Auto");
+        assert_eq!(err.code, "workspace_untrusted");
+    }
+
     #[cfg(windows)]
     #[test]
     fn terminal_commands_are_workspace_scoped_and_die_on_a_switch() {
         let state = SkarnRuntime::with_settings(skarn_settings::Settings::default());
 
-        // No open workspace: create answers the typed `no_workspace`.
-        let error = state
+        // No open workspace: create succeeds rooted at default home cwd.
+        state
             .dispatch_result(envelope(
                 &state,
                 FrontendCommand::TerminalCreate {
-                    request_id: RequestId::new("terminal-request").expect("valid id"),
+                    request_id: RequestId::new("terminal-request-home").expect("valid id"),
                     cols: 80,
                     rows: 24,
                 },
             ))
-            .expect_err("terminal needs a workspace");
-        assert_eq!(error.code, "no_workspace");
-        assert!(!error.retryable);
+            .expect("folderless terminal starts");
+        let home_created = state
+            .events_after(0)
+            .into_iter()
+            .find_map(|event| match event.payload {
+                FrontendEvent::TerminalCreated(created) => Some(created),
+                _ => None,
+            })
+            .expect("folderless terminal_created was emitted");
+        assert!(
+            std::path::PathBuf::from(&home_created.cwd).is_dir(),
+            "folderless terminal cwd must exist"
+        );
+        state
+            .dispatch_result(envelope(
+                &state,
+                FrontendCommand::TerminalClose {
+                    terminal_id: home_created.terminal_id,
+                },
+            ))
+            .expect("folderless terminal closes");
 
         let first = tempfile::tempdir().expect("first workspace");
         state
@@ -14167,10 +14227,11 @@ mod tests {
         let created = state
             .events_after(0)
             .into_iter()
-            .find_map(|event| match event.payload {
+            .filter_map(|event| match event.payload {
                 FrontendEvent::TerminalCreated(created) => Some(created),
                 _ => None,
             })
+            .last()
             .expect("terminal_created was emitted");
         assert_eq!(
             std::path::PathBuf::from(&created.cwd),
@@ -15401,6 +15462,8 @@ mod tests {
                 description: None,
                 base_id: Some("mock-model".into()),
                 effort: Some("high".into()),
+                supported_efforts: Vec::new(),
+                default_effort: None,
             }],
             Some("Loaded 1 model".into()),
         );
@@ -15490,6 +15553,8 @@ mod tests {
                 description: None,
                 base_id: None,
                 effort: None,
+                supported_efforts: Vec::new(),
+                default_effort: None,
             }],
             Some("Sign-in required".into()),
         );
@@ -15672,5 +15737,15 @@ mod tests {
         assert_eq!(guarded.groups[0].windows.len(), 2);
         assert!((guarded.groups[0].windows[0].remaining_percent - 0.0).abs() < 0.01);
         assert!((guarded.groups[0].windows[1].remaining_percent - 33.44).abs() < 0.01);
+    }
+
+    #[test]
+    fn mask_key_handles_non_ascii_and_short_keys_without_panicking() {
+        assert_eq!(mask_key(""), "••••");
+        assert_eq!(mask_key("abcd"), "••••");
+        assert_eq!(mask_key("12345678"), "••••");
+        assert_eq!(mask_key("é€abcdefghij"), "é€ab••••ghij");
+        assert_eq!(mask_key("🔑🚀🔥✨abcde"), "🔑🚀🔥✨••••bcde");
+        assert_eq!(mask_key("日本語テスト文字列1234567890"), "日本語テ••••7890");
     }
 }

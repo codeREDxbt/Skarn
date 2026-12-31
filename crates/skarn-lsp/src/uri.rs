@@ -15,7 +15,11 @@ use std::path::{Path, PathBuf};
 /// unreserved/path-allowed set, so URIs stay ASCII-clean and any server's
 /// URI parser can read them back.
 pub fn path_to_uri(path: &Path) -> String {
-    let slashed = path.to_string_lossy().replace('\\', "/");
+    let slashed: Cow<'_, str> = if cfg!(windows) {
+        Cow::Owned(path.to_string_lossy().replace('\\', "/"))
+    } else {
+        path.to_string_lossy()
+    };
     let normalized = strip_verbatim(&slashed);
     // A POSIX path already carries its leading '/', so the prefix stays
     // `file://` (three slashes total); a Windows drive path gets the third
@@ -164,6 +168,11 @@ mod tests {
         let uri = path_to_uri(path);
         assert_eq!(uri, "file:///repo/crates/buffer.rs");
         assert_eq!(uri_to_path(&uri).as_deref(), Some(path));
+
+        let with_backslash = Path::new(r"/repo/a\b.txt");
+        let bs_uri = path_to_uri(with_backslash);
+        assert_eq!(bs_uri, "file:///repo/a%5Cb.txt");
+        assert_eq!(uri_to_path(&bs_uri).as_deref(), Some(with_backslash));
     }
 
     #[test]

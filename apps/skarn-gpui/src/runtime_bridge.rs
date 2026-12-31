@@ -509,10 +509,29 @@ pub const INSPECTOR_MAX_WIDTH_PX: f32 = 560.0;
 pub const INSPECTOR_MAX_WIDTH_FLOOR_PX: f32 = 480.0;
 pub const COMPOSER_MIN_WIDTH_PX: f32 = 360.0;
 pub const TRANSCRIPT_MIN_WIDTH_PX: f32 = 480.0;
+/// Minimum Agent pane width required to display the floating top-right Overview panel.
+/// Cleanly above `TRANSCRIPT_MIN_WIDTH_PX` (`480px`) so the panel stays visible when the
+/// right sidebar opens at default width on normal viewports and auto-hides before crowding.
+pub const OVERVIEW_MIN_AGENT_PANE_PX: f32 = 680.0;
 pub const INSPECTOR_EXPANDED_RATIO: f32 = 0.68;
 pub const INSPECTOR_EXPANDED_MIN_PX: f32 = 680.0;
 pub const INSPECTOR_PERSIST_MAX_WIDTH_PX: f32 = 2400.0;
 pub const INSPECTOR_AUTO_SURFACE_MIN_VIEWPORT_PX: f32 = 1280.0;
+
+/// Pure visibility gate for the floating top-right Overview panel inside the Agent pane.
+/// Preserves `overview_open` as user intent when the right sidebar opens for other tools
+/// (Changes, Files, Terminal, Decisions, Workflows); hides only when Overview is docked
+/// into the inspector or when the Agent pane narrows below `OVERVIEW_MIN_AGENT_PANE_PX`.
+pub fn should_show_floating_overview(
+    overview_open: bool,
+    inspector_open: bool,
+    inspector_overview_mode: bool,
+    agent_pane_w: f32,
+) -> bool {
+    overview_open
+        && !(inspector_open && inspector_overview_mode)
+        && agent_pane_w >= OVERVIEW_MIN_AGENT_PANE_PX
+}
 
 /// Dynamic upper bound for the Right Inspector given the current window viewport width
 /// and whether the left sidebar is open, keeping the transcript/composer at least `360px`.
@@ -594,6 +613,12 @@ pub struct SubagentCardState {
     pub elapsed_ms: u64,
     pub logs: Vec<SubagentLogEntry>,
     pub stop_requested: bool,
+    /// Optional short task preview enriched from ACP swarm `plan.json`.
+    pub task_preview: Option<String>,
+    /// Number of assigned tasks for this worker in ACP swarm `plan.json`.
+    pub task_count: usize,
+    /// True while this worker is parked on a pending permission request.
+    pub awaiting_approval: bool,
 }
 
 impl SubagentCardState {
@@ -611,6 +636,7 @@ impl SubagentCardState {
     pub const fn status_label(&self) -> &'static str {
         match self.status {
             None if self.stop_requested => "Stopping",
+            None if self.awaiting_approval => "Approval",
             None => "Running",
             Some(status) => status.label(),
         }
@@ -1161,17 +1187,66 @@ impl StartupSurface {
 
     /// Parse explicit `--agents`, `--editor`, or `--both` CLI overrides.
     pub fn from_cli_args(args: impl IntoIterator<Item = String>) -> Option<Self> {
+        Self::parse_cli_args(args).0
+    }
+
+    /// Parse explicit surface flags (`--agents`, `--editor`, `--both`) and an
+    /// optional positional workspace path (e.g. from `Exec=skarn %F`).
+    /// Existing directories open directly; existing files resolve to their
+    /// parent directory; invalid or nonexistent paths are ignored safely.
+    pub fn parse_cli_args(
+        args: impl IntoIterator<Item = String>,
+    ) -> (Option<Self>, Option<String>) {
         let mut chosen = None;
+        let mut workspace_path = None;
+        let mut after_double_dash = false;
         for arg in args {
-            match arg.as_str() {
-                "--agents" => chosen = Some(Self::Agents),
-                "--editor" => chosen = Some(Self::Editor),
-                "--both" => chosen = Some(Self::Both),
-                _ => {}
+            if !after_double_dash {
+                match arg.as_str() {
+                    "--agents" => {
+                        chosen = Some(Self::Agents);
+                        continue;
+                    }
+                    "--editor" => {
+                        chosen = Some(Self::Editor);
+                        continue;
+                    }
+                    "--both" => {
+                        chosen = Some(Self::Both);
+                        continue;
+                    }
+                    "--" => {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    s if s.starts_with('-') => continue,
+                    _ => {}
+                }
+            }
+            if workspace_path.is_none() {
+                if let Some(resolved) = resolve_cli_workspace_path(Path::new(&arg)) {
+                    workspace_path = Some(resolved);
+                }
             }
         }
-        chosen
+        (chosen, workspace_path)
     }
+}
+
+fn resolve_cli_workspace_path(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let target = if meta.is_dir() {
+        path
+    } else if meta.is_file() {
+        path.parent().filter(|p| !p.as_os_str().is_empty())?
+    } else {
+        return None;
+    };
+    let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    Some(skarn_fs::strip_verbatim_prefix(&canonical.to_string_lossy()).into_owned())
 }
 
 /// Explicit active workspace representation (`None` = `Scratch / No Project` mode).
@@ -2369,6 +2444,7 @@ pub fn build_transcript_items_with_timings(
     }
 
     let session_running = session.active_request_id.is_some()
+        || session.launch_state.is_some()
         || matches!(
             session.state.as_ref().map(|s| s.state),
             Some(AgentPhase::Thinking | AgentPhase::RunningTool | AgentPhase::AwaitingApproval)
@@ -2385,7 +2461,7 @@ pub fn build_transcript_items_with_timings(
                                        events: &[AgentTimelineEventDto],
                                        is_last_slot: bool|
      -> Option<TranscriptItem> {
-        if durable_msgs.is_empty() && events.is_empty() {
+        if durable_msgs.is_empty() && events.is_empty() && !(is_last_slot && session_running) {
             return None;
         }
 
@@ -2709,7 +2785,7 @@ pub fn build_transcript_items_with_timings(
             Box::new(w)
         });
 
-        if work.is_some() || !final_prose.trim().is_empty() || error.is_some() {
+        if work.is_some() || !final_prose.trim().is_empty() || error.is_some() || is_streaming {
             Some(TranscriptItem::AssistantTurn {
                 id: format!("turn-{canonical_turn_id}"),
                 turn_id: canonical_turn_id,
@@ -2870,6 +2946,17 @@ pub fn resolve_effective_reasoning_effort(
 ) -> Option<String> {
     if capability.kind == ReasoningKindDto::None {
         return None;
+    }
+    // Preserve exact model-advertised levels (e.g. Codex `ultra`, `persistent`)
+    // before falling back to `skarn_ai`'s REST API effort table.
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched) = capability
+            .supported_levels
+            .iter()
+            .find(|lvl| lvl.eq_ignore_ascii_case(req))
+        {
+            return Some(matched.clone());
+        }
     }
     let ai_cap = skarn_ai::ReasoningCapability {
         kind: match capability.kind {
@@ -3463,6 +3550,9 @@ pub struct RuntimeBridge {
     pub draft_plane_id: Option<skarn_protocol::PlaneId>,
     /// Draft model id selected while `active_session_id == None`.
     pub draft_model_id: Option<String>,
+    pub last_model_by_plane: HashMap<skarn_protocol::PlaneId, String>,
+    /// Last user-selected valid reasoning effort remembered per `(plane_id, model_id)`.
+    pub last_effort_by_plane_model: HashMap<(skarn_protocol::PlaneId, String), String>,
     /// Draft reasoning effort selected while `active_session_id == None`.
     pub draft_reasoning_effort: Option<String>,
     pub permission_mode: AgentModeDto,
@@ -3541,6 +3631,8 @@ pub struct RuntimeBridge {
     pub focused_subagent_id: Option<String>,
     pub subagents: BTreeMap<String, SubagentCardState>,
     pub subagent_order: Vec<String>,
+    /// Latest event-driven ACP swarm goal `(title, line)` per parent session.
+    pub swarm_goals: HashMap<SessionId, (Option<String>, Option<String>)>,
     pub agents_selected_diff: Option<(String, bool)>,
     pub file_preview: Option<FilePreviewState>,
     pub file_preview_revision: u64,
@@ -3596,6 +3688,9 @@ pub struct RuntimeBridge {
     // Cached runtime snapshots to keep render()/observer hot paths free of CredReadW,
     // %PATH% scans, and Path::is_dir() syscalls.
     cached_api_key_status: ApiKeyStatusDto,
+    api_key_status_refresh_gen: u64,
+    api_key_status_in_flight: bool,
+    api_key_status_needs_recheck: bool,
     cached_planes: Vec<skarn_protocol::PlaneDescriptor>,
     cached_dir_exists: std::cell::RefCell<HashMap<String, bool>>,
 
@@ -3611,6 +3706,7 @@ pub struct RuntimeBridge {
 
     _event_task: Task<()>,
     _boot_probe_task: Task<()>,
+    _api_key_status_task: Task<()>,
     _connect_task: Task<()>,
     _toast_task: Task<()>,
     _update_task: Task<()>,
@@ -3969,7 +4065,15 @@ impl RuntimeBridge {
                 last_auto_opened_task_turn_key.insert(sid, Self::session_task_turn_key(session));
             }
         }
-        let cached_api_key_status = runtime.api_key_status();
+        let cached_api_key_status = ApiKeyStatusDto {
+            connected: false,
+            has_key: false,
+            source: "none".to_string(),
+            base_url: String::new(),
+            key_hint: None,
+            active_model_id: bootstrap.active_model_id.clone(),
+            last_error: None,
+        };
         let cached_planes = runtime.available_planes();
         let frame_telemetry = Arc::new(crate::ui::motion::FrameTelemetry::new());
         crate::perf::register_telemetry(&frame_telemetry);
@@ -4000,6 +4104,8 @@ impl RuntimeBridge {
             selected_model_id,
             draft_plane_id: None,
             draft_model_id: None,
+            last_model_by_plane: HashMap::new(),
+            last_effort_by_plane_model: HashMap::new(),
             draft_reasoning_effort: None,
             permission_mode,
             work_mode: ComposerWorkMode::Build,
@@ -4079,6 +4185,7 @@ impl RuntimeBridge {
             focused_subagent_id: None,
             subagents: BTreeMap::new(),
             subagent_order: Vec::new(),
+            swarm_goals: HashMap::new(),
             agents_selected_diff: None,
             file_preview: None,
             file_preview_revision: 0,
@@ -4128,6 +4235,9 @@ impl RuntimeBridge {
             pending_turn_start_ms: HashMap::new(),
             lightbox_image: None,
             cached_api_key_status,
+            api_key_status_refresh_gen: 0,
+            api_key_status_in_flight: false,
+            api_key_status_needs_recheck: false,
             cached_planes,
             cached_dir_exists: std::cell::RefCell::new(HashMap::new()),
             transcript_epoch: 0,
@@ -4140,6 +4250,7 @@ impl RuntimeBridge {
             turn_timer_running: false,
             _event_task: event_task,
             _boot_probe_task: boot_probe_task,
+            _api_key_status_task: Task::ready(()),
             _connect_task: Task::ready(()),
             _toast_task: Task::ready(()),
             _update_task: startup_update_task,
@@ -4152,6 +4263,7 @@ impl RuntimeBridge {
         bridge.draft_plane_id = bridge
             .persisted_last_execution_plane_id()
             .filter(|pid| bridge.merged_plane(pid).is_some_and(|m| m.is_ready()));
+        bridge.refresh_api_key_status_async(cx);
         bridge
     }
 
@@ -4420,6 +4532,12 @@ impl RuntimeBridge {
                         self.projection.apply(envelope);
                         let detail = match &envelope.payload {
                             FrontendEvent::ApprovalNeeded(a) => {
+                                if let Some(sa_id) = a.subagent_id.as_deref() {
+                                    if let Some(entry) = self.subagents.get_mut(sa_id) {
+                                        entry.awaiting_approval = true;
+                                        entry.summary_line = Some("Waiting approval".to_string());
+                                    }
+                                }
                                 Some(format!("{}: {}", a.tool_name, a.path_or_command))
                             }
                             _ => None,
@@ -4894,6 +5012,9 @@ impl RuntimeBridge {
                                 elapsed_ms: 0,
                                 logs: Vec::new(),
                                 stop_requested: false,
+                                task_preview: None,
+                                task_count: 0,
+                                awaiting_approval: false,
                             });
                     entry.mission = clean_mission;
                     entry.policy = *policy;
@@ -4945,6 +5066,9 @@ impl RuntimeBridge {
                             elapsed_ms: 0,
                             logs: Vec::new(),
                             stop_requested: false,
+                            task_preview: None,
+                            task_count: 0,
+                            awaiting_approval: false,
                         }
                     });
                     entry.step = entry.step.max(*step);
@@ -4956,6 +5080,8 @@ impl RuntimeBridge {
                     if let Some(line) = summary_line.as_ref().filter(|l| !l.trim().is_empty()) {
                         let clean = skarn_ai::strip_think_blocks(line);
                         if !clean.is_empty() {
+                            entry.awaiting_approval =
+                                clean.eq_ignore_ascii_case("waiting approval");
                             entry.summary_line = Some(clean);
                         }
                     }
@@ -4989,10 +5115,14 @@ impl RuntimeBridge {
                             elapsed_ms: 0,
                             logs: Vec::new(),
                             stop_requested: false,
+                            task_preview: None,
+                            task_count: 0,
+                            awaiting_approval: false,
                         }
                     });
                     entry.status = Some(*status);
                     entry.stop_requested = false;
+                    entry.awaiting_approval = false;
                     entry.active_tool = None;
                     if *steps_used > 0 {
                         entry.step = entry.step.max(*steps_used);
@@ -5031,6 +5161,33 @@ impl RuntimeBridge {
                             None,
                             cx,
                         );
+                    }
+                }
+                RuntimeEvent::SwarmPlanUpdated {
+                    parent_session_id,
+                    goal_title,
+                    goal_line,
+                    workers,
+                } => {
+                    if goal_title.is_some() || goal_line.is_some() {
+                        self.swarm_goals.insert(
+                            parent_session_id.clone(),
+                            (goal_title.clone(), goal_line.clone()),
+                        );
+                    }
+                    for meta in workers {
+                        if let Some(entry) = self.subagents.get_mut(&meta.id) {
+                            let clean_title = sanitize_mission_headline(&meta.title);
+                            if !clean_title.is_empty() {
+                                entry.mission = clean_title;
+                            }
+                            if meta.task_preview.is_some() {
+                                entry.task_preview = meta.task_preview.clone();
+                            }
+                            if meta.task_count > 0 {
+                                entry.task_count = meta.task_count;
+                            }
+                        }
                     }
                 }
                 RuntimeEvent::AgentPreferencesUpdated(prefs) => {
@@ -5177,12 +5334,51 @@ impl RuntimeBridge {
         cx.notify();
     }
 
-    /// Refresh cached OS-keyring, execution-plane, and directory-existence snapshots.
+    /// Refresh cached execution-plane and directory-existence snapshots.
     /// Never call from `render()` or `cx.observe()`.
+    ///
+    /// Note: `cached_api_key_status` is intentionally NOT refreshed here because
+    /// `runtime.api_key_status()` queries the OS keyring (D-Bus Secret Service on
+    /// Linux), which can block the GPUI UI thread for seconds. Use
+    /// [`Self::refresh_api_key_status_async`] after startup or key mutations.
     pub fn refresh_runtime_caches(&mut self) {
-        self.cached_api_key_status = self.runtime.api_key_status();
         self.cached_planes = self.runtime.available_planes();
         self.cached_dir_exists.borrow_mut().clear();
+    }
+
+    /// Refresh `cached_api_key_status` off the GPUI UI thread.
+    ///
+    /// Deduplicates in-flight calls so a slow/locked D-Bus Secret Service prompt
+    /// never piles up worker threads, and uses a generation counter so a stale
+    /// response can never overwrite a newer post-mutation refresh.
+    pub fn refresh_api_key_status_async(&mut self, cx: &mut Context<Self>) {
+        self.api_key_status_refresh_gen = self.api_key_status_refresh_gen.wrapping_add(1);
+        if self.api_key_status_in_flight {
+            self.api_key_status_needs_recheck = true;
+            return;
+        }
+        self.api_key_status_in_flight = true;
+        self.api_key_status_needs_recheck = false;
+        let gen = self.api_key_status_refresh_gen;
+        let runtime = Arc::clone(&self.runtime);
+        self._api_key_status_task =
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let status = cx
+                    .background_executor()
+                    .spawn(async move { runtime.api_key_status() })
+                    .await;
+                let _ = this.update(cx, |bridge, cx| {
+                    bridge.api_key_status_in_flight = false;
+                    if bridge.api_key_status_refresh_gen == gen {
+                        bridge.cached_api_key_status = status;
+                        cx.notify();
+                    }
+                    if bridge.api_key_status_needs_recheck {
+                        bridge.api_key_status_needs_recheck = false;
+                        bridge.refresh_api_key_status_async(cx);
+                    }
+                });
+            });
     }
 
     fn dir_exists_cached(&self, path: &str) -> bool {
@@ -5344,14 +5540,19 @@ impl RuntimeBridge {
             .map(|fp| (&fp.rel_path, fp.mode as u8, fp.staged))
             .hash(&mut h);
         self.focused_subagent_id.hash(&mut h);
+        self.active_swarm_goal().hash(&mut h);
         self.subagent_order.len().hash(&mut h);
         for id in &self.subagent_order {
             id.hash(&mut h);
             if let Some(sa) = self.subagents.get(id) {
                 sa.status.map(|s| s.label()).hash(&mut h);
+                sa.mission.hash(&mut h);
                 sa.step.hash(&mut h);
                 sa.max_steps.hash(&mut h);
                 sa.active_tool.hash(&mut h);
+                sa.summary_line.hash(&mut h);
+                sa.task_count.hash(&mut h);
+                sa.awaiting_approval.hash(&mut h);
                 sa.stop_requested.hash(&mut h);
                 sa.logs.len().hash(&mut h);
                 (sa.elapsed_ms / 1000).hash(&mut h);
@@ -5681,6 +5882,7 @@ impl RuntimeBridge {
             id.hash(&mut h);
             if let Some(sa) = self.subagents.get(id) {
                 sa.status.map(|s| s.label()).hash(&mut h);
+                sa.awaiting_approval.hash(&mut h);
                 sa.step.hash(&mut h);
             }
         }
@@ -6060,6 +6262,7 @@ impl RuntimeBridge {
     pub fn is_active_turn_running(&self) -> bool {
         self.active_session().is_some_and(|s| {
             s.active_request_id.is_some()
+                || s.launch_state.is_some()
                 || matches!(
                     s.state.as_ref().map(|st| st.state),
                     Some(AgentPhase::Thinking | AgentPhase::RunningTool)
@@ -6094,8 +6297,17 @@ impl RuntimeBridge {
         self.cached_api_key_status.clone()
     }
 
+    /// Returns `true` when the active execution plane is a non-native external
+    /// coding plane (`Antigravity`, `Claude Agent`, `Codex`, `Gemini CLI`) that
+    /// is installed and ready (not `AuthRequired` or `NotInstalled`).
+    pub fn has_active_external_plane_ready(&self) -> bool {
+        let plane = self.active_session_plane();
+        !plane.id.is_native_skarn() && self.merged_plane(&plane.id).is_some_and(|m| m.is_ready())
+    }
+
     pub fn has_configured_provider(&self) -> bool {
-        self.cached_api_key_status.connected
+        self.has_active_external_plane_ready()
+            || self.cached_api_key_status.connected
             || self.cached_api_key_status.has_key
             || !self.bootstrap.models.is_empty()
             || !self.bootstrap.discovered_models.is_empty()
@@ -7411,37 +7623,177 @@ impl RuntimeBridge {
         Some((plane, launch))
     }
 
+    /// Check whether `model_id` belongs to `plane`'s catalog/aliases so a stale
+    /// cross-plane model (e.g. Gemini after switching to Claude) is never shown
+    /// or dispatched.
+    pub fn is_model_valid_for_plane(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        model_id: &str,
+    ) -> bool {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if plane.id.is_native_skarn() {
+            let catalog = self.available_models();
+            return catalog.is_empty() || catalog.iter().any(|m| m.id == trimmed);
+        }
+        if !plane.models.is_empty() {
+            return plane.models.iter().any(|m| m.id == trimmed);
+        }
+        let aliases = skarn_runtime::evergreen_plane_model_aliases(&plane.id);
+        if !aliases.is_empty() {
+            return aliases.iter().any(|m| m.id == trimmed);
+        }
+        // No live catalog or static aliases yet: block obvious cross-plane IDs.
+        let lower = trimmed.to_ascii_lowercase();
+        let leaf = lower.rsplit_once('/').map(|(_, l)| l).unwrap_or(&lower);
+        match plane.kind {
+            skarn_protocol::PlaneKind::ClaudeAgentCli => {
+                leaf.starts_with("claude")
+                    || matches!(
+                        leaf,
+                        "sonnet" | "opus" | "haiku" | "fable" | "opusplan" | "best"
+                    )
+            }
+            skarn_protocol::PlaneKind::CodexAppServer => {
+                leaf.starts_with("gpt")
+                    || leaf.starts_with("codex")
+                    || leaf.starts_with("o1")
+                    || leaf.starts_with("o3")
+                    || leaf.starts_with("o4")
+                    || leaf.starts_with("o5")
+                    || leaf.starts_with("computer-use")
+            }
+            skarn_protocol::PlaneKind::GeminiCliAcp => leaf.starts_with("gemini"),
+            skarn_protocol::PlaneKind::AntigravityAcp => {
+                leaf.starts_with("gemini") || leaf.starts_with("claude")
+            }
+            skarn_protocol::PlaneKind::NativeSkarn | _ => true,
+        }
+    }
+
+    /// Reconcile the active `model_id` for `plane` with priority:
+    /// 1. `current` if valid for `plane`
+    /// 2. `last_model_by_plane[plane.id]` if valid for `plane`
+    /// 3. `plane`'s first discovered model or evergreen alias
+    /// 4. For `NativeSkarn`: `selected_model_id` -> `bootstrap.active_model_id` -> first BYOK model.
+    pub fn reconcile_model_for_plane(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        current: Option<&str>,
+    ) -> Option<String> {
+        if let Some(cur) = current {
+            if self.is_model_valid_for_plane(plane, cur) {
+                return Some(cur.to_string());
+            }
+        }
+        if let Some(last) = self.last_model_by_plane.get(&plane.id) {
+            if self.is_model_valid_for_plane(plane, last) {
+                return Some(last.clone());
+            }
+        }
+        if plane.id.is_native_skarn() {
+            return self
+                .selected_model_id
+                .clone()
+                .filter(|id| self.is_model_valid_for_plane(plane, id))
+                .or_else(|| {
+                    self.bootstrap
+                        .active_model_id
+                        .clone()
+                        .filter(|id| self.is_model_valid_for_plane(plane, id))
+                })
+                .or_else(|| self.available_models().first().map(|m| m.id.clone()));
+        }
+        if let Some(first_live) = plane.models.first() {
+            return Some(first_live.id.clone());
+        }
+        skarn_runtime::evergreen_plane_model_aliases(&plane.id)
+            .into_iter()
+            .next()
+            .map(|m| m.id)
+    }
+
     /// Assign the active session's execution plane (or update & persist the
     /// draft default plane when `active_session_id == None` with zero ghost
-    /// sessions and zero error toasts).
+    /// sessions and zero error toasts). Immediately reconciles `model_id`
+    /// against the target plane's catalog.
     pub fn set_session_plane(
         &mut self,
         plane_id: skarn_protocol::PlaneId,
     ) -> Result<(), ProtocolErrorDto> {
+        let prev_plane = self.active_session_plane();
+        let prev_model = self.effective_model_id();
+        if let Some(ref m) = prev_model {
+            if self.is_model_valid_for_plane(&prev_plane, m) {
+                self.last_model_by_plane
+                    .insert(prev_plane.id.clone(), m.clone());
+            }
+        }
+
         let Some(session_id) = self.active_session_id.clone() else {
             let merged = self.validate_plane_selectable(&plane_id)?;
-            let changed_plane = self.resolved_draft_plane().id != plane_id;
+            let changed_plane = prev_plane.id != plane_id;
+            if let Some(ref m) = prev_model {
+                if let Some(eff) = self.draft_reasoning_effort.as_deref() {
+                    let prev_cap = self.reasoning_capability_for_plane_model(&prev_plane, Some(m));
+                    if let Some(valid) = resolve_effective_reasoning_effort(Some(eff), &prev_cap) {
+                        self.last_effort_by_plane_model
+                            .insert((prev_plane.id.clone(), m.to_ascii_lowercase()), valid);
+                    }
+                }
+            }
             self.draft_plane_id = Some(plane_id.clone());
             if changed_plane {
-                self.draft_model_id = if plane_id.is_native_skarn() {
-                    None
-                } else {
-                    merged.descriptor.models.first().map(|m| m.id.clone())
-                };
-                self.draft_reasoning_effort = None;
+                let next_model = self.reconcile_model_for_plane(&merged.descriptor, None);
+                self.draft_reasoning_effort = self.reconcile_reasoning_effort_for_plane_model(
+                    &merged.descriptor,
+                    next_model.as_deref(),
+                );
+                self.draft_model_id = next_model;
             }
             self.last_error = None;
             self.persist_last_execution_plane(&plane_id);
             return Ok(());
         };
+        if let Some(ref m) = prev_model {
+            if let Some(eff) = self
+                .active_session()
+                .and_then(|s| s.reasoning_effort.as_deref())
+            {
+                let prev_cap = self.reasoning_capability_for_plane_model(&prev_plane, Some(m));
+                if let Some(valid) = resolve_effective_reasoning_effort(Some(eff), &prev_cap) {
+                    self.last_effort_by_plane_model
+                        .insert((prev_plane.id.clone(), m.to_ascii_lowercase()), valid);
+                }
+            }
+        }
         let env = self.envelope(
             FrontendCommand::SetSessionPlane {
                 session_id: session_id.clone(),
-                plane_id,
+                plane_id: plane_id.clone(),
             },
-            Some(session_id),
+            Some(session_id.clone()),
         );
         self.runtime.dispatch_result(env)?;
+        if let Some(merged) = self.merged_plane(&plane_id) {
+            let next_model = self.reconcile_model_for_plane(&merged.descriptor, None);
+            if !plane_id.is_native_skarn() {
+                let _ = self
+                    .runtime
+                    .set_session_model_only(&session_id, next_model.as_deref());
+                if let Some(ref m) = next_model {
+                    self.last_model_by_plane.insert(plane_id.clone(), m.clone());
+                }
+            }
+            let next_effort = self.reconcile_reasoning_effort_for_plane_model(
+                &merged.descriptor,
+                next_model.as_deref(),
+            );
+            self.dispatch_session_reasoning_effort(&session_id, next_effort);
+        }
         self.resync_from_runtime();
         Ok(())
     }
@@ -7662,51 +8014,79 @@ impl RuntimeBridge {
 
     pub fn effective_model_id(&self) -> Option<String> {
         if let Some(session) = self.active_session() {
-            if let Some(ref model_id) = session.model_id {
-                return Some(model_id.clone());
-            }
             let session_plane = self.active_session_plane();
             if !session_plane.id.is_native_skarn() {
-                return session_plane.models.first().map(|m| m.id.clone());
+                return self.reconcile_model_for_plane(&session_plane, session.model_id.as_deref());
             }
-            return self
-                .selected_model_id
-                .clone()
-                .or_else(|| self.bootstrap.active_model_id.clone())
-                .or_else(|| self.available_models().first().map(|m| m.id.clone()));
-        }
-        let draft_plane = self.resolved_draft_plane();
-        if !draft_plane.id.is_native_skarn() {
-            if let Some(ref draft_model) = self.draft_model_id {
-                if draft_plane.models.is_empty()
-                    || draft_plane.models.iter().any(|m| &m.id == draft_model)
-                {
-                    return Some(draft_model.clone());
+            if let Some(ref model_id) = session.model_id {
+                if self.is_model_valid_for_plane(&session_plane, model_id) {
+                    return Some(model_id.clone());
                 }
             }
-            return draft_plane.models.first().map(|m| m.id.clone());
+            return self.reconcile_model_for_plane(&session_plane, None);
         }
-        self.draft_model_id
-            .clone()
-            .or_else(|| self.selected_model_id.clone())
-            .or_else(|| self.bootstrap.active_model_id.clone())
-            .or_else(|| self.available_models().first().map(|m| m.id.clone()))
+        let draft_plane = self.resolved_draft_plane();
+        self.reconcile_model_for_plane(&draft_plane, self.draft_model_id.as_deref())
     }
 
-    pub fn active_reasoning_capability(&self) -> ReasoningCapabilityDto {
-        if let Some(model) = self.active_model_ref() {
-            return model.reasoning_capability.clone();
+    fn plane_model_dto_for(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        model_id: &str,
+    ) -> Option<skarn_protocol::PlaneModelOptionDto> {
+        if let Some(m) = plane.models.iter().find(|m| m.id == model_id) {
+            return Some(m.clone());
         }
-        let Some(model_id) = self.effective_model_id() else {
+        if plane.models.is_empty() {
+            return skarn_runtime::evergreen_plane_model_aliases(&plane.id)
+                .into_iter()
+                .find(|m| m.id == model_id);
+        }
+        None
+    }
+
+    pub fn reasoning_capability_for_plane_model(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        model_id: Option<&str>,
+    ) -> ReasoningCapabilityDto {
+        if plane.id.is_native_skarn() {
+            if let Some(id) = model_id {
+                if let Some(model) = self.models_slice().iter().find(|m| m.id == id) {
+                    return model.reasoning_capability.clone();
+                }
+            }
+        } else if let Some(id) = model_id {
+            if let Some(dto) = self.plane_model_dto_for(plane, id) {
+                if !dto.supported_efforts.is_empty() {
+                    return ReasoningCapabilityDto {
+                        kind: ReasoningKindDto::Levels,
+                        supported_levels: dto.supported_efforts,
+                        default_level: dto.default_effort,
+                        mandatory: true,
+                        supports_custom_passthrough: false,
+                    };
+                }
+                if dto.effort.is_some() {
+                    // Slug-grouped external plane models (e.g. Antigravity `-low`/`-high`)
+                    // expose effort variants directly as separate model slugs.
+                    return ReasoningCapabilityDto::default();
+                }
+            }
+        }
+        let Some(id) = model_id else {
             return ReasoningCapabilityDto::default();
         };
-        let mut cap = skarn_ai::infer_reasoning_capability(&model_id);
-        let base_url = self
-            .bootstrap
-            .active_provider_id
-            .as_deref()
-            .unwrap_or_default();
-        skarn_ai::apply_provider_reasoning_policy(base_url, &model_id, &mut cap);
+        let mut cap = skarn_ai::infer_reasoning_capability(id);
+        let base_url = if plane.id.is_native_skarn() {
+            self.bootstrap
+                .active_provider_id
+                .as_deref()
+                .unwrap_or_default()
+        } else {
+            ""
+        };
+        skarn_ai::apply_provider_reasoning_policy(base_url, id, &mut cap);
         ReasoningCapabilityDto {
             kind: match cap.kind {
                 skarn_ai::ReasoningKind::None => ReasoningKindDto::None,
@@ -7719,6 +8099,65 @@ impl RuntimeBridge {
             mandatory: cap.mandatory,
             supports_custom_passthrough: cap.supports_custom_passthrough,
         }
+    }
+
+    /// Reconcile the active reasoning effort for `(plane, model_id)`:
+    /// 1. Last-used valid effort remembered for `(plane.id, model_id)`
+    /// 2. Model's advertised default effort
+    /// 3. First supported effort
+    /// 4. `None` when the model exposes no effort control
+    pub fn reconcile_reasoning_effort_for_plane_model(
+        &self,
+        plane: &skarn_protocol::PlaneDescriptor,
+        model_id: Option<&str>,
+    ) -> Option<String> {
+        let cap = self.reasoning_capability_for_plane_model(plane, model_id);
+        if cap.kind == ReasoningKindDto::None {
+            return None;
+        }
+        if let Some(id) = model_id {
+            if let Some(remembered) = self
+                .last_effort_by_plane_model
+                .get(&(plane.id.clone(), id.to_ascii_lowercase()))
+            {
+                if let Some(valid) =
+                    resolve_effective_reasoning_effort(Some(remembered.as_str()), &cap)
+                {
+                    return Some(valid);
+                }
+            }
+        }
+        if let Some(ref default) = cap.default_level {
+            if let Some(valid) = resolve_effective_reasoning_effort(Some(default.as_str()), &cap) {
+                return Some(valid);
+            }
+        }
+        visible_reasoning_levels(&cap)
+            .into_iter()
+            .next()
+            .map(|o| o.id)
+    }
+
+    fn dispatch_session_reasoning_effort(
+        &mut self,
+        session_id: &SessionId,
+        effort: Option<String>,
+    ) {
+        let env = self.envelope(
+            FrontendCommand::SetSessionReasoningEffort {
+                session_id: session_id.clone(),
+                effort,
+            },
+            Some(session_id.clone()),
+        );
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+    }
+
+    pub fn active_reasoning_capability(&self) -> ReasoningCapabilityDto {
+        let plane = self.active_session_plane();
+        let model_id = self.effective_model_id();
+        self.reasoning_capability_for_plane_model(&plane, model_id.as_deref())
     }
 
     pub fn active_reasoning_effort(&self) -> Option<String> {
@@ -7735,6 +8174,26 @@ impl RuntimeBridge {
             })
             .filter(|s| !s.is_empty());
         let fallback = self.runtime.agent_preferences().default_reasoning_effort();
+        if cap.kind != ReasoningKindDto::None {
+            if let Some(raw_val) = raw {
+                if let Some(exact) = cap
+                    .supported_levels
+                    .iter()
+                    .find(|l| l.eq_ignore_ascii_case(raw_val.trim()))
+                {
+                    return Some(exact.clone());
+                }
+            }
+            if raw.is_none() {
+                if let Some(ref model_default) = cap.default_level {
+                    if let Some(exact) =
+                        resolve_effective_reasoning_effort(Some(model_default), &cap)
+                    {
+                        return Some(exact);
+                    }
+                }
+            }
+        }
         resolve_effective_reasoning_effort(raw.or(fallback.as_deref()), &cap)
     }
 
@@ -8007,6 +8466,7 @@ impl RuntimeBridge {
                 .iter()
                 .find(|s| s.session_id != session_id)
                 .map(|s| s.session_id.clone());
+            self.last_stream_message_id = None;
             self.clear_reply_state();
         }
         if self.active_effective_workspace_root() != prev_root.as_deref() {
@@ -8065,6 +8525,7 @@ impl RuntimeBridge {
                     }
                 }
                 bridge.resync_from_runtime();
+                bridge.refresh_api_key_status_async(cx);
                 cx.notify();
             });
         });
@@ -8081,6 +8542,7 @@ impl RuntimeBridge {
             }
         }
         self.resync_from_runtime();
+        self.refresh_api_key_status_async(cx);
         cx.notify();
     }
 
@@ -8714,6 +9176,7 @@ impl RuntimeBridge {
     pub fn switch_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         let prev_root = self.active_effective_workspace_root().map(str::to_owned);
         self.clear_reply_state();
+        self.last_stream_message_id = None;
         self.unread_sessions.remove(&session_id);
         self.active_session_id = Some(session_id.clone());
         let env = self.envelope(
@@ -8872,10 +9335,64 @@ impl RuntimeBridge {
         let Some(session) = self.active_session() else {
             return;
         };
+        let sid = session.session_id.clone();
         let Some(active_req) = session.active_request_id.clone() else {
+            let stuck_launch = session.launch_state.is_some();
+            let stuck_phase = session
+                .state
+                .clone()
+                .filter(|st| matches!(st.state, AgentPhase::Thinking | AgentPhase::RunningTool));
+            if stuck_launch || stuck_phase.is_some() {
+                let clear_launch = skarn_protocol::EventEnvelope {
+                    protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                    workspace_id: None,
+                    core_instance_id: self.runtime.core_instance_id(),
+                    sequence: 0,
+                    request_id: None,
+                    session_id: Some(sid.clone()),
+                    payload: FrontendEvent::PlaneLaunchStateChanged {
+                        session_id: sid.clone(),
+                        request_id: None,
+                        launch_state: None,
+                    },
+                };
+                self.projection.apply(&clear_launch);
+                if let Some(mut st) = stuck_phase {
+                    st.state = AgentPhase::Done;
+                    st.tool_name = None;
+                    let clear_state = skarn_protocol::EventEnvelope {
+                        protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                        workspace_id: None,
+                        core_instance_id: self.runtime.core_instance_id(),
+                        sequence: 0,
+                        request_id: None,
+                        session_id: Some(sid.clone()),
+                        payload: FrontendEvent::AgentStateChanged(st),
+                    };
+                    self.projection.apply(&clear_state);
+                }
+                if let Some(s) = self
+                    .snapshot
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.session_id == sid)
+                {
+                    s.launch_state = None;
+                    if let Some(st) = s.state.as_mut() {
+                        if matches!(st.state, AgentPhase::Thinking | AgentPhase::RunningTool) {
+                            st.state = AgentPhase::Done;
+                            st.tool_name = None;
+                        }
+                    }
+                }
+                self.active_turn_anchor.remove(&sid);
+                self.pending_turn_start_ms.remove(&sid);
+                self.last_stream_message_id = None;
+                self.user_cancelled_sessions.remove(&sid);
+                cx.notify();
+            }
             return;
         };
-        let sid = session.session_id.clone();
         self.user_cancelled_sessions.insert(sid.clone());
         if self.queued_prompts.get(&sid).is_some_and(|q| !q.is_empty())
             || self.steering_notes.get(&sid).is_some_and(|n| !n.is_empty())
@@ -9032,6 +9549,8 @@ impl RuntimeBridge {
         match self.runtime.set_active_model(&model_id) {
             Ok(canonical) => {
                 self.selected_model_id = Some(canonical.clone());
+                self.last_model_by_plane
+                    .insert(skarn_protocol::PlaneId::native_skarn(), canonical.clone());
                 if self.active_session_id.is_none()
                     && self.resolved_draft_plane().id.is_native_skarn()
                 {
@@ -9076,24 +9595,48 @@ impl RuntimeBridge {
         model_id: String,
         cx: &mut Context<Self>,
     ) -> Result<(), ProtocolErrorDto> {
-        let prev_plane_id = self.active_session_plane().id;
+        let prev_plane = self.active_session_plane();
+        let prev_plane_id = prev_plane.id.clone();
+        let prev_model_id = self.effective_model_id();
+        if let Some(ref pm) = prev_model_id {
+            let prev_eff = self
+                .active_session()
+                .and_then(|s| s.reasoning_effort.as_deref())
+                .or_else(|| {
+                    if self.active_session_id.is_none() {
+                        self.draft_reasoning_effort.as_deref()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(eff) = prev_eff {
+                let prev_cap = self.reasoning_capability_for_plane_model(&prev_plane, Some(pm));
+                if let Some(valid) = resolve_effective_reasoning_effort(Some(eff), &prev_cap) {
+                    self.last_effort_by_plane_model
+                        .insert((prev_plane_id.clone(), pm.to_ascii_lowercase()), valid);
+                }
+            }
+        }
         let switching_plane = prev_plane_id != plane_id;
         let has_session = self.active_session_id.is_some();
 
         if !has_session {
-            if let Err(err) = self.validate_plane_selectable(&plane_id) {
-                if switching_plane {
-                    self.push_toast(
-                        ToastTone::Warn,
-                        "Could not switch execution plane",
-                        Some(err.message.clone()),
-                        None,
-                        cx,
-                    );
+            let target_desc = match self.validate_plane_selectable(&plane_id) {
+                Ok(merged) => merged.descriptor,
+                Err(err) => {
+                    if switching_plane {
+                        self.push_toast(
+                            ToastTone::Warn,
+                            "Could not switch execution plane",
+                            Some(err.message.clone()),
+                            None,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                    return Err(err);
                 }
-                cx.notify();
-                return Err(err);
-            }
+            };
             let prev_draft_plane = self.draft_plane_id.clone();
             let prev_draft_model = self.draft_model_id.clone();
             let prev_draft_effort = self.draft_reasoning_effort.clone();
@@ -9101,11 +9644,15 @@ impl RuntimeBridge {
                 match self.runtime.set_active_model(&model_id) {
                     Ok(canonical) => {
                         self.selected_model_id = Some(canonical.clone());
+                        self.last_model_by_plane
+                            .insert(plane_id.clone(), canonical.clone());
                         self.draft_plane_id = Some(plane_id.clone());
+                        self.draft_reasoning_effort = self
+                            .reconcile_reasoning_effort_for_plane_model(
+                                &target_desc,
+                                Some(&canonical),
+                            );
                         self.draft_model_id = Some(canonical);
-                        if switching_plane {
-                            self.draft_reasoning_effort = None;
-                        }
                         self.last_error = None;
                         self.persist_last_execution_plane(&plane_id);
                         cx.notify();
@@ -9122,10 +9669,10 @@ impl RuntimeBridge {
                 }
             }
             self.draft_plane_id = Some(plane_id.clone());
-            self.draft_model_id = Some(model_id);
-            if switching_plane {
-                self.draft_reasoning_effort = None;
-            }
+            self.draft_reasoning_effort =
+                self.reconcile_reasoning_effort_for_plane_model(&target_desc, Some(&model_id));
+            self.draft_model_id = Some(model_id.clone());
+            self.last_model_by_plane.insert(plane_id.clone(), model_id);
             self.last_error = None;
             self.persist_last_execution_plane(&plane_id);
             cx.notify();
@@ -9146,12 +9693,53 @@ impl RuntimeBridge {
             }
         }
 
+        // External planes persist the session-scoped model directly without
+        // mutating Native Skarn's global BYOK `settings.skarn.active_model`.
+        if !plane_id.is_native_skarn() {
+            let sid = self.active_session_id.clone().expect("checked above");
+            match self.runtime.set_session_model_only(&sid, Some(&model_id)) {
+                Ok(()) => {
+                    self.last_model_by_plane
+                        .insert(plane_id.clone(), model_id.clone());
+                    if let Some(merged) = self.merged_plane(&plane_id) {
+                        let next_effort = self.reconcile_reasoning_effort_for_plane_model(
+                            &merged.descriptor,
+                            Some(&model_id),
+                        );
+                        self.dispatch_session_reasoning_effort(&sid, next_effort);
+                    }
+                    self.last_error = None;
+                    self.resync_from_runtime();
+                    cx.notify();
+                    return Ok(());
+                }
+                Err(err) => {
+                    if switching_plane {
+                        let _ = self.set_session_plane(prev_plane_id);
+                    }
+                    self.last_error = Some(err.message.clone());
+                    self.resync_from_runtime();
+                    cx.notify();
+                    return Err(err);
+                }
+            }
+        }
+
         match self.runtime.set_active_model(&model_id) {
             Ok(canonical) => {
                 self.selected_model_id = Some(canonical.clone());
+                self.last_model_by_plane
+                    .insert(plane_id.clone(), canonical.clone());
                 self.last_error = None;
                 if plane_id.is_native_skarn() {
                     if let Some(sid) = self.active_session_id.clone() {
+                        if let Some(merged) = self.merged_plane(&plane_id) {
+                            let next_effort = self.reconcile_reasoning_effort_for_plane_model(
+                                &merged.descriptor,
+                                Some(&canonical),
+                            );
+                            self.dispatch_session_reasoning_effort(&sid, next_effort);
+                        }
                         let has_turns = self
                             .active_session()
                             .is_some_and(|s| !s.messages.is_empty() || !s.timeline.is_empty());
@@ -9187,20 +9775,25 @@ impl RuntimeBridge {
     }
 
     pub fn set_reasoning_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
+        let plane = self.active_session_plane();
+        let model_id = self.effective_model_id();
+        let cap = self.reasoning_capability_for_plane_model(&plane, model_id.as_deref());
+        let sanitized = effort
+            .as_deref()
+            .and_then(|e| resolve_effective_reasoning_effort(Some(e), &cap))
+            .or(effort);
+        if let (Some(ref m), Some(ref eff)) = (&model_id, &sanitized) {
+            if let Some(valid) = resolve_effective_reasoning_effort(Some(eff.as_str()), &cap) {
+                self.last_effort_by_plane_model
+                    .insert((plane.id.clone(), m.to_ascii_lowercase()), valid);
+            }
+        }
         let Some(sid) = self.active_session_id.clone() else {
-            self.draft_reasoning_effort = effort;
+            self.draft_reasoning_effort = sanitized;
             cx.notify();
             return;
         };
-        let env = self.envelope(
-            FrontendCommand::SetSessionReasoningEffort {
-                session_id: sid.clone(),
-                effort,
-            },
-            Some(sid),
-        );
-        let res = self.runtime.dispatch_result(env);
-        self.record_result(res);
+        self.dispatch_session_reasoning_effort(&sid, sanitized);
         self.resync_from_runtime();
         cx.notify();
     }
@@ -10670,7 +11263,6 @@ impl RuntimeBridge {
             .unwrap_or((0, 0));
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = if staged || mode == FilePreviewMode::Diff {
             InspectorTab::Changes
@@ -10705,7 +11297,6 @@ impl RuntimeBridge {
     ) {
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = InspectorTab::Files;
         if let Some(sid) = self.active_session_id.clone() {
@@ -10792,7 +11383,7 @@ impl RuntimeBridge {
     }
 
     pub fn toggle_overview_popover(&mut self, cx: &mut Context<Self>) {
-        if self.inspector_open {
+        if self.inspector_open && self.inspector_overview_mode {
             self.close_inspector(cx);
             return;
         }
@@ -10840,7 +11431,6 @@ impl RuntimeBridge {
     }
 
     pub fn open_inspector_tool(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
-        self.overview_popover_open = false;
         self.inspector_overview_mode = false;
         if tab == InspectorTab::Terminal {
             self.open_inspector_terminal(cx);
@@ -10850,7 +11440,6 @@ impl RuntimeBridge {
     }
 
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
-        self.overview_popover_open = false;
         if self.inspector_open {
             self.close_inspector(cx);
         } else {
@@ -10869,7 +11458,6 @@ impl RuntimeBridge {
     }
 
     pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
-        self.overview_popover_open = false;
         self.inspector_open = false;
         self.agents_changes_open = false;
         self.auto_surface_inspector_pending = false;
@@ -10887,7 +11475,6 @@ impl RuntimeBridge {
         self.inspector_tab = tab;
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.file_preview = None;
         if let Some(sid) = self.active_session_id.clone() {
@@ -11005,7 +11592,6 @@ impl RuntimeBridge {
         self.inspector_tab = InspectorTab::Agents;
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.focused_subagent_id = Some(id.to_owned());
         if let Some(sid) = self.active_session_id.clone() {
@@ -11056,6 +11642,11 @@ impl RuntimeBridge {
         if viewport_width_px < INSPECTOR_AUTO_SURFACE_MIN_VIEWPORT_PX {
             return false;
         }
+        // Keep the user in Overview (floating or docked) when swarm workers appear;
+        // Overview already renders the live Swarm section directly.
+        if self.overview_popover_open || (self.inspector_open && self.inspector_overview_mode) {
+            return false;
+        }
         if let Some(sid) = self.active_session_id.as_ref() {
             if self.inspector_pinned_closed_sessions.contains(sid) {
                 return false;
@@ -11063,7 +11654,6 @@ impl RuntimeBridge {
         }
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = InspectorTab::Agents;
         true
@@ -11169,10 +11759,17 @@ impl RuntimeBridge {
         self.last_auto_opened_task_turn_key.insert(sid, turn_key);
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = InspectorTab::Tasks;
         true
+    }
+
+    /// Active session's latest ACP swarm goal title, if enriched from `plan.json`.
+    pub fn active_swarm_goal(&self) -> Option<&str> {
+        let sid = self.active_session_id.as_ref()?;
+        self.swarm_goals
+            .get(sid)
+            .and_then(|(title, _)| title.as_deref())
     }
 
     /// Subagents belonging to the active session, in spawn order.
@@ -11287,8 +11884,12 @@ impl RuntimeBridge {
                         elapsed_ms: 0,
                         logs: Vec::new(),
                         stop_requested: false,
+                        task_preview: None,
+                        task_count: 0,
+                        awaiting_approval: false,
                     }
                 });
+                entry.awaiting_approval = false;
                 entry.summary_line = Some(ticker.clone());
                 entry.active_tool = Some(tool_name.clone());
                 entry.push_log(SubagentLogEntry {
@@ -11305,6 +11906,7 @@ impl RuntimeBridge {
                 ..
             } => {
                 if let Some(entry) = self.subagents.get_mut(child_id) {
+                    entry.awaiting_approval = false;
                     let clean = skarn_ai::strip_think_blocks(result_summary);
                     let snippet = if clean.chars().count() > 220 {
                         let clipped: String = clean.chars().take(219).collect();
@@ -11325,6 +11927,18 @@ impl RuntimeBridge {
                 }
             }
             _ => {}
+        }
+        if let SubagentActivityDto::StateChanged {
+            child_id, state, ..
+        } = activity
+        {
+            if let Some(entry) = self.subagents.get_mut(child_id) {
+                let waiting = matches!(state, skarn_protocol::SubagentRunState::AwaitingApproval);
+                entry.awaiting_approval = waiting;
+                if waiting {
+                    entry.summary_line = Some("Waiting approval".to_string());
+                }
+            }
         }
     }
 
@@ -11437,7 +12051,6 @@ impl RuntimeBridge {
         }
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.inspector_tab = InspectorTab::Terminal;
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
@@ -11477,7 +12090,6 @@ impl RuntimeBridge {
         self.settings_open = false;
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.inspector_tab = InspectorTab::Terminal;
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
@@ -11612,7 +12224,6 @@ impl RuntimeBridge {
     pub fn open_inspector_terminal(&mut self, cx: &mut Context<Self>) {
         self.inspector_open = true;
         self.inspector_overview_mode = false;
-        self.overview_popover_open = false;
         self.inspector_tab = InspectorTab::Terminal;
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
@@ -12204,93 +12815,33 @@ impl RuntimeBridge {
                 }
             }
             let outcome = worker.await;
-            let mut exit_after_installing = false;
-            let _ = this.update(cx, |bridge, cx| {
-                match outcome {
-                    Ok(Ok(setup_path)) => {
+            let install_path = match outcome {
+                Ok(Ok(setup_path)) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::Installing;
-                        match install_verified_update(&setup_path, &release_url) {
-                            Ok(InstallOutcome::ExitToComplete) => {
-                                bridge.push_toast(
-                                    ToastTone::Ok,
-                                    "Installer started",
-                                    Some("Skarn will restart once the upgrade finishes.".into()),
-                                    None,
-                                    cx,
-                                );
-                                exit_after_installing = true;
-                            }
-                            Ok(InstallOutcome::RestartRequired) => {
-                                bridge.update_status = UpdateStatus::RestartRequired {
-                                    tag: release_tag.clone(),
-                                };
-                                bridge.push_toast(
-                                    ToastTone::Ok,
-                                    "Update ready",
-                                    Some("Restart Skarn to finish updating.".into()),
-                                    None,
-                                    cx,
-                                );
-                            }
-                            Ok(InstallOutcome::ManualInstall { path, command }) => {
-                                bridge.update_status = UpdateStatus::ManualInstall {
-                                    path,
-                                    command,
-                                    release_url: release_url.clone(),
-                                };
-                                bridge.push_toast(
-                                    ToastTone::Info,
-                                    "Verified update downloaded",
-                                    Some(
-                                        "Run the install command shown in Settings -> Updates."
-                                            .into(),
-                                    ),
-                                    None,
-                                    cx,
-                                );
-                            }
-                            Err(UpdateError::LaunchBlocked {
-                                message,
-                                release_url,
-                            }) => {
-                                bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
-                                    message: message.clone(),
-                                    release_url,
-                                };
-                                bridge.push_toast(
-                                    ToastTone::Error,
-                                    "Installer launch blocked",
-                                    Some(message),
-                                    Some(SoundCue::Error),
-                                    cx,
-                                );
-                            }
-                            Err(err) => {
-                                let msg = err.message().to_string();
-                                bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
-                                    message: msg.clone(),
-                                    release_url: release_url.clone(),
-                                };
-                                bridge.push_toast(
-                                    ToastTone::Error,
-                                    "Installer launch failed",
-                                    Some(msg),
-                                    Some(SoundCue::Error),
-                                    cx,
-                                );
-                            }
-                        }
-                    }
-                    Ok(Err(UpdateError::LocalOnly)) => {
+                        cx.notify();
+                    });
+                    Some(setup_path)
+                }
+                Ok(Err(UpdateError::LocalOnly)) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::BlockedLocalOnly;
-                    }
-                    Ok(Err(UpdateError::Disabled(msg))) => {
+                        cx.notify();
+                    });
+                    None
+                }
+                Ok(Err(UpdateError::Disabled(msg))) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::Disabled(msg);
-                    }
-                    Ok(Err(UpdateError::LaunchBlocked {
-                        message,
-                        release_url,
-                    })) => {
+                        cx.notify();
+                    });
+                    None
+                }
+                Ok(Err(UpdateError::LaunchBlocked {
+                    message,
+                    release_url,
+                })) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
                             message: message.clone(),
                             release_url,
@@ -12302,8 +12853,12 @@ impl RuntimeBridge {
                             Some(SoundCue::Error),
                             cx,
                         );
-                    }
-                    Ok(Err(UpdateError::Failed(msg))) => {
+                        cx.notify();
+                    });
+                    None
+                }
+                Ok(Err(UpdateError::Failed(msg))) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
                             message: msg.clone(),
                             release_url: release_url.clone(),
@@ -12315,8 +12870,12 @@ impl RuntimeBridge {
                             Some(SoundCue::Error),
                             cx,
                         );
-                    }
-                    Err(join_err) => {
+                        cx.notify();
+                    });
+                    None
+                }
+                Err(join_err) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         let msg = format!("Update download task failed: {join_err}");
                         bridge.update_status = UpdateStatus::Failed(msg.clone());
                         bridge.push_toast(
@@ -12326,10 +12885,94 @@ impl RuntimeBridge {
                             Some(SoundCue::Error),
                             cx,
                         );
-                    }
+                        cx.notify();
+                    });
+                    None
                 }
-                cx.notify();
-            });
+            };
+            let mut exit_after_installing = false;
+            if let Some(setup_path) = install_path {
+                let release_url_for_worker = release_url.clone();
+                let install_res =
+                    cx.background_executor()
+                        .spawn(async move {
+                            install_verified_update(&setup_path, &release_url_for_worker)
+                        })
+                        .await;
+                let _ = this.update(cx, |bridge, cx| {
+                    match install_res {
+                        Ok(InstallOutcome::ExitToComplete) => {
+                            bridge.push_toast(
+                                ToastTone::Ok,
+                                "Installer started",
+                                Some("Skarn will restart once the upgrade finishes.".into()),
+                                None,
+                                cx,
+                            );
+                            exit_after_installing = true;
+                        }
+                        Ok(InstallOutcome::RestartRequired) => {
+                            bridge.update_status = UpdateStatus::RestartRequired {
+                                tag: release_tag.clone(),
+                            };
+                            bridge.push_toast(
+                                ToastTone::Ok,
+                                "Update ready",
+                                Some("Restart Skarn to finish updating.".into()),
+                                None,
+                                cx,
+                            );
+                        }
+                        Ok(InstallOutcome::ManualInstall { path, command }) => {
+                            bridge.update_status = UpdateStatus::ManualInstall {
+                                path,
+                                command,
+                                release_url: release_url.clone(),
+                            };
+                            bridge.push_toast(
+                                ToastTone::Info,
+                                "Verified update downloaded",
+                                Some(
+                                    "Run the install command shown in Settings -> Updates.".into(),
+                                ),
+                                None,
+                                cx,
+                            );
+                        }
+                        Err(UpdateError::LaunchBlocked {
+                            message,
+                            release_url,
+                        }) => {
+                            bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
+                                message: message.clone(),
+                                release_url,
+                            };
+                            bridge.push_toast(
+                                ToastTone::Error,
+                                "Installer launch blocked",
+                                Some(message),
+                                Some(SoundCue::Error),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let msg = err.message().to_string();
+                            bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
+                                message: msg.clone(),
+                                release_url: release_url.clone(),
+                            };
+                            bridge.push_toast(
+                                ToastTone::Error,
+                                "Installer launch failed",
+                                Some(msg),
+                                Some(SoundCue::Error),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
             if exit_after_installing {
                 // Allow the Installing callout + toast one brief paint cycle before quitting.
                 cx.background_executor()
@@ -13020,6 +13663,54 @@ mod tests {
     }
 
     #[test]
+    fn cli_args_parse_surface_flags_and_workspace_paths() {
+        assert_eq!(
+            StartupSurface::parse_cli_args(Vec::<String>::new()),
+            (None, None)
+        );
+        assert_eq!(
+            StartupSurface::parse_cli_args(["--editor".to_string()]),
+            (Some(StartupSurface::Editor), None)
+        );
+        assert_eq!(
+            StartupSurface::parse_cli_args(["--both".to_string()]),
+            (Some(StartupSurface::Both), None)
+        );
+        assert_eq!(
+            StartupSurface::parse_cli_args(["--agents".to_string()]),
+            (Some(StartupSurface::Agents), None)
+        );
+
+        let cli_dir = tempfile::tempdir().expect("cli tempdir");
+        let cli_file = cli_dir.path().join("hello.rs");
+        std::fs::write(&cli_file, "fn main() {}\n").expect("write cli file");
+        let expected_dir = skarn_fs::strip_verbatim_prefix(
+            &std::fs::canonicalize(cli_dir.path())
+                .unwrap_or_else(|_| cli_dir.path().to_path_buf())
+                .to_string_lossy(),
+        )
+        .into_owned();
+
+        let (surf_dir, ws_dir) =
+            StartupSurface::parse_cli_args([cli_dir.path().to_string_lossy().to_string()]);
+        assert_eq!(surf_dir, None);
+        assert_eq!(ws_dir.as_deref(), Some(expected_dir.as_str()));
+
+        let (surf_file, ws_file) = StartupSurface::parse_cli_args([
+            "--editor".to_string(),
+            cli_file.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(surf_file, Some(StartupSurface::Editor));
+        assert_eq!(ws_file.as_deref(), Some(expected_dir.as_str()));
+
+        let missing = cli_dir.path().join("does-not-exist-xyz");
+        assert_eq!(
+            StartupSurface::parse_cli_args([missing.to_string_lossy().to_string()]),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn streaming_header_label_switches_from_thinking_to_responding_when_prose_begins() {
         let mut work = TurnWorkSummaryData::from_parts(
             "t_header_lbl",
@@ -13102,5 +13793,43 @@ mod tests {
         assert!(q.all_hovered());
         assert!(q.set_hovered(id, false, now));
         assert!(!q.all_hovered());
+    }
+
+    #[test]
+    fn keyring_status_and_update_install_stay_off_ui_thread() {
+        let src = include_str!("runtime_bridge.rs");
+
+        // 1. `refresh_runtime_caches` must never call `runtime.api_key_status()`.
+        let cache_fn = src
+            .split("pub fn refresh_runtime_caches(&mut self) {")
+            .nth(1)
+            .expect("refresh_runtime_caches exists")
+            .split('}')
+            .next()
+            .expect("refresh_runtime_caches body");
+        assert!(
+            !cache_fn.contains("api_key_status"),
+            "refresh_runtime_caches must not call runtime.api_key_status() synchronously"
+        );
+
+        // 2. `download_and_install_update` must run `install_verified_update` inside
+        //    `background_executor().spawn(...)`, never inside `this.update(...)`.
+        let update_fn = src
+            .split("pub fn download_and_install_update(")
+            .nth(1)
+            .expect("download_and_install_update exists")
+            .split("pub(crate) struct UpdateDownloadProgress")
+            .next()
+            .expect("download_and_install_update body");
+        let spawn_idx = update_fn
+            .find("install_verified_update(")
+            .expect("install_verified_update call");
+        let before = &update_fn[..spawn_idx];
+        assert!(
+            before
+                .rfind("background_executor()")
+                .is_some_and(|bg| before.rfind("this.update(").is_none_or(|upd| bg > upd)),
+            "install_verified_update must execute on background_executor(), not inside this.update()"
+        );
     }
 }

@@ -25,9 +25,16 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
 }
 
 /// Repo-relative path with `/` separators (libgit2's path form; a no-op on
-/// Unix).
+/// Unix where `\` is a valid filename character).
 pub(crate) fn forward_slashes(path: &Path) -> PathBuf {
-    PathBuf::from(path.to_string_lossy().replace('\\', "/"))
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
 }
 
 /// Lenient variant used by the read-only diff helpers: `None` when the path
@@ -290,5 +297,16 @@ mod tests {
         assert!(checked_relative(&canon_ws, &alias_ws.join(".git/config")).is_err());
         assert!(checked_relative(&canon_ws, &alias_ws.join("escape-link/secret.txt")).is_err());
         assert!(checked_relative(&alias_ws, Path::new("escape-link/secret.txt")).is_err());
+    }
+
+    #[test]
+    fn forward_slashes_respects_platform_separator_semantics() {
+        let input = Path::new(r"a\b.txt");
+        let output = forward_slashes(input);
+        if cfg!(windows) {
+            assert_eq!(output, PathBuf::from("a/b.txt"));
+        } else {
+            assert_eq!(output, PathBuf::from(r"a\b.txt"));
+        }
     }
 }

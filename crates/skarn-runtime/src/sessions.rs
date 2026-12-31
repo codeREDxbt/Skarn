@@ -2213,6 +2213,9 @@ impl SessionEngine {
             .sessions
             .get(session_id)
             .map(|session| session.plane_id.clone());
+        let switching_plane = previous_plane_id
+            .as_ref()
+            .is_some_and(|prev| prev != &plane_id);
         let durable = inner
             .sessions
             .get(session_id)
@@ -2228,6 +2231,10 @@ impl SessionEngine {
                         .ok_or_else(|| unknown_session(session_id))?
                 };
                 state.plane_id = plane_id.as_str().to_owned();
+                if switching_plane {
+                    // Never leak a previous plane's model ID (e.g. Gemini on Claude).
+                    state.model = None;
+                }
                 state.updated_at = skarn_ai::now_millis();
                 store
                     .save_state(&state)
@@ -2240,6 +2247,9 @@ impl SessionEngine {
         }
         if let Some(session) = inner.sessions.get_mut(session_id) {
             session.plane_id = plane_id.clone();
+            if switching_plane {
+                session.model = None;
+            }
             session.updated_at = skarn_ai::now_millis();
         }
         drop(inner);
@@ -2249,6 +2259,58 @@ impl SessionEngine {
                     old_plane.close_session(session_id);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Persist a session-scoped `model_id` without modifying the global Native
+    /// Skarn BYOK `active_model` setting.
+    pub fn set_session_model_only(
+        &self,
+        session_id: &SessionId,
+        model_id: Option<&str>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let cleaned = model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+        let _metadata = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        let store = self.store_with_keys().map_err(|_| ProtocolErrorDto {
+            code: "keyring_unavailable".into(),
+            message: "Credential store unavailable.".into(),
+            retryable: true,
+            ..Default::default()
+        })?;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let durable = inner
+            .sessions
+            .get(session_id)
+            .is_none_or(|session| session.durable);
+        if durable {
+            if let Some(store) = store {
+                let mut state = if let Some(session) = inner.sessions.get(session_id) {
+                    session_state(session_id, session)
+                } else {
+                    store
+                        .load_state(session_id.as_str())
+                        .map_err(|e| session_persistence_error(&e))?
+                        .ok_or_else(|| unknown_session(session_id))?
+                };
+                state.model = cleaned.clone();
+                state.updated_at = skarn_ai::now_millis();
+                store
+                    .save_state(&state)
+                    .map_err(|e| session_persistence_error(&e))?;
+            } else if !inner.sessions.contains_key(session_id) {
+                return Err(no_workspace());
+            }
+        } else if !inner.sessions.contains_key(session_id) {
+            return Err(unknown_session(session_id));
+        }
+        if let Some(session) = inner.sessions.get_mut(session_id) {
+            session.model = cleaned;
+            session.updated_at = skarn_ai::now_millis();
         }
         Ok(())
     }
@@ -6044,6 +6106,17 @@ impl SessionEngine {
     /// `Stop` (the loop kills bash children via the router's abort handle).
     /// Stopping an unknown or finished request is a silent success — the
     /// terminal event already told the frontend how it ended.
+    pub(crate) fn session_id_for_request(&self, request_id: &RequestId) -> Option<SessionId> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .active
+            .get(request_id)
+            .map(|active| active.session_id().clone())
+    }
+
     pub(crate) fn stop_chat(
         &self,
         request_id: &RequestId,
@@ -7830,6 +7903,16 @@ async fn agent_relay(ctx: AgentRelayCtx) {
 
     while let Some(event) = events_rx.recv().await {
         if engine.fetch_api_key().is_err() {
+            if waiting_cold_first_event {
+                crate::plane::emit_launch_state(
+                    &log,
+                    &session_id,
+                    &request_id,
+                    &skarn_protocol::PlaneId::native_skarn(),
+                    None,
+                    skarn_ai::now_millis(),
+                );
+            }
             failure = Some("Credential store unavailable; turn stopped.");
             delta_buffer.pending.clear();
             if let Some(ActiveRequest::Agent { decisions, .. }) = engine

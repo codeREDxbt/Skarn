@@ -31,7 +31,7 @@ use crate::theme::{
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
     icon, spinner_icon, studio_tooltip, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon,
-    ICON_LG, ICON_SM, ICON_XS,
+    ICON_LG, ICON_MD, ICON_SM, ICON_XS,
 };
 use crate::workflows_pane::WorkflowsPaneView;
 
@@ -282,8 +282,22 @@ impl Render for PaneTooltip {
     }
 }
 
+/// Concise read-only subagent / ACP swarm worker row for Overview surfaces.
+#[derive(Clone, Debug)]
+pub struct OverviewSubagentRow {
+    pub id: String,
+    pub title: String,
+    pub running: bool,
+    pub awaiting_approval: bool,
+    pub status: Option<SubagentTerminalStatus>,
+    pub ratio: String,
+    pub activity: String,
+    pub task_preview: Option<String>,
+    pub task_count: usize,
+}
+
 /// Live snapshot of Workspace Hub launcher counts and contextual preview rows
-/// shared identically between the floating `Overview` popover and the docked
+/// shared identically between the floating `Overview` panel and the docked
 /// `Overview Hub` sidebar.
 #[derive(Clone, Debug)]
 pub struct OverviewSnapshot {
@@ -292,8 +306,9 @@ pub struct OverviewSnapshot {
     pub pending_decisions: usize,
     pub running_workflows: usize,
     pub is_streaming: bool,
+    pub swarm_goal: Option<String>,
     pub modified_files: Vec<(String, char, bool)>,
-    pub subagents: Vec<(String, String, bool, Option<SubagentTerminalStatus>, String)>,
+    pub subagents: Vec<OverviewSubagentRow>,
     pub open_todos: Vec<(String, TodoStatusDto)>,
     pub terminal_rows: Vec<(String, String, Option<i32>)>,
 }
@@ -305,6 +320,7 @@ impl OverviewSnapshot {
         let pending_decisions = b.pending_decisions_count();
         let running_workflows = b.running_workflows_count();
         let is_streaming = b.is_active_turn_running();
+        let swarm_goal = b.active_swarm_goal().map(str::to_owned);
         let modified_files = b
             .git_entries
             .iter()
@@ -324,13 +340,30 @@ impl OverviewSnapshot {
             .session_subagents()
             .into_iter()
             .map(|sa| {
-                (
-                    sa.id.clone(),
-                    sa.mission.clone(),
-                    sa.is_running(),
-                    sa.status,
-                    sa.step_ratio(),
-                )
+                let activity = sa
+                    .summary_line
+                    .clone()
+                    .or_else(|| sa.active_tool.clone())
+                    .unwrap_or_else(|| {
+                        if sa.awaiting_approval {
+                            "Waiting approval".to_string()
+                        } else if sa.is_running() {
+                            "Working…".to_string()
+                        } else {
+                            sa.status_label().to_string()
+                        }
+                    });
+                OverviewSubagentRow {
+                    id: sa.id.clone(),
+                    title: sa.mission.clone(),
+                    running: sa.is_running(),
+                    awaiting_approval: sa.awaiting_approval,
+                    status: sa.status,
+                    ratio: sa.step_ratio(),
+                    activity,
+                    task_preview: sa.task_preview.clone(),
+                    task_count: sa.task_count,
+                }
             })
             .collect();
         let open_todos = b
@@ -355,6 +388,7 @@ impl OverviewSnapshot {
             pending_decisions,
             running_workflows,
             is_streaming,
+            swarm_goal,
             modified_files,
             subagents,
             open_todos,
@@ -657,6 +691,211 @@ pub fn render_overview_hub_body(
     });
 
     let tasks_total = snap.background_tasks_total();
+    let swarm_section = (!snap.subagents.is_empty() || snap.swarm_goal.is_some()).then(|| {
+        let running_count = snap.subagents.iter().filter(|sa| sa.running).count();
+        div()
+            .id(SharedString::from(format!("{id_prefix}-swarm-section")))
+            .debug_selector(move || format!("{id_prefix}-swarm-section"))
+            .w_full()
+            .min_w_0()
+            .pt(px(SPACE_2))
+            .mt(px(SPACE_1))
+            .border_t_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_HALF))
+            .child(
+                div()
+                    .px(px(SPACE_2))
+                    .pb(px(SPACE_HALF))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(TYPE_BADGE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_muted)
+                            .child("SWARM"),
+                    )
+                    .when(!snap.subagents.is_empty(), |row| {
+                        row.child(overview_count_pill(
+                            t,
+                            snap.subagents.len(),
+                            running_count > 0,
+                            false,
+                        ))
+                    }),
+            )
+            .when_some(snap.swarm_goal.clone(), |col, goal| {
+                col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(SPACE_2))
+                        .pb(px(SPACE_HALF))
+                        .overflow_hidden()
+                        .truncate()
+                        .text_size(px(TYPE_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.ink_secondary)
+                        .child(goal),
+                )
+            })
+            .children(snap.subagents.iter().take(6).enumerate().map(|(i, sa)| {
+                let target_id = sa.id.clone();
+                let br = bridge.clone();
+                let after = on_before_navigate.clone();
+                let (pill_label, pill_fg, pill_bg, ic, ic_color) = match sa.status {
+                    None if sa.awaiting_approval => {
+                        ("Approval", t.warn, t.warn_well, StudioIcon::Shield, t.warn)
+                    }
+                    None => (
+                        "Running",
+                        t.pyrite,
+                        t.tint_accent,
+                        StudioIcon::Spinner,
+                        t.pyrite,
+                    ),
+                    Some(SubagentTerminalStatus::Completed) => {
+                        ("Done", t.ok, t.ok_well, StudioIcon::Check, t.ok)
+                    }
+                    Some(SubagentTerminalStatus::IterationCapReached) => {
+                        ("Cap", t.warn, t.warn_well, StudioIcon::Warning, t.warn)
+                    }
+                    Some(SubagentTerminalStatus::Failed) => {
+                        ("Failed", t.err, t.err_well, StudioIcon::Error, t.err)
+                    }
+                    Some(SubagentTerminalStatus::Cancelled) => (
+                        "Stopped",
+                        t.ink_muted,
+                        t.elevated,
+                        StudioIcon::Minus,
+                        t.ink_muted,
+                    ),
+                };
+                let meta_detail = match (sa.task_count, sa.task_preview.as_deref()) {
+                    (n, Some(preview)) if n > 0 => format!("{n} tasks · {preview}"),
+                    (n, None) if n > 0 => format!("{n} task{}", if n == 1 { "" } else { "s" }),
+                    (_, Some(preview)) => preview.to_string(),
+                    _ => sa.activity.clone(),
+                };
+                let spin_active = sa.running && !sa.awaiting_approval;
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-sa-{i}")))
+                    .debug_selector(move || format!("{id_prefix}-sa-{i}"))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_1))
+                    .rounded(px(row_radius))
+                    .hover(|s| s.bg(t.surface_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .on_click(move |_, window, cx| {
+                        br.update(cx, |b, cx| b.focus_subagent(&target_id, cx));
+                        if let Some(cb) = &after {
+                            cb(window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_1))
+                                    .child(
+                                        div()
+                                            .w(px(ICON_MD))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if spin_active {
+                                                spinner_icon(
+                                                    SharedString::from(format!(
+                                                        "{id_prefix}-sa-spin-{i}"
+                                                    )),
+                                                    ICON_XS,
+                                                    ic_color,
+                                                    true,
+                                                    reduce_motion,
+                                                )
+                                            } else {
+                                                icon(ic, ICON_XS, ic_color).into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .truncate()
+                                            .text_size(px(TYPE_META))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.ink_primary)
+                                            .child(sa.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(SPACE_1))
+                                    .py(px(1.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(pill_bg)
+                                    .text_size(px(TYPE_BADGE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pill_fg)
+                                    .child(pill_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pl(px(ICON_MD + SPACE_1))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_size(px(TYPE_BADGE))
+                                    .text_color(t.ink_muted)
+                                    .child(meta_detail),
+                            )
+                            .child(div().flex_shrink_0().whitespace_nowrap().child(
+                                mono_metric(TYPE_BADGE, t.ink_muted).child(sa.ratio.clone()),
+                            )),
+                    )
+            }))
+    });
+
+    let non_swarm_tasks_total = snap.open_todos.len() + snap.terminal_rows.len();
     let bg_section = div()
         .w_full()
         .min_w_0()
@@ -687,92 +926,36 @@ pub fn render_overview_hub_body(
                 .child(overview_count_pill(
                     t,
                     tasks_total,
-                    snap.subagents.iter().any(|(_, _, run, _, _)| *run)
-                        || snap.running_terminals > 0,
+                    snap.subagents.iter().any(|sa| sa.running) || snap.running_terminals > 0,
                     false,
                 )),
         )
-        .when(tasks_total == 0, |col| {
-            col.child(
-                div()
-                    .px(px(SPACE_2))
-                    .py(px(SPACE_1))
-                    .text_size(px(TYPE_META))
-                    .text_color(t.ink_muted)
-                    .child("No active background tasks"),
-            )
-        })
-        .children(snap.subagents.iter().take(4).enumerate().map(
-            |(i, (sa_id, mission, running, status, ratio))| {
-                let target_id = sa_id.clone();
-                let br = bridge.clone();
-                let after = on_before_navigate.clone();
-                let (ic, ic_color) = match status {
-                    None => (StudioIcon::Spinner, t.pyrite),
-                    Some(SubagentTerminalStatus::Completed) => (StudioIcon::Check, t.ok),
-                    Some(SubagentTerminalStatus::IterationCapReached) => {
-                        (StudioIcon::Warning, t.warn)
-                    }
-                    Some(SubagentTerminalStatus::Failed) => (StudioIcon::Error, t.err),
-                    Some(SubagentTerminalStatus::Cancelled) => (StudioIcon::Minus, t.ink_muted),
-                };
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-sa-{i}")))
-                    .w_full()
-                    .min_w_0()
-                    .h(px(CONTROL_H_SM))
-                    .px(px(SPACE_2))
-                    .rounded(px(row_radius))
-                    .hover(|s| s.bg(t.surface_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_2))
-                    .on_click(move |_, window, cx| {
-                        br.update(cx, |b, cx| b.focus_subagent(&target_id, cx));
-                        if let Some(cb) = &after {
-                            cb(window, cx);
-                        }
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_2))
-                            .child(
-                                div()
-                                    .w(px(ICON_LG))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(if *running {
-                                        spinner_icon(
-                                            SharedString::from(format!("{id_prefix}-sa-spin-{i}")),
-                                            ICON_SM,
-                                            ic_color,
-                                            true,
-                                            reduce_motion,
-                                        )
-                                    } else {
-                                        icon(ic, ICON_SM, ic_color).into_any_element()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(TYPE_META))
-                                    .text_color(t.ink_primary)
-                                    .child(mission.clone()),
-                            ),
-                    )
-                    .child(mono_metric(TYPE_BADGE, t.ink_muted).child(ratio.clone()))
+        .when(
+            non_swarm_tasks_total == 0 && snap.subagents.is_empty(),
+            |col| {
+                col.child(
+                    div()
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_1))
+                        .text_size(px(TYPE_META))
+                        .text_color(t.ink_muted)
+                        .child("No active background tasks"),
+                )
             },
-        ))
+        )
+        .when(
+            non_swarm_tasks_total == 0 && !snap.subagents.is_empty(),
+            |col| {
+                col.child(
+                    div()
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_1))
+                        .text_size(px(TYPE_META))
+                        .text_color(t.ink_muted)
+                        .child("No other background tasks"),
+                )
+            },
+        )
         .children(
             snap.open_todos
                 .iter()
@@ -906,6 +1089,7 @@ pub fn render_overview_hub_body(
         .flex_col()
         .child(launchers)
         .when_some(modified_section, |col, sec| col.child(sec))
+        .when_some(swarm_section, |col, sec| col.child(sec))
         .child(bg_section)
         .into_any_element()
 }
@@ -1999,9 +2183,10 @@ impl Render for InspectorPaneView {
         telemetry.set_todo_pulse_active(active_todo_pulses);
         let active_anim_count = usize::from(width_active);
         telemetry.set_inspector_active(active_anim_count);
-        if active_anim_count > 0 {
+        if active_anim_count > 0 || active_todo_pulses > 0 {
             window.request_animation_frame();
-        } else {
+        }
+        if active_anim_count == 0 {
             self.motion_clock.reset();
         }
 
@@ -3249,6 +3434,173 @@ mod tests {
         assert!(vcx.debug_bounds("agents-right-inspector").is_none());
         assert_eq!(
             root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+    }
+
+    #[test]
+    fn should_show_floating_overview_truth_table() {
+        use crate::runtime_bridge::{should_show_floating_overview, OVERVIEW_MIN_AGENT_PANE_PX};
+        // Closed sidebar, wide enough -> visible when user opened Overview.
+        assert!(should_show_floating_overview(
+            true,
+            false,
+            false,
+            OVERVIEW_MIN_AGENT_PANE_PX
+        ));
+        assert!(should_show_floating_overview(true, false, false, 1000.0));
+        // Right sidebar open on a non-Overview tool -> stays visible while wide enough, auto-hides when narrow.
+        assert!(should_show_floating_overview(true, true, false, 700.0));
+        assert!(!should_show_floating_overview(
+            true,
+            true,
+            false,
+            OVERVIEW_MIN_AGENT_PANE_PX - 1.0
+        ));
+        // Docked Overview mode -> floating card hidden regardless of width.
+        assert!(!should_show_floating_overview(true, true, true, 1200.0));
+        // User closed Overview -> always hidden.
+        assert!(!should_show_floating_overview(false, false, false, 1200.0));
+        assert!(!should_show_floating_overview(false, true, false, 1200.0));
+    }
+
+    #[gpui::test]
+    async fn overview_swarm_section_projects_acp_workers_and_settles_to_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{SessionId, SubagentPolicyDto};
+        use skarn_runtime::events::{RuntimeEvent, SwarmWorkerMeta};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            size: gpui::size(gpui::px(1280.0), gpui::px(760.0)),
+        };
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| crate::AgentsWindow::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open agents window");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let parent_sid = SessionId::new("sess-swarm-ui-1").expect("session id");
+        let worker_id = "22222222-3333-4444-5555-666666666666".to_string();
+
+        vcx.update(|_, cx| {
+            cx.set_reduce_motion(true);
+            bridge.update(cx, |b, cx| {
+                b.active_session_id = Some(parent_sid.clone());
+                b.dock_inspector_overview(cx);
+                b.ingest_runtime_events_for_test(
+                    vec![
+                        RuntimeEvent::SubagentStarted {
+                            id: worker_id.clone(),
+                            parent_session_id: parent_sid.clone(),
+                            mission: "A very long worker title that must truncate cleanly inside the Overview card without pushing the status pill off-screen".to_string(),
+                            policy: SubagentPolicyDto::ReadOnly,
+                            max_steps: 0,
+                            started_at_ms: 1000,
+                        },
+                        RuntimeEvent::SwarmPlanUpdated {
+                            parent_session_id: parent_sid.clone(),
+                            goal_title: Some("Parallel ACP swarm audit".to_string()),
+                            goal_line: Some("Inspect runtime & UI".to_string()),
+                            workers: vec![SwarmWorkerMeta {
+                                id: worker_id.clone(),
+                                title: "A very long worker title that must truncate cleanly inside the Overview card without pushing the status pill off-screen".to_string(),
+                                task_preview: Some("Verify single-line flex truncation across narrow panes".to_string()),
+                                task_count: 3,
+                            }],
+                        },
+                        RuntimeEvent::SubagentProgress {
+                            id: worker_id.clone(),
+                            parent_session_id: parent_sid.clone(),
+                            step: 2,
+                            max_steps: 0,
+                            active_tool: Some("read_file".to_string()),
+                            summary_line: Some("Reading inspector_pane.rs".to_string()),
+                            elapsed_ms: 1500,
+                        },
+                    ],
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx
+            .debug_bounds("inspector-overview-swarm-section")
+            .is_some());
+        let row_bounds = vcx
+            .debug_bounds("inspector-overview-sa-0")
+            .expect("swarm worker row bounds");
+        let panel_bounds = vcx
+            .debug_bounds("inspector-overview-scroll")
+            .expect("overview scroll bounds");
+        assert!(
+            f32::from(row_bounds.right()) <= f32::from(panel_bounds.right()) + 1.0,
+            "swarm worker row must stay within Overview panel width"
+        );
+        let snap_running = bridge.read_with(&vcx, |b, _| OverviewSnapshot::capture(b));
+        assert_eq!(
+            snap_running.swarm_goal.as_deref(),
+            Some("Parallel ACP swarm audit")
+        );
+        assert_eq!(snap_running.subagents.len(), 1);
+        assert!(snap_running.subagents[0].running);
+        assert_eq!(snap_running.subagents[0].task_count, 3);
+
+        // Settle turn -> worker becomes terminal Completed and active_animations == 0.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.ingest_runtime_events_for_test(
+                    vec![RuntimeEvent::SubagentFinished {
+                        id: worker_id.clone(),
+                        parent_session_id: parent_sid.clone(),
+                        status: SubagentTerminalStatus::Completed,
+                        steps_used: 2,
+                        max_steps: 0,
+                        elapsed_ms: 2100,
+                        summary: "Completed with turn".to_string(),
+                    }],
+                    cx,
+                );
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let snap_done = bridge.read_with(&vcx, |b, _| OverviewSnapshot::capture(b));
+        assert!(!snap_done.subagents[0].running);
+        assert_eq!(
+            snap_done.subagents[0].status,
+            Some(SubagentTerminalStatus::Completed)
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0
         );
     }

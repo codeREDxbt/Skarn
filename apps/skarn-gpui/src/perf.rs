@@ -669,7 +669,7 @@ mod tests {
         bridge.read_with(&vcx, |b, _| {
             assert!(b.inspector_open);
             assert!(!b.inspector_overview_mode);
-            assert!(!b.overview_popover_open);
+            assert!(b.overview_popover_open);
             assert_eq!(
                 b.inspector_tab,
                 crate::runtime_bridge::InspectorTab::Terminal
