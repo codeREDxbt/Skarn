@@ -14231,7 +14231,7 @@ mod tests {
                 FrontendEvent::TerminalCreated(created) => Some(created),
                 _ => None,
             })
-            .last()
+            .next_back()
             .expect("terminal_created was emitted");
         assert_eq!(
             std::path::PathBuf::from(&created.cwd),
