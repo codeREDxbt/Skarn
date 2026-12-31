@@ -1600,7 +1600,7 @@ mod cases {
         assert_eq!(root.read_with(&vcx, |v, _| v.active_popover), None);
 
         // Verify popover uses StudioPopover / occlude / scroll stop_propagation.
-        let src = include_str!("mod.rs")
+        let src = include_str!("context_indicator.rs")
             .split("mod tests {")
             .next()
             .unwrap_or("");
