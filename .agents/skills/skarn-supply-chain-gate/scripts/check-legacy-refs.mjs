@@ -11,6 +11,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+const checkNaming = process.argv.includes('--check-v023-naming');
+const retiredNaming = /Plane & Provider|"(?:inspector-|agents-right-inspector|composer-model-|composer-plane-|switcher-plane-row")/;
 const strict = process.argv.includes('--strict');
 
 const SKIP_DIRS = new Set([
@@ -56,6 +58,7 @@ function main() {
   const files = walk(process.cwd());
   const p0Hits = [];
   const strictHits = [];
+  const namingHits = [];
 
   for (const f of files) {
     const rel = path.relative(process.cwd(), f).replace(/\\/g, '/');
@@ -72,6 +75,9 @@ function main() {
 
     lines.forEach((line, idx) => {
       const ln = idx + 1;
+      if (checkNaming && rel.startsWith('apps/skarn-gpui/src/') && rel.endsWith('.rs') && retiredNaming.test(line)) {
+        namingHits.push(`${rel}:${ln} ${line.trim().slice(0, 120)}`);
+      }
       if (line.includes('skarn-allow-legacy-fixture')) return;
 
       if (/api\.selora\.lol/i.test(line)) {
@@ -96,6 +102,11 @@ function main() {
 
   if (strict && strictHits.length > 0) {
     console.error(`Strict Brand-Leak Gate FAILED (${strictHits.length} hit(s)):\n` + strictHits.slice(0, 40).map((h) => `  - ${h}`).join('\n'));
+    process.exit(1);
+  }
+
+  if (namingHits.length > 0) {
+    console.error(`v0.2.3 naming gate FAILED (${namingHits.length} hit(s)):\n` + namingHits.join('\n'));
     process.exit(1);
   }
 

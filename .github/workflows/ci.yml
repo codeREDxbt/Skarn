@@ -52,19 +52,20 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: dorny/paths-filter@v4
         with:
+          predicate-quantifier: some-with-excludes
           filters: |
             gates:
               - '.agents/skills/**'
               - 'installer/**'
               - 'packaging/**'
-              - 'scripts/check-release-metadata.ps1'
+              - 'apps/**'
+              - 'crates/**'
+              - 'scripts/**'
               - 'CHANGELOG.md'
               - 'Cargo.toml'
-              - 'apps/skarn-gpui/Cargo.toml'
-              - 'apps/skarn-gpui/src/updates.rs'
-              - 'crates/skarn-ai/src/updates.rs'
             rust_core:
               - 'crates/**'
+              - '!crates/**/*.md'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
@@ -72,6 +73,8 @@ jobs:
               - '.config/nextest.toml'
             rust_gpui:
               - 'apps/skarn-gpui/**'
+              - '!apps/skarn-gpui/**/*.md'
+              - '!crates/**/*.md'
               - 'crates/**'
               - 'packaging/**'
               - 'Cargo.toml'
@@ -113,6 +116,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Rust production file-size ratchet
+        run: node scripts/check-file-sizes.mjs
 
       - name: Decision hygiene gate
         run: node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs
