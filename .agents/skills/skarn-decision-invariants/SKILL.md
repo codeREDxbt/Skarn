@@ -37,4 +37,4 @@ Load `references/decision-contract.md` before writing any Decision Engine, Polic
 
 Before completing any Decision Engine task:
 1. Run `node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs`
-2. Verify adversarial property tests (`proptest` / `fast-check`) prove 0% bypass on invalid actions, symlink escapes, stale snapshots, privacy mode, and spoofed `1.0` confidence.
+2. Verify adversarial property tests (`proptest`) prove 0% bypass on invalid actions, symlink escapes, stale snapshots, privacy mode, and spoofed `1.0` confidence.
