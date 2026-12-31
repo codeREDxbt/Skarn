@@ -4,7 +4,7 @@
 
 Use `default_max_prod_loc = 800` for new Rust files. Exclude `#[cfg(test)]` code and `**/tests/**` from `prod_loc`. Apply the Phase 3 split threshold of 1,500 production lines to large files. Extract cohesive responsibilities and keep tests close to the behavior they exercise.
 
-Review counts manually in Phase 1. Planned enforcement pairs `scripts/check-file-sizes.mjs` with `scripts/file-size-ratchet.json` to track oversized files and prevent growth. Neither file ships in this phase.
+The file-size ratchet is enforced via `scripts/check-file-sizes.mjs` and `scripts/file-size-ratchet.json`. Remove an override once the file meets the default limit.
 
 ## GPUI identifiers and copy
 
