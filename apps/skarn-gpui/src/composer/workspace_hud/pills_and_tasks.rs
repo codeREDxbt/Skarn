@@ -29,11 +29,7 @@ impl ComposerView {
         let ws_pill_sink = self.ws_pill_bounds.clone();
         let tasks_pill_sink = self.tasks_pill_bounds.clone();
         #[cfg(test)]
-        let hud_strip_sink = self.last_hud_bounds.clone();
-        #[cfg(test)]
         let hud_ws_pill_sink = self.last_hud_bounds.clone();
-        #[cfg(test)]
-        let hud_diff_pill_sink = self.last_hud_bounds.clone();
         #[cfg(test)]
         let hud_tasks_pill_sink = self.last_hud_bounds.clone();
 
@@ -98,26 +94,6 @@ impl ComposerView {
             .items_center()
             .justify_between()
             .gap(px(SPACE_2))
-            .when(cfg!(test), |el| {
-                #[cfg(test)]
-                {
-                    el.child(
-                        gpui::canvas(
-                            move |b, _, _| {
-                                hud_strip_sink.borrow_mut().strip = Some(b);
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
-                    )
-                }
-                #[cfg(not(test))]
-                {
-                    el
-                }
-            })
             // Left cluster: Workspace HUD pill (active plane + mode) + Live Working-Tree Diff pill
             .child(
                 div()
@@ -259,27 +235,6 @@ impl ComposerView {
                                     });
                                     cx.notify();
                                 }))
-                                .when(cfg!(test), |el| {
-                                    #[cfg(test)]
-                                    {
-                                        el.child(
-                                            gpui::canvas(
-                                                move |b, _, _| {
-                                                    hud_diff_pill_sink.borrow_mut().diff_pill =
-                                                        Some(b);
-                                                },
-                                                |_, _, _, _| {},
-                                            )
-                                            .absolute()
-                                            .inset_0()
-                                            .size_full(),
-                                        )
-                                    }
-                                    #[cfg(not(test))]
-                                    {
-                                        el
-                                    }
-                                })
                                 .child(
                                     div()
                                         .text_color(t.ok)

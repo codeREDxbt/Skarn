@@ -66,9 +66,6 @@ const COMPOSER_MAX_INPUT_HEIGHT_PX: f32 = 180.0;
 const COMPOSER_INPUT_CHROME_Y_PX: f32 = 14.0;
 const COMPOSER_INDENT: &str = "  ";
 
-/// Compact attached text snippet created when pasting large logs/scripts (`> 32 KiB` or `> 400 lines`).
-pub type PendingTextSnippet = QueuedTextSnippet;
-
 actions!(
     composer,
     [
@@ -97,7 +94,7 @@ actions!(
     ]
 );
 
-pub fn register_keybindings(cx: &mut App) {
+pub(super) fn register_keybindings(cx: &mut App) {
     // Note: Intentionally DO NOT bind Ctrl+B, Ctrl+I, or Ctrl+E here so global app
     // keybindings (e.g. ToggleSidebar on Ctrl+B) always take precedence.
     cx.bind_keys([
@@ -176,233 +173,14 @@ fn current_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SlashItemSection {
-    Plane,
-    Skarn,
-}
-
-#[derive(Clone, Debug)]
-struct SlashItem {
-    id: &'static str,
-    command: String,
-    title: String,
-    description: String,
-    input_hint: Option<String>,
-    badge: &'static str,
-    section: SlashItemSection,
-}
-
-fn builtin_slash_commands() -> Vec<SlashItem> {
-    vec![
-        SlashItem {
-            id: "deepen",
-            command: "/deepen".into(),
-            title: "Deepen Reasoning".into(),
-            description: "Set reasoning effort to high for deeper analysis".into(),
-            input_hint: None,
-            badge: "built-in",
-            section: SlashItemSection::Skarn,
-        },
-        SlashItem {
-            id: "compact",
-            command: "/compact".into(),
-            title: "Compact Thread".into(),
-            description: "Compact conversation history into the active model".into(),
-            input_hint: None,
-            badge: "built-in",
-            section: SlashItemSection::Skarn,
-        },
-        SlashItem {
-            id: "plan",
-            command: "/plan".into(),
-            title: "Plan Mode".into(),
-            description: "Switch permission mode to Read-only planning".into(),
-            input_hint: None,
-            badge: "built-in",
-            section: SlashItemSection::Skarn,
-        },
-        SlashItem {
-            id: "review",
-            command: "/review".into(),
-            title: "Review Changes".into(),
-            description: "Insert a targeted code-review prompt".into(),
-            input_hint: None,
-            badge: "built-in",
-            section: SlashItemSection::Skarn,
-        },
-        SlashItem {
-            id: "new",
-            command: "/new".into(),
-            title: "New Thread".into(),
-            description: "Start a fresh agent session".into(),
-            input_hint: None,
-            badge: "built-in",
-            section: SlashItemSection::Skarn,
-        },
-    ]
-}
-
-#[cfg(test)]
-fn build_slash_items(query: &str, skills: &[SkillSourceDto]) -> Vec<SlashItem> {
-    build_slash_items_with_plane(query, skills, &[], false)
-}
-
-/// Compute the flat direct-child index inside `#composer-slash-scroll` for
-/// `selected_index`, accounting for the fixed `"Slash commands"` header child
-/// at index `0` and any section header children (`Plane` / `Skarn`) above it.
-fn slash_scroll_child_index(items: &[SlashItem], selected_index: usize) -> usize {
-    if items.is_empty() {
-        return 0;
-    }
-    let target = selected_index.min(items.len() - 1);
-    let has_plane_items = items.iter().any(|i| i.section == SlashItemSection::Plane);
-    let has_skarn_items = items.iter().any(|i| i.section == SlashItemSection::Skarn);
-    let has_sections = has_plane_items || has_skarn_items;
-    // Direct child 0 is the "Slash commands" header row.
-    let mut child_ix = 1usize;
-    let mut last_section: Option<SlashItemSection> = None;
-    for (ix, item) in items.iter().enumerate() {
-        if has_sections && last_section != Some(item.section) {
-            last_section = Some(item.section);
-            child_ix += 1;
-        }
-        if ix == target {
-            break;
-        }
-        child_ix += 1;
-    }
-    child_ix
-}
-
-fn build_slash_items_with_plane(
-    query: &str,
-    skills: &[SkillSourceDto],
-    plane_commands: &[skarn_protocol::PlaneSlashCommand],
-    is_external_plane: bool,
-) -> Vec<SlashItem> {
-    let mut all = Vec::new();
-    let mut plane_names_lower = std::collections::HashSet::new();
-
-    if is_external_plane {
-        for cmd in plane_commands {
-            let clean = cmd.name.trim().trim_start_matches('/');
-            if clean.is_empty() {
-                continue;
-            }
-            let key = clean.to_ascii_lowercase();
-            if !plane_names_lower.insert(key) {
-                continue;
-            }
-            let input_hint = cmd
-                .input_hint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            all.push(SlashItem {
-                id: "plane",
-                command: format!("/{clean}"),
-                title: clean.to_owned(),
-                description: cmd.description.trim().to_owned(),
-                input_hint,
-                badge: "plane",
-                section: SlashItemSection::Plane,
-            });
-        }
-    }
-
-    for builtin in builtin_slash_commands() {
-        let bare = builtin.command.trim_start_matches('/').to_ascii_lowercase();
-        if is_external_plane && plane_names_lower.contains(&bare) {
-            continue;
-        }
-        all.push(builtin);
-    }
-    for skill in skills {
-        all.push(SlashItem {
-            id: "skill",
-            command: format!("/skill:{}", skill.name),
-            title: skill.name.clone(),
-            description: skill
-                .description
-                .clone()
-                .unwrap_or_else(|| format!("Attach workspace skill {}", skill.path)),
-            input_hint: None,
-            badge: "skill",
-            section: SlashItemSection::Skarn,
-        });
-    }
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return all;
-    }
-    let term = q.strip_prefix('/').unwrap_or(&q);
-    let mut ranked: Vec<(u8, SlashItem)> = all
-        .into_iter()
-        .filter_map(|item| {
-            let cmd_lower = item.command.to_ascii_lowercase();
-            let cmd_bare = cmd_lower.strip_prefix('/').unwrap_or(&cmd_lower);
-            let title_lower = item.title.to_ascii_lowercase();
-            let rank = if cmd_bare.starts_with(term) || title_lower.starts_with(term) {
-                0
-            } else if cmd_lower.contains(term) || title_lower.contains(term) {
-                1
-            } else if item.description.to_ascii_lowercase().contains(term)
-                || item
-                    .input_hint
-                    .as_deref()
-                    .is_some_and(|h| h.to_ascii_lowercase().contains(term))
-            {
-                2
-            } else {
-                return None;
-            };
-            Some((rank, item))
-        })
-        .collect();
-    ranked.sort_by_key(|(rank, _)| *rank);
-    ranked.into_iter().map(|(_, item)| item).collect()
-}
-
-/// Detect active `@mention` token immediately before cursor.
-fn detect_at_trigger(text: &str, cursor: usize) -> Option<(usize, String)> {
-    let safe_cursor = cursor.min(text.len());
-    let before = &text[..safe_cursor];
-    let at_pos = before.rfind('@')?;
-    if at_pos > 0 {
-        let prev = before[..at_pos].chars().last()?;
-        if !prev.is_whitespace() && !matches!(prev, '(' | '[' | '"') {
-            return None;
-        }
-    }
-    let query = &before[at_pos + 1..];
-    if query.chars().any(char::is_whitespace) {
-        return None;
-    }
-    Some((at_pos, query.to_string()))
-}
-
-/// Detect active leading `/slash` token.
-fn detect_slash_trigger(text: &str, cursor: usize) -> Option<(usize, String)> {
-    let safe_cursor = cursor.min(text.len());
-    let before = &text[..safe_cursor];
-    let trimmed = before.trim_start();
-    if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
-        return None;
-    }
-    let start = before.len() - trimmed.len();
-    Some((start, trimmed[1..].to_string()))
-}
-
 /// Strip any `provider/` prefix so narrow composer triggers show the leaf model ID
 /// while dropdown options keep the full `provider/model` identifier.
-pub fn leaf_model_label(full: &str) -> &str {
+fn leaf_model_label(full: &str) -> &str {
     full.rsplit_once('/').map(|(_, leaf)| leaf).unwrap_or(full)
 }
 
 /// Extract a clean provider group heading from a model ID / display name.
-pub fn model_provider_group(model_id: &str, display_name: &str) -> String {
+fn model_provider_group(model_id: &str, display_name: &str) -> String {
     let raw = if let Some((prefix, _)) = model_id.split_once('/') {
         prefix
     } else if let Some((prefix, _)) = display_name.split_once('/') {
@@ -434,7 +212,7 @@ pub fn model_provider_group(model_id: &str, display_name: &str) -> String {
 }
 
 /// Format a model label inside its provider group without dropping distinguishing suffixes.
-pub fn model_display_name_in_group(model_id: &str, display_name: &str) -> String {
+fn model_display_name_in_group(model_id: &str, display_name: &str) -> String {
     let preferred = if !display_name.trim().is_empty() {
         display_name.trim()
     } else {
@@ -454,7 +232,7 @@ pub fn model_display_name_in_group(model_id: &str, display_name: &str) -> String
 }
 
 /// Abbreviate reasoning effort labels cleanly for narrow docks (`compact: true`).
-pub fn compact_reasoning_label(label: &str) -> String {
+fn compact_reasoning_label(label: &str) -> String {
     match label.trim().to_ascii_lowercase().as_str() {
         "minimal" => "Min".to_string(),
         "low" => "Low".to_string(),
@@ -471,37 +249,34 @@ pub fn compact_reasoning_label(label: &str) -> String {
 /// Recorded footer element bounds for headless non-overlap layout regression verification.
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct ComposerFooterBounds {
-    pub card: Option<Bounds<Pixels>>,
-    pub input_area: Option<Bounds<Pixels>>,
-    pub permission_mode: Option<Bounds<Pixels>>,
-    pub row: Option<Bounds<Pixels>>,
-    pub model: Option<Bounds<Pixels>>,
-    pub context: Option<Bounds<Pixels>>,
-    pub attach: Option<Bounds<Pixels>>,
-    pub send: Option<Bounds<Pixels>>,
+struct ComposerFooterBounds {
+    card: Option<Bounds<Pixels>>,
+    input_area: Option<Bounds<Pixels>>,
+    permission_mode: Option<Bounds<Pixels>>,
+    row: Option<Bounds<Pixels>>,
+    model: Option<Bounds<Pixels>>,
+    context: Option<Bounds<Pixels>>,
+    attach: Option<Bounds<Pixels>>,
+    send: Option<Bounds<Pixels>>,
 }
 
 /// Recorded micro-bar and floating HUD popover bounds for headless tests.
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct ComposerHudBounds {
-    pub strip: Option<Bounds<Pixels>>,
-    pub workspace_pill: Option<Bounds<Pixels>>,
-    pub diff_pill: Option<Bounds<Pixels>>,
-    pub tasks_pill: Option<Bounds<Pixels>>,
-    pub workspace_popover: Option<Bounds<Pixels>>,
-    pub skarn_native_row: Option<Bounds<Pixels>>,
-    pub skarn_native_label: Option<Bounds<Pixels>>,
-    pub tasks_popover: Option<Bounds<Pixels>>,
-    pub tasks_popover_header: Option<Bounds<Pixels>>,
-    pub tasks_popover_first_row: Option<Bounds<Pixels>>,
+pub(super) struct ComposerHudBounds {
+    pub(super) workspace_pill: Option<Bounds<Pixels>>,
+    pub(super) tasks_pill: Option<Bounds<Pixels>>,
+    pub(super) workspace_popover: Option<Bounds<Pixels>>,
+    skarn_native_row: Option<Bounds<Pixels>>,
+    skarn_native_label: Option<Bounds<Pixels>>,
+    pub(super) tasks_popover: Option<Bounds<Pixels>>,
+    tasks_popover_header: Option<Bounds<Pixels>>,
+    tasks_popover_first_row: Option<Bounds<Pixels>>,
 }
 
-/// Returns the canonical Constitution v2 permission mode label (`Read-only`,
 /// Canonical 3-tier permission mode labels (`Review`, `Auto`, `Autopilot`),
 /// plus `Read-only` for internal Plan-mode enforcement. Zero emojis.
-pub(crate) const fn canonical_permission_label(mode: AgentModeDto) -> &'static str {
+const fn canonical_permission_label(mode: AgentModeDto) -> &'static str {
     match mode {
         AgentModeDto::ReadOnly => "Read-only",
         AgentModeDto::Review => "Review",
@@ -511,7 +286,7 @@ pub(crate) const fn canonical_permission_label(mode: AgentModeDto) -> &'static s
 }
 
 /// Exact 3-tier user-selectable permission modes shared between composer and Settings.
-pub(crate) const PERMISSION_MODE_OPTIONS: [(AgentModeDto, StudioIcon, &str, &str); 3] = [
+pub(super) const PERMISSION_MODE_OPTIONS: [(AgentModeDto, StudioIcon, &str, &str); 3] = [
     (
         AgentModeDto::Review,
         StudioIcon::Shield,
@@ -532,7 +307,7 @@ pub(crate) const PERMISSION_MODE_OPTIONS: [(AgentModeDto, StudioIcon, &str, &str
     ),
 ];
 
-pub struct ComposerView {
+pub(super) struct ComposerView {
     bridge: Entity<RuntimeBridge>,
     focus_handle: FocusHandle,
     compact: bool,
@@ -577,31 +352,29 @@ pub struct ComposerView {
     mention_range: Option<Range<usize>>,
     mention_query: String,
     mention_items: Vec<MentionCandidateDto>,
-    slash_range: Option<Range<usize>>,
     slash_query: String,
     slash_items: Vec<SlashItem>,
     completion_index: usize,
     pending_images: Vec<PendingImageAttachment>,
     pending_files: Vec<PendingFileAttachment>,
-    pending_snippets: Vec<PendingTextSnippet>,
+    pending_snippets: Vec<QueuedTextSnippet>,
     snippet_seq: u64,
     undo_stack: Vec<ComposerUndoEntry>,
-    is_drag_over: bool,
     pending_trust_prompt_mode: Option<AgentModeDto>,
     last_observer_key: u64,
     last_theme_variant: crate::theme::ThemeVariant,
     #[cfg(test)]
-    pub last_footer_bounds: std::rc::Rc<std::cell::RefCell<ComposerFooterBounds>>,
+    last_footer_bounds: std::rc::Rc<std::cell::RefCell<ComposerFooterBounds>>,
     #[cfg(test)]
-    pub last_hud_bounds: std::rc::Rc<std::cell::RefCell<ComposerHudBounds>>,
+    last_hud_bounds: std::rc::Rc<std::cell::RefCell<ComposerHudBounds>>,
 }
 
 impl ComposerView {
-    pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
         Self::new_with_mode(bridge, false, cx)
     }
 
-    pub fn new_compact(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new_compact(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
         Self::new_with_mode(bridge, true, cx)
     }
 
@@ -789,7 +562,6 @@ impl ComposerView {
             mention_range: None,
             mention_query: String::new(),
             mention_items: Vec::new(),
-            slash_range: None,
             slash_query: String::new(),
             slash_items: Vec::new(),
             completion_index: 0,
@@ -798,7 +570,6 @@ impl ComposerView {
             pending_snippets: Vec::new(),
             snippet_seq: 0,
             undo_stack: Vec::new(),
-            is_drag_over: false,
             pending_trust_prompt_mode: None,
             last_observer_key: initial_observer_key,
             last_theme_variant: initial_theme_variant,
@@ -849,9 +620,6 @@ impl ComposerView {
         if next != Some(ActivePopover::Mention) {
             self.mention_range = None;
         }
-        if next != Some(ActivePopover::Slash) {
-            self.slash_range = None;
-        }
         if next != Some(ActivePopover::Workspace) {
             self.worktree_cleanup_state = WorktreeCleanupState::Idle;
             self.worktree_cleanup_error = None;
@@ -882,117 +650,6 @@ impl ComposerView {
 
     fn theme(&self, cx: &App) -> StudioTheme {
         self.bridge.read(cx).theme()
-    }
-
-    fn refresh_completion_triggers(&mut self, cx: &mut Context<Self>) {
-        let cursor = self.cursor_offset();
-        let text = self.content.as_ref();
-
-        if let Some((start, query)) = detect_at_trigger(text, cursor) {
-            let items = self.bridge.read(cx).search_mentions(&query, Some(12));
-            self.mention_range = Some(start..cursor);
-            self.mention_query = query;
-            self.mention_items = items;
-            self.slash_range = None;
-            self.slash_items.clear();
-            self.completion_index = 0;
-            self.active_popover = Some(ActivePopover::Mention);
-            return;
-        }
-
-        if let Some((start, query)) = detect_slash_trigger(text, cursor) {
-            let (skills, plane_commands, is_external_plane) = self.bridge.read_with(cx, |b, _| {
-                let plane = b.active_session_plane();
-                (
-                    b.available_skills(),
-                    b.active_plane_slash_commands(),
-                    !plane.id.is_native_skarn(),
-                )
-            });
-            let items =
-                build_slash_items_with_plane(&query, &skills, &plane_commands, is_external_plane);
-            self.slash_range = Some(start..cursor);
-            self.slash_query = query;
-            self.slash_items = items;
-            self.mention_range = None;
-            self.mention_items.clear();
-            self.completion_index = 0;
-            self.active_popover = Some(ActivePopover::Slash);
-            return;
-        }
-
-        if matches!(
-            self.active_popover,
-            Some(ActivePopover::Mention | ActivePopover::Slash)
-        ) {
-            self.set_active_popover(None, cx.reduce_motion());
-        }
-    }
-
-    fn apply_mention(
-        &mut self,
-        candidate: &MentionCandidateDto,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(range) = self.mention_range.clone() {
-            let insert = format!("@{} ", candidate.path);
-            let s = range.start.min(self.content.len());
-            let e = range.end.min(self.content.len());
-            let next = format!("{}{}{}", &self.content[..s], insert, &self.content[e..]);
-            self.content = next.into();
-            let new_cursor = s + insert.len();
-            self.selected_range = new_cursor..new_cursor;
-            self.selection_reversed = false;
-            window.notify_text_input_changed(&self.focus_handle);
-        }
-        self.set_active_popover(None, cx.reduce_motion());
-        self.mention_range = None;
-        cx.notify();
-    }
-
-    fn apply_slash(&mut self, item: &SlashItem, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_active_popover(None, cx.reduce_motion());
-        self.slash_range = None;
-        match item.id {
-            "compact" => {
-                self.clear_input(window);
-                self.bridge.update(cx, |b, cx| b.compact_active_context(cx));
-            }
-            "deepen" => {
-                self.clear_input(window);
-                self.bridge.update(cx, |b, cx| {
-                    b.set_reasoning_effort(Some("high".to_string()), cx);
-                });
-            }
-            "plan" => {
-                self.clear_input(window);
-                self.bridge.update(cx, |b, cx| {
-                    b.set_work_mode(ComposerWorkMode::Plan, cx);
-                    b.set_permission_mode(AgentModeDto::ReadOnly, cx);
-                });
-            }
-            "new" => {
-                self.clear_input(window);
-                self.bridge.update(cx, |b, cx| b.new_session(cx));
-            }
-            "review" => {
-                let text =
-                    "Review my current workspace changes for bugs, edge cases, and test gaps.";
-                self.content = text.into();
-                let len = text.len();
-                self.selected_range = len..len;
-                window.notify_text_input_changed(&self.focus_handle);
-            }
-            _ => {
-                let insert = format!("{} ", item.command);
-                self.content = insert.clone().into();
-                let len = insert.len();
-                self.selected_range = len..len;
-                window.notify_text_input_changed(&self.focus_handle);
-            }
-        }
-        cx.notify();
     }
 
     fn indent_selection_in_fence(
@@ -1053,54 +710,27 @@ impl ComposerView {
         cx.notify();
     }
 
-    fn accept_completion(
-        &mut self,
-        _: &AcceptCompletion,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match self.active_popover {
-            Some(ActivePopover::Mention) => {
-                if let Some(item) = self.mention_items.get(self.completion_index).cloned() {
-                    self.apply_mention(&item, window, cx);
-                }
-                return;
-            }
-            Some(ActivePopover::Slash) => {
-                if let Some(item) = self.slash_items.get(self.completion_index).cloned() {
-                    self.apply_slash(&item, window, cx);
-                }
-                return;
-            }
-            _ => {}
-        }
-        // Inside a fenced code block, Tab indents cleanly without stealing popover accept.
-        if cursor_fence_state(self.content.as_ref(), self.cursor_offset()).is_some() {
-            self.indent_selection_in_fence(false, window, cx);
-        }
-    }
-
-    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
     }
 
     #[cfg(test)]
-    pub(crate) fn task_popover_scroll_offset(&self) -> gpui::Point<Pixels> {
+    pub(super) fn task_popover_scroll_offset(&self) -> gpui::Point<Pixels> {
         self.task_popover_scroll.offset()
     }
 
     #[cfg(test)]
-    pub(crate) fn hud_bounds_snapshot(&self) -> ComposerHudBounds {
+    pub(super) fn hud_bounds_snapshot(&self) -> ComposerHudBounds {
         self.last_hud_bounds.borrow().clone()
     }
 
     #[cfg(test)]
-    pub(crate) fn is_tasks_popover_open(&self) -> bool {
+    pub(super) fn is_tasks_popover_open(&self) -> bool {
         self.active_popover == Some(ActivePopover::Tasks)
     }
 
     #[cfg(test)]
-    pub(crate) fn is_workspace_popover_open(&self) -> bool {
+    pub(super) fn is_workspace_popover_open(&self) -> bool {
         self.active_popover == Some(ActivePopover::Workspace)
     }
 
@@ -1120,6 +750,7 @@ impl ComposerView {
 }
 
 mod attachments;
+mod completions;
 mod context_indicator;
 mod editor_surface;
 mod input;
@@ -1131,8 +762,13 @@ mod render_shell;
 mod slash_popup;
 mod workspace_hud;
 
+#[cfg(test)]
+use completions::{build_slash_items, build_slash_items_with_plane, detect_slash_trigger};
+use completions::{detect_at_trigger, slash_scroll_child_index, SlashItem, SlashItemSection};
 use editor_surface::{ComposerTextElement, ComposerUndoEntry, ShapedParagraph};
-pub(super) use markdown::*;
+#[cfg(test)]
+use markdown::LARGE_PASTE_MAX_BYTES;
+use markdown::{build_composer_line_runs, cursor_fence_state};
 use model_picker::ModelFlyoutTarget;
 
 #[cfg(test)]

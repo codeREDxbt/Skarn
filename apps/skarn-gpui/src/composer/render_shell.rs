@@ -44,7 +44,6 @@ impl Render for ComposerView {
         // Drive critically damped SNAPPY popover spring strictly while unsettled (0 idle draws at rest).
         let popover_anim_active = if reduce_motion || self.active_popover.is_none() {
             self.popover_spring.snap_to(1.0);
-            self.popover_motion_clock.reset();
             false
         } else {
             let dt = self.popover_motion_clock.tick(cx.background_executor());
@@ -149,7 +148,7 @@ impl Render for ComposerView {
                     .rounded(px(RADIUS_MD))
                     .bg(t.elevated)
                     .border_1()
-                    .border_color(if self.is_drag_over || is_focused {
+                    .border_color(if is_focused {
                         t.pyrite
                     } else {
                         t.grid_major
@@ -158,7 +157,6 @@ impl Render for ComposerView {
                         style.border_color(t.pyrite)
                     })
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        this.is_drag_over = false;
                         this.attach_paths(paths.0.to_vec(), cx);
                     }))
                     .p(px(card_pad))

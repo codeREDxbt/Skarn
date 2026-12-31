@@ -35,7 +35,7 @@ impl ComposerView {
         self.submit_current_prompt(window, cx);
     }
 
-    pub fn add_pending_image(
+    pub(super) fn add_pending_image(
         &mut self,
         attachment: PendingImageAttachment,
         cx: &mut Context<Self>,
@@ -59,7 +59,7 @@ impl ComposerView {
         cx.notify();
     }
 
-    pub fn remove_pending_image(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn remove_pending_image(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(pos) = self.pending_images.iter().position(|img| img.id == id) {
             let removed = self.pending_images.remove(pos);
             self.bridge.read(cx).remove_pending_image(&removed.id);
@@ -67,7 +67,7 @@ impl ComposerView {
         }
     }
 
-    pub fn remove_pending_file(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn remove_pending_file(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(pos) = self.pending_files.iter().position(|f| f.id == id) {
             self.pending_files.remove(pos);
             cx.notify();

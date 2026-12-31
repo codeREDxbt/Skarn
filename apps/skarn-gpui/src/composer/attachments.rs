@@ -4,7 +4,7 @@ impl ComposerView {
     /// Partition and attach dropped/pasted/picked paths:
     /// raster images keep the multimodal pipeline; other regular files attach as lightweight
     /// `AttachmentKindDto::File` references (metadata-only, deduplicated, capped).
-    pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> usize {
+    pub(crate) fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> usize {
         let workspace_root = self.bridge.read(cx).workspace_root().map(PathBuf::from);
         let mut image_paths = Vec::new();
         let mut file_paths = Vec::new();
