@@ -1,12 +1,12 @@
 # Skarn Studio — Tactile Workstation & Pure-Rust GPUI Architecture Specification
 
-> **Status:** Living Architecture Specification aligned to `main` (`1b72b00`) — Pure-Rust GPUI (`apps/skarn-gpui` + 10 core crates under `crates/`)
+> **Status:** Living Architecture Specification aligned to `v0.2.0` (`4bbbc05`) — Pure-Rust GPUI (`apps/skarn-gpui` + 10 core crates under `crates/`)
 > **Scope:** Standalone Agents Window, Dual-Window Code Editor, Multi-Tab Right Inspector, Settings Workstation, Virtualized Transcript & Rich Composer, Decision/Workflow/Terminal Docks, and Craft Constitution v2 (GPUI Native)
 > **Governing Contracts:** [.agents/skills/skarn-craft-constitution/SKILL.md](../.agents/skills/skarn-craft-constitution/SKILL.md), [.agents/skills/skarn-decision-invariants/SKILL.md](../.agents/skills/skarn-decision-invariants/SKILL.md), [.agents/skills/skarn-supply-chain-gate/SKILL.md](../.agents/skills/skarn-supply-chain-gate/SKILL.md), [SKARN_FRONTEND_EVAL_SPEC.md](SKARN_FRONTEND_EVAL_SPEC.md), [SKARN_STAGE3_PLAN.md](SKARN_STAGE3_PLAN.md), [SKARN_STAGE4_PLAN.md](SKARN_STAGE4_PLAN.md)
 
 ---
 
-## Executive Baseline & Runtime Architecture (`main` / `1b72b00`)
+## Executive Baseline & Runtime Architecture (`v0.2.0` / `4bbbc05`)
 
 ### Pure-Rust, Single-Process Desktop Shell
 - **Sole Desktop UI:** `apps/skarn-gpui` is Skarn's only desktop shell. All retired web-shell and legacy immediate-mode UI targets have been removed from the workspace.
@@ -16,26 +16,26 @@
   - In-process runtime integration runs directly through a single shared `Entity<RuntimeBridge>` (`apps/skarn-gpui/src/runtime_bridge.rs`) wrapping `Arc<SkarnRuntime>`.
 - **Footprint & Packaging:**
   - **~80 MB idle RAM** in a single OS process (no Chromium bootstrapper, zero idle browser helper processes).
-  - **~10.96 MB Inno Setup Windows installer** (`installer/skarn.iss`, `Skarn-Setup-0.1.1.exe`, packaging `skarn-gpui.exe` as `Skarn.exe` with embedded Windows `VERSIONINFO` metadata sourced from `CARGO_PKG_VERSION`). *(Note: `README.md` currently quotes `~10.8 MB` for the v0.1.1 installer artifact; update alongside the next release build measurement if needed.)*
+  - **11.09 MiB Windows installer (`v0.1.3` measured baseline)** via Inno Setup (`installer/skarn.iss`, packaging `skarn-gpui.exe` as `Skarn.exe` with embedded Windows `VERSIONINFO` metadata sourced from `CARGO_PKG_VERSION`), plus Linux `x86_64` `.tar.gz` and `.deb` packages.
 - **Lazy On-Demand Live Browser Only:** `wry = "0.58"` is linked strictly as a Windows-only dependency for `apps/skarn-gpui/src/live_browser.rs`. Startup (`Agents`, `Editor`, or `Both`) spawns **zero** browser helper processes. A child `wry::WebView` is attached only when the user explicitly opens Live Browser and is dropped immediately on close.
 - **Embedded Brand, Fonts & Icons:**
   - Bundled SIL OFL fonts (`Schibsted Grotesk` + `CommitMono`, 12 `.ttf` files in `apps/skarn-gpui/assets/fonts/`) registered via `theme::register_studio_fonts(cx)`.
   - Split Hexagonal Mineral Monolith brand mark (`StudioIcon::Emblem`) backed by master SVGs in `assets/brand/` (`skarn-mark.svg`, `skarn-mark-16.svg`, `skarn-wordmark-dark.svg`, `skarn-wordmark-light.svg`).
-  - **51 monochrome SVGs** embedded and served zero-IO through `StudioAssetSource` in `apps/skarn-gpui/src/ui/icons.rs`.
+  - **58 monochrome SVGs** embedded and served zero-IO through `StudioAssetSource` in `apps/skarn-gpui/src/ui/icons.rs`, plus **24 bundled 64×64 PNG brand icons** (`@lobehub/icons-static-png` v2.13.0 + `skarn.png`, light/dark polarity pairs) in `apps/skarn-gpui/assets/brands/`.
 
 ### Module Inventory (`apps/skarn-gpui/src/`)
 
 | Layer | Modules | Responsibility |
 |---|---|---|
-| **Foundation & Tokens** | `theme.rs`, `ui/mod.rs`, `ui/primitives.rs`, `ui/icons.rs`, `ui/context_menu.rs` | Typed 3-theme mineral palettes, embedded fonts, `tabular_nums()`, radii/chrome constants, reusable primitives (`StudioButton`, `StudioCallout`, `StudioToggleRow`, `StudioEmptyState`, `StudioModal`, `StudioPopover`, `StudioTextInput`, `MonolithIndicator`), 51-SVG icon pipeline, viewport-clamped context menus |
-| **Window Shells & Bridge** | `main.rs`, `editor_window.rs`, `runtime_bridge.rs`, `toasts.rs`, `updates.rs`, `sound.rs`, `image_attachments.rs` | `AgentsWindow` & `EditorWindow` sharing one `Entity<RuntimeBridge>` (`Arc<SkarnRuntime>`), toast queue, native SHA-256-verified GitHub Releases updater, audio cues, image normalization & cached `RenderImage` pipeline |
-| **Navigation & Chrome** | `titlebar.rs`, `sidebar.rs`, `command_palette.rs`, `settings_modal.rs`, `image_preview_window.rs` | Frameless `40px` 3-zone Windows titlebar, `260px` collapsible left rail (`Sessions` \| `Automations`), unified `Ctrl+K` Command Palette, tabbed `Ctrl+,` Settings Workstation modal (`Providers` \| `Appearance` \| `Updates`), frameless pop-out screenshot preview window |
-| **Agent Surface** | `transcript.rs`, `markdown.rs`, `composer.rs`, `question_card.rs` | Per-block virtualized `ListState` transcript with `FollowMode::Tail`, `50 ms` coalesced streaming, native multi-block selection, `MarkdownBlockCache`, 3-state live thinking header, scrollable GFM tables, rich Markdown composer with Workspace HUD & Active Task Peek, dedicated `QuestionCard` |
+| **Foundation & Tokens** | `theme.rs`, `ui/mod.rs`, `ui/primitives.rs`, `ui/icons.rs`, `ui/brand_icon.rs`, `ui/launch_emblem.rs`, `ui/motion.rs`, `ui/context_menu.rs` | Typed 3-theme mineral palettes, embedded fonts, `tabular_nums()`, radii/chrome constants, reusable primitives (`StudioButton`, `StudioCallout`, `StudioToggleRow`, `StudioEmptyState`, `StudioModal`, `StudioPopover`, `StudioTextInput`, `MonolithIndicator`), 58-SVG icon pipeline, 24 bundled brand PNGs, pure-GPUI `AgentLaunchEmblem`, critically damped spring motion engine, viewport-clamped context menus |
+| **Window Shells & Bridge** | `main.rs`, `editor_window.rs`, `runtime_bridge.rs`, `toasts.rs`, `updates.rs`, `sound.rs`, `image_attachments.rs`, `perf.rs` | `Skarn — Agents` & `Skarn — Editor` sharing one `Entity<RuntimeBridge>` (`Arc<SkarnRuntime>`), toast queue, Minisign Ed25519 verified GitHub Releases updater (`UPDATES_ENABLED = true`), audio cues, image normalization & cached `RenderImage` pipeline, opt-in frame timing HUD |
+| **Navigation & Chrome** | `titlebar.rs`, `sidebar.rs`, `command_palette.rs`, `settings_modal.rs`, `image_preview_window.rs` | Frameless `40px` 3-zone titlebar, `260px` collapsible left rail (`Sessions` \| `Automations`), unified `Ctrl+K` Command Palette, tabbed `Ctrl+,` Settings Workstation modal (`Providers` \| `Workspace` \| `Appearance` \| `Updates`), frameless pop-out screenshot preview window |
+| **Agent Surface** | `transcript.rs`, `markdown.rs`, `stream_pacer.rs`, `composer.rs`, `question_card.rs` | Per-block virtualized `ListState` transcript with `FollowMode::Tail`, `50 ms` coalesced streaming + word-boundary liquid ink pacing, native multi-block selection, `MarkdownBlockCache`, 2-state live thinking, sent prompt `Edit` + follow-up queue, scrollable GFM tables, branded two-panel plane & model switcher, rich Markdown composer with Workspace HUD / `5h` & `7d` Quota HUD & Active Task Peek, native ACP `/` slash-command discovery, dedicated `QuestionCard` |
 | **Inspector & Preview** | `inspector_pane.rs`, `file_preview_pane.rs`, `diff_view.rs`, `live_browser.rs` | Docked resizable/expandable Right Inspector (`Agents` \| `Tasks` \| `Changes` \| `Files`) with auto-opening animated `Tasks` tab, readable `Preview \| Diff` file preview pane with live refresh, virtualized unified diff viewer, lazy on-demand `wry::WebView` preview |
 | **Workbench & Docks** | `explorer_pane.rs`, `git_pane.rs`, `code_editor.rs`, `terminal_pane.rs`, `workflows_pane.rs`, `decisions_pane.rs` | Virtualized file tree & `Ctrl+P` Quick Open, `skarn-git` status/stage/discard/commit pane, `skarn_core::Buffer` (`ropey`) multi-tab native code editor with inline LSP diagnostics, `vt100` 0.18 GPU terminal with mineral ANSI palettes, workflows/automations pane, decisions & guardrails audit trail |
 
 ### Verification Baseline (`apps/skarn-gpui`)
-- **Test Suite (118 tests total):** `cargo test -p skarn-gpui --locked --target-dir target -j 2` — comprising **53 `#[gpui::test]`** headless window/layout suites, **63 `#[test]`** unit suites, and **2 `#[tokio::test]`** async suites.
+- **Test Suite (`apps/skarn-gpui`):** Run `cargo test -p skarn-gpui --bin skarn-gpui --locked --target-dir target` (headless `#[gpui::test]`, unit, and async suites; `v0.1.1` baseline was 118 tests prior to `v0.2.0` plane, HUD, switcher, and polish additions).
 - **Repository Gates:** `cargo deny check`, `cargo fmt --all -- --check`, `cargo clippy -j 2` with `-D warnings`, `cargo test -j 2`, `node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs`, `node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict`, and `scripts/check-release-metadata.ps1 -RequireChangelog`.
 - **Design Source Status:** `design/Skarn-Studio-v3.figcraft` exists as a binary archive; the authoritative, machine-verified token contract lives directly in `apps/skarn-gpui/src/theme.rs` and `assets/brand/`.
 
@@ -47,15 +47,15 @@
    - **Editor Left Sidebar (`editor_window.rs`):** `Files` (`explorer_pane.rs`) \| `Changes` (`git_pane.rs`).
    - **Right Inspector (`inspector_pane.rs`):** `Agents` \| `Tasks` \| `Changes` \| `Files` (+ `FilePreviewPaneView` `Preview | Diff`).
    - **Bottom Process Dock (`main.rs` / `runtime_bridge.rs`):** `BottomDockTab::{Terminal, Decisions, Workflows}` (`240px` default, clamped `140..540px`).
-   - **Settings (`settings_modal.rs`):** Dedicated modal workstation (`Ctrl+,`), never a narrow sidebar route (`SettingsTab::{Providers, Appearance, Updates}`).
+   - **Settings (`settings_modal.rs`):** Dedicated modal workstation (`Ctrl+,`), never a narrow sidebar route (`SettingsTab::{Providers, Workspace, Appearance, Updates}`).
 4. **Live or Absent Honesty:** Every displayed badge, count, latency, context %, diff stat (`+A -D`), git status, workflow state, or update notice derives strictly from live `RuntimeBridge` DTOs or is omitted. Zero fake metrics or decorative unclickable controls.
 5. **Stage 3 & Stage 4 Trust Affordances Intact:**
-   - Canonical permission modes (`Read-Only`, `Ask`, `Accept Edits`, `Turbo`, plus `Shift+Tab` cycling between plan/read-only and build modes in `composer.rs`).
+   - Canonical decision/permission modes (`Review`, `Auto`, `Autopilot`, plus internal `Read-only (Plan)` via `Shift+Tab` in `composer.rs`).
    - Scoped approvals rendered visibly outside collapsed drawers with risk tier, `local_only` policy-blocked state, and persistent grant ceiling awareness.
    - Dedicated `QuestionCard` (`question_card.rs`) for `ask_user_question` — never binary Approve/Deny chrome.
    - `local_only` global + workspace privacy lock enforced at the orchestrator boundary and mirrored in `settings_modal.rs`, `decisions_pane.rs`, and `updates.rs`.
    - BYOK-only credentials via Windows Credential Manager (`skarn-settings::keyring`) — zero preselection bias, zero "Recommended" badges.
-   - `updates.rs` derives its endpoint solely from `CARGO_PKG_REPOSITORY`, verifies SHA-256 checksums, blocks outbound checks when `local_only == true`, and keeps automatic update checks disabled (`UPDATES_ENABLED = false`) pending Authenticode signing configuration.
+   - `updates.rs` derives its endpoint solely from `CARGO_PKG_REPOSITORY`, enforces fail-closed **Minisign (Ed25519)** signature verification over `SHA256SUMS.txt.minisig` (`tag:`/`repo:` trusted-comment match, `allow_legacy = false`) plus streaming SHA-256 verification, blocks outbound checks when `local_only == true`, and enables automatic updates (`UPDATES_ENABLED = true`; Windows Authenticode remains log-only with `REQUIRE_AUTHENTICODE = false` pending SignPath Foundation approval).
 
 ---
 
@@ -68,7 +68,7 @@ Skarn's aesthetic is **Precision Hardware Machined Instrument**: matte mineral s
   - `skarn-mark.svg` (64×64 color mark with `#12110F` cleavage core, honed basalt/alabaster halves, and tapered `#C9A24B` warm pyrite S-vein at 30° cleavage angles)
   - `skarn-mark-16.svg` (16×16 optical mark)
   - `skarn-wordmark-dark.svg` / `skarn-wordmark-light.svg`
-- **In-App Monochrome Emblem & Icon Set:** `StudioIcon::Emblem` plus 50 chrome glyphs (**51 monochrome SVGs total**) live in `apps/skarn-gpui/src/ui/icons.rs`.
+- **In-App Monochrome Emblem & Icon Set:** `StudioIcon::Emblem` plus 57 chrome glyphs (**58 monochrome SVGs total**) live in `apps/skarn-gpui/src/ui/icons.rs`.
 - **Theme-Calibrated Runtime Pyrite Tokens:** While the master brand SVG uses `#C9A24B`, runtime UI surfaces read `StudioTheme::pyrite`, tuned per theme for WCAG AA+ contrast: `#d99b52` (`BasaltDark`), `#8f5b14` (`AlabasterDaylight`), and `#d4a359` (`CordieriteGalaxy`).
 
 ### A.2 Five-Step Surface Ladder & Verified Contrast (`StudioTheme`)
@@ -227,7 +227,7 @@ Active desktop craft is governed strictly by pure-Rust GPUI compile-time, unit, 
 |---|---|
 | **`theme.rs`** | `BasaltDark`, `AlabasterDaylight`, `CordieriteGalaxy`; embedded `Schibsted Grotesk` + `CommitMono` (12 `.ttf` files); `tabular_nums()`; radii/chrome constants; WCAG contrast & luminance unit tests. |
 | **`ui/primitives.rs`** | `StudioButton` (`icon_only` + `ButtonVariant`), `StudioCallout` (`CalloutTone`), `StudioToggleRow` (accessible settings toggle card row), `StudioEmptyState`, `StudioModal` (`studio-modal-surface`, `t.scrim` backdrop, `.occlude()` + scroll stop), `StudioPopover` (anchored, viewport-clamped, `.occlude()` + scroll stop), `StudioTextInput` (masked, monospace, compact, horizontal caret scrolling), and pure-GPUI vector `MonolithIndicator` (`PathBuilder` + `AnimationExt::with_animation` Cleavage Shear: `0.8px` @ `16px`, `1.5px` @ `24–28px`, `App::reduce_motion` safe, Alabaster `1px` right hairline & `>= 5.8:1` pyrite seam base contrast). |
-| **`ui/icons.rs`** | **51 embedded monochrome SVGs** (`StudioIcon::Emblem` + 50 chrome icons, `16×16` optical grid, `1.5px` stroke, round caps/joins) served zero-IO via `StudioAssetSource`. |
+| **`ui/icons.rs`** | **58 embedded monochrome SVGs** (`StudioIcon::Emblem` + 57 chrome icons, `16×16` optical grid, `1.5px` stroke, round caps/joins) served zero-IO via `StudioAssetSource`. |
 | **`ui/context_menu.rs`** | `StudioContextMenu` rendered via `deferred(anchored())`, viewport clamping, `Up`/`Down`/`Enter`/`Esc` keyboard navigation, separators, headers, danger/disabled tones, `CommitMono` shortcut hints, scroll isolation. |
 
 ---
@@ -239,7 +239,7 @@ Active desktop craft is governed strictly by pure-Rust GPUI compile-time, unit, 
 | **`titlebar.rs`** | Frameless `40px` 3-zone Windows titlebar: Left (`StudioIcon::Emblem` + sidebar toggle `Ctrl+B`), Center (borderless single-line active session title + drag region), Right (`TranscriptViewMode` switcher `Ctrl+O`, Settings gear `Ctrl+,`, Min/Max/Close caption controls). First prompt submission replaces placeholder titles live. |
 | **`sidebar.rs`** | Collapsible `260px` `AgentsWindow` left rail with `Sessions` \| `Automations` segmented switcher, `+ New Session` (`Ctrl+N`), live search filter, workspace switcher (including manual `New Session in Worktree`), project-grouped single-line session rows with mutual-exclusivity status priority, hover/focus `Pin` / inline `Rename` / `Delete`, and `StudioContextMenu`. |
 | **`command_palette.rs`** | Unified `Ctrl+K` Command Palette shared across `AgentsWindow` & `EditorWindow` via `StudioModal` + `StudioTextInput`; fuzzy search spans sessions, recent workspaces, files, themes, view modes, panels, workflows, and Live Browser toggle. |
-| **`settings_modal.rs`** | Dedicated `Ctrl+,` / `Esc` modal workstation (`SettingsTab::{Providers, Appearance, Updates}`) using `StudioModal` and `StudioToggleRow` (including `appearance.auto_open_tasks_card`, `local_only`, sound cues, rich composer, and startup update toggle). Backed by `skarn-settings` + Windows Credential Manager (`keyring`). BYOK-only, reactive mineral theme switching, `StartupSurface` (`Agents` \| `Editor` \| `Both`), and explicit `local_only` blocking copy. Zero overflow across `640×460`, `900×620`, and `1280×800`. |
+| **`settings_modal.rs`** | Dedicated `Ctrl+,` / `Esc` modal workstation (`SettingsTab::{Providers, Workspace, Appearance, Updates}`) using `StudioModal` and `StudioToggleRow` (including Coding Planes cards/install/uninstall/OAuth, `Startup mode` `Agent only`/`Editor only`/`Both`, `Check CLI Updates`, `appearance.auto_open_tasks_card`, `local_only`, sound cues, rich composer, and startup update toggle). Backed by `skarn-settings` + OS keyring (`skarn-ide`). BYOK-only, reactive mineral theme switching, and explicit `local_only` blocking copy. |
 | **`image_preview_window.rs`** | Independent frameless pop-out preview window (`36px` titlebar, `width × height` in `CommitMono` `tnum`, `Fit` / `100%`, `Copy Image`, `Pin on Top`, wheel zoom, drag pan, `Esc` close). Tracked independently in `WindowRegistry::preview_windows`. |
 
 ---
@@ -266,7 +266,7 @@ Active desktop craft is governed strictly by pure-Rust GPUI compile-time, unit, 
   - Workspace & branch pill (`<Workspace> · <branch> ▾`) opening viewport-clamped `composer-workspace-popover` (with quick actions, `New Session in Worktree`, and `composer-ws-changes-row` routing to Inspector `Changes`).
   - Live working-tree `+A -D` diff pill (hidden when scratch or clean).
   - Active Task Peek pill (`composer-task-peek-pill`, compact `● N/M` status readout) opening `composer-tasks-popover` (`composer-tasks-popover-scroll` + `composer-tasks-open-inspector`), automatically collapsing when Inspector `Tasks` opens.
-- **Trust & Mode Controls:** Canonical permission modes (`Read-Only`, `Ask`, `Accept Edits`, `Turbo`) with `Shift+Tab` Plan Mode & `PlanCard` approval flow, provider/model selector, reasoning picker (hidden when `kind == None`), and compact `tabular-nums` context-window indicator + popover.
+- **Trust & Mode Controls:** Zero-emoji decision modes (`Review`, `Auto`, `Autopilot`) plus internal `Read-only (Plan)` via `Shift+Tab` with `PlanCard` approval flow, branded two-panel plane & model switcher (`Plane & Provider` + `Models` with `>10` quick search and inline `Thinking Effort`), and compact `tabular-nums` context-window indicator + popover.
 - **Dedicated `QuestionCard` (`question_card.rs`):** Replaces Approve/Deny chrome for `ask_user_question` with `StudioIcon::Question` header, `Question 1 of N` badge, `1.`–`9.` single/multi-select option rows, inline custom answer `StudioTextInput`, `Submit Answer` / `Skip`, and quiet read-only Q&A receipt.
 
 ---
@@ -295,14 +295,12 @@ Active desktop craft is governed strictly by pure-Rust GPUI compile-time, unit, 
 
 ---
 
-## D. Planned / Roadmap (Not Yet Implemented on `main` `1b72b00`)
+## D. Planned / Roadmap (Post-`v0.2.0` on `4bbbc05`)
 
-The items below are explicitly **Planned / Roadmap** targets rather than unimplemented defects against `v0.1.1`:
+*Note: `ExecutionPlane` / `PlaneRegistry` / `NativeSkarnPlane`, `ExternalCliPlane` (`Claude Agent`), `CodexAppServerPlane` (`Codex`), `AcpPlane` (`Antigravity`, `Gemini CLI`, & custom ACP), opt-in per-session Git worktrees (`crates/skarn-git/src/worktree.rs`), 5h/7d Usage HUD, `AgentLaunchEmblem`, 1-click CLI plane updater, branded two-panel plane/model switcher, and the Minisign Ed25519 verified in-app updater (`UPDATES_ENABLED = true`) shipped in `v0.2.0`.*
 
-| Target | Planned Capability | Current State on `main` (`1b72b00`) |
+| Target | Planned Capability | Current State on `v0.2.0` (`4bbbc05`) |
 |---|---|---|
-| **`v0.2.0` Coding Planes (`ExecutionPlane` / `crates/skarn-acp`)** | Pure-Rust `crates/skarn-acp` transport and `ExecutionPlane` abstraction for external coding agents (e.g., Antigravity, Claude Code). | Not yet in `crates/`; workspace currently contains 10 core crates (`skarn-core` through `skarn-runtime`). |
-| **Automatic Per-Session `git worktree` Isolation** | Automatic isolated `git worktree` lifecycle per concurrent agent session paired with `ExecutionPlane`. | Manual `New Session in Worktree` action (`runtime_bridge::new_session_in_worktree`) is already implemented in `composer.rs`, `sidebar.rs`, and `explorer_pane.rs`. |
-| **V2 Command HUD** | Next iteration of the Composer HUD expanding inline command/workspace orchestration beyond V1 Workspace HUD & Active Task Peek. | V1 Workspace HUD (`<Workspace> · <branch> ▾`, live `+A -D` diff pill, `● N/M` Active Task Peek popover) is shipped. |
-| **Authenticode Code Signing & Auto-Updates** | Sign Windows release binaries/installers and flip `UPDATES_ENABLED = true` in `apps/skarn-gpui/src/updates.rs`. | Early `0.1.x` builds ship unsigned (`NotSigned`) with manual SHA-256 verification and `UPDATES_ENABLED = false`. |
+| **Windows Authenticode Code Signing** | Sign Windows release binaries/installers via SignPath Foundation and flip `REQUIRE_AUTHENTICODE = true` in `apps/skarn-gpui/src/updates.rs`. | Pending SignPath Foundation approval; `UPDATES_ENABLED = true` already enforces fail-closed Minisign (Ed25519) verification across Windows and Linux. |
+| **Verification & Terminal Polish (`v0.2.1`)** | Raw PTY toggle, turn checkpoints UI, and LSP closed-loop verification. | Planned post-`v0.2.0`. |
 | **Automated GPUI Screenshot Capture & RAM Regression Bar** | Scripted multi-theme screenshot capture harness and locked numeric cold-boot MB ceiling in CI/eval runs. | Manual verification + headless `#[gpui::test]` bounds/scroll/layout suite active (see [SKARN_FRONTEND_EVAL_SPEC.md](SKARN_FRONTEND_EVAL_SPEC.md)). |

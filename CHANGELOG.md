@@ -7,7 +7,7 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [0.2.0] - 2026-12-30
 
-Multi-plane coding-agent release covering PRs #27–#51 (`Skarn-Setup-0.2.0.exe`,
+Multi-plane coding-agent release covering PRs #26–#55 (`Skarn-Setup-0.2.0.exe`,
 `skarn-0.2.0-x86_64-linux.tar.gz`, and `skarn_0.2.0_amd64.deb`). Separate
 `Skarn — Agents` and `Skarn — Editor` windows are preserved, and the in-app
 updater is enabled (`UPDATES_ENABLED = true`) with fail-closed Minisign Ed25519
@@ -92,11 +92,18 @@ remains log-only while SignPath Foundation approval is pending).
   Replaced the heavy launch status box with a borderless inline launch status
   row (removing duplicate status text) and enforced strict single-line flex
   truncation across transcript tool-call, subagent, and `Working` header rows.
+- **Dependency Yank Fix (`d8f552d`, #53)**: Bumped yanked transitive
+  `field-offset` to `0.3.8` in `Cargo.lock` and removed the stale
+  `RUSTSEC-2026-0724` ignore entry from `deny.toml`.
 - **Linux Security Advisory Lockfile Refresh (`c8afaf1`, #51)**: Updated
   transitive `zbus` (`5.19.2`, `6.11.0`) and `zvariant` (`5.15.2`) entries in
   `Cargo.lock` to resolve `RUSTSEC-2026-0740` and `RUSTSEC-2026-0741`, and
   made `level2_aligns_to_top_and_setup_in_settings_opens_target_plane`
   deterministic under Linux's strict headless test scheduler.
+- **Root Cleanup & License Update (`aaa118e`, `a107d24`, #39, #41)**: Removed
+  stale root scratch/launcher files (`launch-skarn.bat`, `progress.md`), moved
+  `start.bat` to `scripts/start.bat`, and updated the copyright holder in
+  `LICENSE`.
 
 ### Changed
 

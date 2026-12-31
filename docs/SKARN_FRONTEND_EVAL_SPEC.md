@@ -1,24 +1,24 @@
 # Skarn Frontend Evaluation Spec — Pure-Rust GPUI Loss Function, Selectors & Gates
 
-> **Status:** Living Evaluation Specification aligned to `main` (`1b72b00`) — Pure-Rust GPUI (`apps/skarn-gpui` + 10 core crates under `crates/`)
+> **Status:** Living Evaluation Specification aligned to `v0.2.0` (`4bbbc05`) — Pure-Rust GPUI (`apps/skarn-gpui` + 10 core crates under `crates/`)
 > **Purpose:** Make frontend design, craft, and layout-engineering quality — including any "beat Kimi K3.1 Pro" claim — a measurable, falsifiable test executed directly against Skarn's native GPUI desktop shell.
 > **Governing Contracts:** [SKARN_REDESIGN_SPEC.md](SKARN_REDESIGN_SPEC.md), [.agents/skills/skarn-craft-constitution/SKILL.md](../.agents/skills/skarn-craft-constitution/SKILL.md), [.agents/skills/skarn-decision-invariants/SKILL.md](../.agents/skills/skarn-decision-invariants/SKILL.md), [.agents/skills/skarn-supply-chain-gate/SKILL.md](../.agents/skills/skarn-supply-chain-gate/SKILL.md)
 
 ---
 
-## 0. Grounding Findings (`main` / `1b72b00`)
+## 0. Grounding Findings (`v0.2.0` / `4bbbc05`)
 
 Measured directly against the workspace — `apps/skarn-gpui` is the sole desktop shell, tested natively with GPUI's headless test harness (zero browser automation frameworks required):
 
 | Asset | Path | State |
 |---|---|---|
-| **Sole Desktop UI** | `apps/skarn-gpui/` | Pure-Rust GPUI (`gpui = "0.3.0"`, `gpui_platform = "0.3.0"`), ~80 MB idle RAM, ~10.96 MB Inno Setup Windows installer (`Skarn-Setup-0.1.1.exe`). |
+| **Sole Desktop UI** | `apps/skarn-gpui/` | Pure-Rust GPUI (`gpui = "0.3.0"`, `gpui_platform = "0.3.0"`), ~80 MB idle RAM, 11.09 MiB Inno Setup Windows installer (`v0.1.3` measured baseline) + Linux `x86_64` `.tar.gz`/`.deb`. |
 | **10 Core Library Crates** | `crates/` | `skarn-core`, `skarn-fs`, `skarn-lsp`, `skarn-git`, `skarn-ai`, `skarn-settings`, `skarn-protocol`, `skarn-workflow`, `skarn-decision`, `skarn-runtime` (11 total workspace members with `apps/skarn-gpui`). |
 | **Token & Theme Source** | `apps/skarn-gpui/src/theme.rs` | Authoritative typed palettes (`BasaltDark`, `AlabasterDaylight`, `CordieriteGalaxy`), embedded fonts, radii/chrome constants, `tabular_nums()`, and WCAG 2.1 contrast tests. |
 | **Brand Master SVGs** | `assets/brand/` | `skarn-mark.svg` (`#C9A24B` pyrite S-vein), `skarn-mark-16.svg`, `skarn-wordmark-dark.svg`, `skarn-wordmark-light.svg`. |
 | **Embedded Fonts** | `apps/skarn-gpui/assets/fonts/` | 12 bundled SIL OFL `.ttf` files: `Schibsted Grotesk` (UI) and `CommitMono` (mono/`tnum`). |
-| **Reusable UI Layer** | `apps/skarn-gpui/src/ui/` | `primitives.rs` (`StudioModal`, `StudioPopover`, `StudioToggleRow`, `StudioCallout`, `MonolithIndicator`, `StudioButton`, `StudioTextInput`, `StudioEmptyState`), `icons.rs` (**51 monochrome SVGs**), `context_menu.rs`. |
-| **Headless Test Suite** | `apps/skarn-gpui/src/**/*.rs` | **118 passing tests** (`53` `#[gpui::test]`, `63` `#[test]`, `2` `#[tokio::test]`), run via `cargo test -p skarn-gpui --locked --target-dir target -j 2`. |
+| **Reusable UI Layer** | `apps/skarn-gpui/src/ui/` | `primitives.rs` (`StudioModal`, `StudioPopover`, `StudioToggleRow`, `StudioCallout`, `MonolithIndicator`, `StudioButton`, `StudioTextInput`, `StudioEmptyState`), `icons.rs` (**58 monochrome SVGs**), `brand_icon.rs` (**24 bundled 64×64 PNGs**), `launch_emblem.rs` (`AgentLaunchEmblem`), `motion.rs`, `context_menu.rs`. |
+| **Headless Test Suite** | `apps/skarn-gpui/src/**/*.rs` | Headless `#[gpui::test]`, unit, and async suites run via `cargo test -p skarn-gpui --bin skarn-gpui --locked --target-dir target` (`v0.1.1` baseline: 118 tests prior to `v0.2.0` additions). |
 | **Lazy Browser Dep** | `wry = "0.58"` (Windows-only) | Linked exclusively by `live_browser.rs`. Zero browser helper processes spawned on cold boot; attached only on explicit toggle and dropped on close. |
 | **Supply-Chain & Brand Gate** | `.agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs` | Verifies zero P0 supply-chain hits and (with `--strict`) zero legacy brand leaks. |
 | **Design Archive** | `design/Skarn-Studio-v3.figcraft` | Binary archive. `theme.rs`, `assets/brand/`, and [SKARN_REDESIGN_SPEC.md](SKARN_REDESIGN_SPEC.md) are the authoritative compiled contract. |
@@ -35,7 +35,7 @@ All evaluation gates derive directly from the compiled GPUI architecture:
 - **Architectural `1px` Hairlines:** Single-sided seams using `grid_major`, `grid_minor`, and `grid_intersect`. Zero neon glows, zero glass blur, zero drop-shadow clutter on virtualized scroll rows.
 - **Typography & Tabular Numerals:** Embedded `Schibsted Grotesk` (UI) + `CommitMono` (code, gutters, paths, badges, metrics) with `theme::tabular_nums()` (`("tnum", 1)`) on every numeric readout.
 - **Concentric Radii & Chrome Constants:** `RADIUS_0 = 0.0`, `RADIUS_1 = 2.0`, `RADIUS_2 = 4.0`, `RADIUS_SM = 6.0`, `RADIUS_MD = 10.0`, `RADIUS_LG = 14.0`, `RADIUS_PILL = 999.0`; `TITLEBAR_HEIGHT_PX = 40.0`, `SIDEBAR_WIDTH_PX = 260.0`, `EDITOR_SIDEBAR_WIDTH_PX = 240.0`, `EDITOR_AGENT_DOCK_WIDTH_PX = 380.0`, `SIDEBAR_ACCENT_PX = 2.0`; Inspector `300px` min / `380px` default / `360px` composer floor.
-- **Single-Source Primitives & Icons:** Controls compose `ui/primitives.rs`, `ui/icons.rs` (**51 monochrome SVGs**), and `ui/context_menu.rs`. Pure-GPUI vector `MonolithIndicator` (`PathBuilder` + `AnimationExt::with_animation`, `App::reduce_motion` safe).
+- **Single-Source Primitives & Icons:** Controls compose `ui/primitives.rs`, `ui/icons.rs` (**58 monochrome SVGs**), `ui/brand_icon.rs` (**24 brand PNGs**), and `ui/context_menu.rs`. Pure-GPUI vector `MonolithIndicator` and `AgentLaunchEmblem` (`App::reduce_motion` safe, `0 idle` GPU draws).
 - **Scroll Isolation:** Overlays (`StudioModal`, `StudioPopover`, `StudioContextMenu`, HUD/task/picker popovers) and docked side panes apply `.occlude()` + `.on_scroll(|_, _, cx| cx.stop_propagation())`.
 - **Single-Process Idle Honesty:** Cold boot spawns 1 OS process with zero browser helper processes (`live_browser.rs` lazy-load invariant).
 - **Live-or-Absent Honesty:** Every metric, count, diff stat, status, and trust badge derives strictly from live `RuntimeBridge` DTOs or is omitted.
@@ -50,7 +50,7 @@ All evaluation gates derive directly from the compiled GPUI architecture:
   cargo test -p skarn-gpui --locked --target-dir target -j 2
   ```
 - **Viewport Matrix:** Bounds and overflow sweeps cover compact, standard, and wide windows plus narrow-pane checks:
-  - **Settings Modal Multi-Viewport Sweep:** `640×460` (compact), `900×620` (standard), `1280×800` (wide) across all tabs (`Providers | Appearance | Updates`).
+  - **Settings Modal Multi-Viewport Sweep:** `640×460` (compact), `900×620` (standard), `1280×800` (wide) across all tabs (`Providers | Workspace | Appearance | Updates`).
   - **Narrow Pane & Composer Checks:** `360px` width (`360×220` compact composer footer, `360×420` 200-char token / 30-line paste & GFM table floor, `360×420` explorer context menu).
   - **Scroll & Inspector Resize Window:** `1280×760` (`open_scroll_test_window`).
   - **Transcript & Question Card Windows:** `900×640` (`transcript.rs`), `640×360` / `640×260` (`question_card.rs`).
@@ -86,10 +86,10 @@ Each task targets real files inside `apps/skarn-gpui/src/` and is issued identic
 
 | # | Task | Target GPUI Files | Why Representative |
 |---|---|---|---|
-| **T1** | **Settings Workstation (`Providers \| Appearance \| Updates`)** | `settings_modal.rs` | Stresses `StudioModal` + `StudioToggleRow` density across `640×460`, `900×620`, and `1280×800`, BYOK Credential Manager honesty, `local_only` privacy guards, theme switching, and `appearance.auto_open_tasks_card`. |
+| **T1** | **Settings Workstation (`Providers \| Workspace \| Appearance \| Updates`)** | `settings_modal.rs` | Stresses `StudioModal` + `StudioToggleRow` density across `640×460`, `900×620`, and `1280×800`, Coding Planes + BYOK OS keyring honesty, `Startup mode` & `Check CLI Updates`, `local_only` privacy guards, theme switching, and `appearance.auto_open_tasks_card`. |
 | **T2** | **Virtualized Transcript, Thinking Well & Tables** | `transcript.rs`, `markdown.rs`, `file_preview_pane.rs`, `diff_view.rs` | Stresses `ListState` + `FollowMode::Tail`, `50 ms` coalesced streaming, `MarkdownBlockCache`, native multi-block selection, `live-thinking-tail-well` stability across pre-tool narration, clickable file chips, and horizontally scrollable GFM tables at `360px`. |
 | **T3** | **Rich Composer, Workspace HUD & QuestionCard** | `composer.rs`, `question_card.rs` | Stresses `360px` zero-overlap footer geometry, 200-char token / 30-line paste containment, Typora-style live Markdown + auto-fence `Ctrl+Z` revert, `PendingTextSnippet` chips, V1 Workspace HUD & Active Task Peek popovers, `Shift+Tab` Plan Mode, and `QuestionCard`. |
-| **T4** | **Theme Token Foundation, Icons & Monolith Indicator** | `theme.rs`, `ui/primitives.rs`, `ui/icons.rs`, `ui/context_menu.rs` | Stresses 3-theme mineral palettes, `Schibsted Grotesk` / `CommitMono` `tnum`, **51 monochrome SVGs**, pure-GPUI `MonolithIndicator` (`reduce_motion` safe + seam contrast), WCAG 2.1 AA+ parity, and zero stray color literals outside `theme.rs`. |
+| **T4** | **Theme Token Foundation, Icons & Monolith Indicator** | `theme.rs`, `ui/primitives.rs`, `ui/icons.rs`, `ui/brand_icon.rs`, `ui/launch_emblem.rs`, `ui/context_menu.rs` | Stresses 3-theme mineral palettes, `Schibsted Grotesk` / `CommitMono` `tnum`, **58 monochrome SVGs**, **24 brand PNGs**, pure-GPUI `MonolithIndicator` + `AgentLaunchEmblem` (`reduce_motion` safe + seam contrast), WCAG 2.1 AA+ parity, and zero stray color literals outside `theme.rs`. |
 | **T5** | **Resizable Right Inspector, Tasks & Docks** | `inspector_pane.rs`, `decisions_pane.rs`, `workflows_pane.rs`, `terminal_pane.rs` | Stresses `6px` drag-to-resize (`300px` min, `360px` composer floor, double-click `380px` reset), transient Expand/Restore without overwriting saved width, zero transcript rebuilds during resize, auto-opening animated `Tasks` tab, and mineral `vt100` ANSI palettes. |
 | **T6** | **Dual-Window Shell, Navigation & Lazy Live Browser** | `titlebar.rs`, `sidebar.rs`, `explorer_pane.rs`, `git_pane.rs`, `code_editor.rs`, `command_palette.rs`, `image_preview_window.rs`, `live_browser.rs` | Stresses `40px` titlebar non-clipping, `Ctrl+K` / `Ctrl+P`, `ropey` multi-tab code editing, peer window lifecycle, scroll isolation across overlays/panes, and 1-process idle RAM with Live Browser closed. |
 
@@ -123,7 +123,7 @@ Mirroring `.github/workflows/ci.yml` (`repo-gates`, `rust-core-linux`, `rust-gpu
 | **Zero Mid-Word Table Crushing at `360px`** | GFM tables preserve content-aware minimum column widths (`96px` / `140px` / `220px` floors) and scroll horizontally inside narrow panes. | `markdown.rs`: `markdown_table_in_narrow_inspector_preserves_min_column_widths`, `parses_gfm_tables_cleanly` |
 | **`FollowMode::Tail` & Pre-Tool Narration Stability** | Streaming deltas coalesce at `50 ms`, timer ticks skip full list splices, earlier multi-block selection survives tail appends, and `live-thinking-tail-well` stays stably mounted across `CompactTail -> ExpandedSteps -> Collapsed` and pre-tool narration without body-prose flash. | `transcript.rs`: `tall_streaming_preserves_scroll_offset_and_timer_ticks_skip_splice`, `per_block_virtualization_and_tail_only_splice`, `scroll_smoothness_and_anchor_stability_while_streaming`, `live_thinking_header_cycles_compact_expanded_and_collapsed_without_zero_height`, `pre_tool_narration_keeps_compact_tail_well_stable_without_prose_flash`, `live_streaming_tail_delta_preserves_earlier_block_selection` |
 | **Composer `360px` Safety, Smart Paste & HUD** | Zero footer overlap at `360px`, 200-char token / 30-line paste clipped inside envelope, auto-fence with 1-keystroke `Ctrl+Z` revert, HUD popover clamping/dismissal, and non-clipped Active Task Peek rows. | `composer.rs`: `compact_composer_footer_has_zero_overlap_at_360px`, `composer_200_char_token_and_30_line_paste_stay_inside_envelope`, `composer_smart_paste_auto_fences_large_guard_and_undo`, `workspace_hud_popover_clamps_to_viewport_and_dismisses_on_esc_and_outside_click`, `task_peek_pill_opens_mini_popover_and_collapses_when_inspector_tasks_open`, `workspace_hud_changes_row_opens_inspector_changes_and_closes_popover`, `task_popover_does_not_clip_top_row_under_header_or_overflow_horizontally` |
-| **Settings Multi-Viewport Zero Overflow** | All tabs (`Providers \| Appearance \| Updates`) stay inside bounds at `640×460`, `900×620`, and `1280×800`, and `Updates` respects `local_only`. | `settings_modal.rs`: `settings_modal_all_tabs_zero_overflow_compact_and_standard`, `settings_updates_tab_renders_and_respects_local_only_and_prefs` |
+| **Settings Multi-Viewport Zero Overflow** | All tabs (`Providers \| Workspace \| Appearance \| Updates`) stay inside bounds at `640×460`, `900×620`, and `1280×800`, and `Updates` respects `local_only`. | `settings_modal.rs`: `settings_modal_all_tabs_zero_overflow_compact_and_standard`, `settings_updates_tab_renders_and_respects_local_only_and_prefs` |
 | **Lazy Live Browser & Single-Process Honesty** | Zero browser helper processes on startup; `wry::WebView` instantiated only on explicit toggle with loopback guardrail and clean teardown. | `live_browser.rs`: `live_browser_enforces_guardrail_and_lazy_lifecycle_headlessly`, `viewport_presets_enforce_tablet_and_mobile_geometry`; `main.rs`: `g5_lazy_browser_bottom_dock_workflows_decisions_and_toasts_work_headlessly` |
 
 ### 4.3 Hard Pass/Fail Gate Summary (G1–G7)
@@ -147,7 +147,7 @@ An eval arm is **ineligible** on a task if any applicable gate fails:
 | Dim | Weight | What It Measures |
 |---|---|---|
 | **S1 Design Fidelity** | 25% | Adherence to the 3 mineral palettes (`theme.rs`), `#C9A24B` monolith brand identity, `1px` hairlines, concentric radii, `Schibsted Grotesk` + `CommitMono` `tnum`, and calm Workspace HUD / thinking-well grammar. |
-| **S2 Craft & Architecture Hygiene** | 20% | Zero raw color literals outside `theme.rs`, clean reuse of `ui/{primitives,icons,context_menu}.rs` (51 SVGs), zero clippy warnings, zero legacy refs, scroll isolation, 1-process idle discipline. |
+| **S2 Craft & Architecture Hygiene** | 20% | Zero raw color literals outside `theme.rs`, clean reuse of `ui/{primitives,icons,brand_icon,launch_emblem,context_menu}.rs` (58 SVGs + 24 brand PNGs), zero clippy warnings, zero legacy refs, scroll isolation, 1-process idle discipline. |
 | **S3 Accessibility & Ergonomics** | 20% | WCAG contrast margins across all 3 themes (incl. `>= 5.8:1` Alabaster monolith seam), `App::reduce_motion` safety, `360px` / `640×460` / `900×620` / `1280×800` safety, keyboard nav (`Ctrl+K`, `Ctrl+P`, `Ctrl+,`, `Shift+Tab`, `Esc`). |
 | **S4 Functional Correctness** | 20% | All 6 repo gates & 118 GPUI tests green, live `RuntimeBridge` bindings, zero resize transcript rebuilds, `FollowMode::Tail` stability, dual-window & lazy Live Browser lifecycle intact. |
 | **S5 Blind Visual Preference** | 15% | Context-free pairwise judge inspects unlabeled native GPUI screenshots of Arm A vs Arm B across all 3 mineral themes and chooses the stronger design. |
