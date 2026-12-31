@@ -3487,18 +3487,30 @@ mod tests {
             ) >= runtime_bridge::TRANSCRIPT_MIN_WIDTH_PX - 0.5
         );
 
-        // 3. Close back, then open via Ctrl+` (`ToggleInspectorTerminal`) -> Terminal tab.
+        // 3. Close back, then reopen via Ctrl+Shift+I (`ToggleInspector`) onto a non-PTY tab
+        //    so the deterministic `TestScheduler` never spawns a live OS PTY reader thread
+        //    (folderless `ToggleInspectorTerminal` state is asserted without drawing in the
+        //    dual-window test above).
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| b.toggle_inspector(cx));
         });
         settle(&mut vcx);
         assert!(vcx.debug_bounds("agents-right-inspector").is_none());
         vcx.update(|window, cx| {
-            focus.dispatch_action(&ToggleInspectorTerminal, window, cx);
+            focus.dispatch_action(&ToggleInspector, window, cx);
         });
         settle(&mut vcx);
         assert!(bridge.read_with(&vcx, |b, _| {
-            b.inspector_open && b.inspector_tab == runtime_bridge::InspectorTab::Terminal
+            b.inspector_open && b.inspector_tab == runtime_bridge::InspectorTab::Changes
+        }));
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_inspector_tab(runtime_bridge::InspectorTab::Tasks, cx);
+            });
+        });
+        settle(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| {
+            b.inspector_open && b.inspector_tab == runtime_bridge::InspectorTab::Tasks
         }));
         assert_eq!(
             root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
