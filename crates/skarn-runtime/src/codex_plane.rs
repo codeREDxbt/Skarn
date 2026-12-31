@@ -603,6 +603,13 @@ impl ExecutionPlane for CodexAppServerPlane {
     }
 }
 
+fn take_idle_codex_session<T>(sessions: &Mutex<BTreeMap<SessionId, T>>) -> Option<(SessionId, T)> {
+    sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pop_first()
+}
+
 fn spawn_codex_usage_refresh(
     spec: CodexAppServerSpec,
     shared: Arc<CodexShared>,
@@ -667,21 +674,7 @@ fn spawn_codex_usage_refresh(
         *in_flight = true;
     }
 
-    let idle_conn = shared
-        .sessions
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .next()
-        .map(|(sid, _)| sid.clone())
-        .and_then(|sid| {
-            shared
-                .sessions
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&sid)
-                .map(|c| (sid, c))
-        });
+    let idle_conn = take_idle_codex_session(&shared.sessions);
 
     crate::async_rt::spawn(async move {
         let outcome = probe_codex_rate_limits(&spec, &shared, idle_conn, workspace_root).await;
@@ -2390,6 +2383,24 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> CodexEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_refresh_takes_idle_session_without_deadlocking() {
+        let id = SessionId::new("sess-idle").unwrap();
+        let sessions = Mutex::new(BTreeMap::from([(id.clone(), ())]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let entry = take_idle_codex_session(&sessions);
+            tx.send((entry, sessions.into_inner().unwrap())).unwrap();
+        });
+
+        let (entry, remaining) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("idle session removal did not complete");
+        worker.join().unwrap();
+        assert_eq!(entry, Some((id, ())));
+        assert!(remaining.is_empty());
+    }
 
     #[test]
     fn codex_spec_and_notification_parser_handle_lifecycle_events() {
