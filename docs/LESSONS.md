@@ -23,3 +23,11 @@ A spring can approach its target indefinitely. Check both position and velocity 
 ## Linking on 16 GB Windows hosts
 
 Keep one verifier and one heavy link at a time. Use host-local `rust-lld`, retain `debug = "line-tables-only"` in development and omit `--target-dir` so all workers reuse the same artifacts. See the [build rules](../AGENTS.md).
+
+## Installer & Credential Continuity
+
+Keep the [Inno Setup](../installer/skarn.iss) `AppId` GUID `{7A3E9C41-5D2B-4E8F-B6A1-9C0D2E4F6A8B}` for in-place upgrades. Keep settings in `%APPDATA%\skarn` and credentials under `skarn-ide` in Windows Credential Manager. After [verifying the credential migration](../crates/skarn-settings/src/keyring.rs), remove plaintext `.api_key` files from both settings directories.
+
+## Temporary-Lifetime `std::sync::Mutex` Self-Deadlock
+
+Never chain `mutex.lock()...and_then(|k| mutex.lock().remove(&k))`. Rust keeps the first temporary `MutexGuard` alive until the terminating `;`. With a non-empty map, the closure tries to acquire the same lock and permanently blocks the UI thread. [PR #77](https://github.com/codeREDxbt/Skarn/pull/77) fixed Codex usage refresh with `BTreeMap::pop_first()` under one guard.
