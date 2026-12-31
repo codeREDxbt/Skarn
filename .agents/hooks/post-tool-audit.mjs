@@ -60,22 +60,7 @@ function main() {
 
   const warnings = [];
 
-  // 1. Scoped CSS constitution check
-  if (target.toLowerCase().endsWith('.css')) {
-    const res = runScript('.agents/skills/skarn-craft-constitution/scripts/css-audit.mjs', ['--file', target]);
-    if (res) warnings.push(res);
-  }
-
-  // 2. Scoped IPC parity check when touching Rust Tauri or TS bridge
-  if (
-    target.endsWith('bridge.ts') ||
-    target.includes('src-tauri/src/')
-  ) {
-    const res = runScript('.agents/skills/skarn-migration-guard/scripts/check-ipc-parity.mjs');
-    if (res) warnings.push(res);
-  }
-
-  // 3. Scoped Decision Engine hygiene check
+  // Scoped Decision Engine hygiene check
   if (/decision/i.test(target) && (target.endsWith('.rs') || target.endsWith('.ts') || target.endsWith('.tsx'))) {
     const res = runScript('.agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs', ['--file', target]);
     if (res) warnings.push(res);

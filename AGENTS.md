@@ -62,3 +62,4 @@ Wait for the required **CI Gate** to pass before merging or tagging. It evaluate
 
 Read [architecture](docs/ARCHITECTURE.md), [conventions](docs/CONVENTIONS.md) and [lessons](docs/LESSONS.md).
 Apply the local rules for [GPUI](apps/skarn-gpui/AGENTS.md) and [runtime](crates/skarn-runtime/AGENTS.md).
+Use the [bounded verify loop](.agents/skills/skarn-verify-loop/SKILL.md) to plan changes, limit retries, and record recurring fixes.
