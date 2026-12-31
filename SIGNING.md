@@ -1,6 +1,6 @@
 # Signing Skarn releases
 
-This document covers how `.github/workflows/release.yml` signs release checksums
+[Manual download verification](docs/install.md) is available for users. This maintainer guide covers how `.github/workflows/release.yml` signs release checksums
 with **Minisign (Ed25519)** and optionally signs Windows binaries with
 Authenticode (`signtool.exe`). Policy and SignPath Foundation status live in
 [CODE_SIGNING.md](CODE_SIGNING.md).
@@ -111,7 +111,7 @@ Get-AuthenticodeSignature .\Skarn-Setup-<version>.exe | Format-List Status, Sign
 
 ## Why this matters for updates
 
-As of `v0.2.0`, the in-app updater is **enabled** (`UPDATES_ENABLED = true`)
+The in-app updater is **enabled** (`UPDATES_ENABLED = true`)
 and enforces **fail-closed Minisign (Ed25519)** verification over
 `SHA256SUMS.txt.minisig` (plus exact `tag:`/`repo:` trusted-comment matching
 and streaming SHA-256 verification) before any Windows or Linux update is

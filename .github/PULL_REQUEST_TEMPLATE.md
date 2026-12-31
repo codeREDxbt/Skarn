@@ -7,13 +7,13 @@
 <!-- Which area(s) does this touch: apps/skarn-gpui, skarn-runtime, skarn-ai,
      skarn-decision, skarn-git, skarn-lsp, skarn-workflow, assets/brand, installer, CI? -->
 
-## Verification Gates
+## Verification
 
-- [ ] `cargo deny check`
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets --locked --target-dir target -j 2 -- -D warnings`
-- [ ] `cargo test -p skarn-gpui --locked --target-dir target -j 2`
-- [ ] `node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs` & `node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict`
+<!-- See CONTRIBUTING.md. Include commands and results. Skip Cargo for documentation-only changes. -->
+
+- [ ] Checked the diff, affected links and applicable repository checks
+- [ ] For Rust changes, ran targeted tests and linted the affected crates
+- [ ] Reviewed platform-specific behavior where applicable
 
 ## Invariants
 

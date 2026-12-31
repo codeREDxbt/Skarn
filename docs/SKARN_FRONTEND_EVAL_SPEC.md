@@ -1,24 +1,24 @@
 # Skarn Frontend Evaluation Spec — Pure-Rust GPUI Loss Function, Selectors & Gates
 
-> **Status:** Living Evaluation Specification aligned to `v0.2.0` (`4bbbc05`) — Pure-Rust GPUI (`apps/skarn-gpui` + 10 core crates under `crates/`)
-> **Purpose:** Make frontend design, craft, and layout-engineering quality — including any "beat Kimi K3.1 Pro" claim — a measurable, falsifiable test executed directly against Skarn's native GPUI desktop shell.
+> **Release baseline** · [v0.2.1](https://github.com/codeREDxbt/Skarn/tree/v0.2.1) · [Documentation index](README.md)
+> Evaluate layout, interaction and accessibility in the native desktop app. The scoring rubric is for manual comparisons.
 > **Governing Contracts:** [SKARN_REDESIGN_SPEC.md](SKARN_REDESIGN_SPEC.md), [.agents/skills/skarn-craft-constitution/SKILL.md](../.agents/skills/skarn-craft-constitution/SKILL.md), [.agents/skills/skarn-decision-invariants/SKILL.md](../.agents/skills/skarn-decision-invariants/SKILL.md), [.agents/skills/skarn-supply-chain-gate/SKILL.md](../.agents/skills/skarn-supply-chain-gate/SKILL.md)
 
 ---
 
-## 0. Grounding Findings (`v0.2.0` / `4bbbc05`)
+## 0. Grounding Findings
 
 Measured directly against the workspace — `apps/skarn-gpui` is the sole desktop shell, tested natively with GPUI's headless test harness (zero browser automation frameworks required):
 
 | Asset | Path | State |
 |---|---|---|
-| **Sole Desktop UI** | `apps/skarn-gpui/` | Pure-Rust GPUI (`gpui = "0.3.0"`, `gpui_platform = "0.3.0"`), ~80 MB idle RAM, 11.09 MiB Inno Setup Windows installer (`v0.1.3` measured baseline) + Linux `x86_64` `.tar.gz`/`.deb`. |
+| **Desktop UI** | `apps/skarn-gpui/` | Native GPUI on Windows and Linux. |
 | **10 Core Library Crates** | `crates/` | `skarn-core`, `skarn-fs`, `skarn-lsp`, `skarn-git`, `skarn-ai`, `skarn-settings`, `skarn-protocol`, `skarn-workflow`, `skarn-decision`, `skarn-runtime` (11 total workspace members with `apps/skarn-gpui`). |
 | **Token & Theme Source** | `apps/skarn-gpui/src/theme.rs` | Authoritative typed palettes (`BasaltDark`, `AlabasterDaylight`, `CordieriteGalaxy`), embedded fonts, radii/chrome constants, `tabular_nums()`, and WCAG 2.1 contrast tests. |
 | **Brand Master SVGs** | `assets/brand/` | `skarn-mark.svg` (`#C9A24B` pyrite S-vein), `skarn-mark-16.svg`, `skarn-wordmark-dark.svg`, `skarn-wordmark-light.svg`. |
 | **Embedded Fonts** | `apps/skarn-gpui/assets/fonts/` | 12 bundled SIL OFL `.ttf` files: `Schibsted Grotesk` (UI) and `CommitMono` (mono/`tnum`). |
 | **Reusable UI Layer** | `apps/skarn-gpui/src/ui/` | `primitives.rs` (`StudioModal`, `StudioPopover`, `StudioToggleRow`, `StudioCallout`, `MonolithIndicator`, `StudioButton`, `StudioTextInput`, `StudioEmptyState`), `icons.rs` (**58 monochrome SVGs**), `brand_icon.rs` (**24 bundled 64×64 PNGs**), `launch_emblem.rs` (`AgentLaunchEmblem`), `motion.rs`, `context_menu.rs`. |
-| **Headless Test Suite** | `apps/skarn-gpui/src/**/*.rs` | Headless `#[gpui::test]`, unit, and async suites run via `cargo test -p skarn-gpui --bin skarn-gpui --locked --target-dir target` (`v0.1.1` baseline: 118 tests prior to `v0.2.0` additions). |
+| **Headless tests** | `apps/skarn-gpui/src/**/*.rs` | Use the targeted filters below for local checks. |
 | **Lazy Browser Dep** | `wry = "0.58"` (Windows-only) | Linked exclusively by `live_browser.rs`. Zero browser helper processes spawned on cold boot; attached only on explicit toggle and dropped on close. |
 | **Supply-Chain & Brand Gate** | `.agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs` | Verifies zero P0 supply-chain hits and (with `--strict`) zero legacy brand leaks. |
 | **Design Archive** | `design/Skarn-Studio-v3.figcraft` | Binary archive. `theme.rs`, `assets/brand/`, and [SKARN_REDESIGN_SPEC.md](SKARN_REDESIGN_SPEC.md) are the authoritative compiled contract. |
@@ -44,11 +44,18 @@ All evaluation gates derive directly from the compiled GPUI architecture:
 
 ## 2. Native GPUI Evaluation Methodology & Selectors
 
-### Execution Stack
-- **Primary Test Runner:** Native headless `#[gpui::test]` suite in `apps/skarn-gpui` executed via:
-  ```powershell
-  cargo test -p skarn-gpui --locked --target-dir target -j 2
-  ```
+### Release regression checks
+
+Use one relevant filter at a time with `cargo test -p skarn-gpui --bin skarn-gpui <filter> --locked`. See [contributor checks](../CONTRIBUTING.md#local-verification).
+
+| Filter | What to check |
+| --- | --- |
+| `reasoning_effort_picker_and_reconciliation_across_planes` | Changing planes or models reconciles the selected effort. |
+| `overview_swarm_section_projects_acp_workers_and_settles_to_zero_idle` | Overview shows ACP workers and returns to idle. |
+| `folderless_workspace_allows_auto_and_autopilot_permission_modes` | Permission choices remain available before opening a folder. |
+
+On Wayland, check window responsiveness during startup and credential refresh. Record the compositor, display scale and keyring availability with any reproduction.
+
 - **Viewport Matrix:** Bounds and overflow sweeps cover compact, standard, and wide windows plus narrow-pane checks:
   - **Settings Modal Multi-Viewport Sweep:** `640×460` (compact), `900×620` (standard), `1280×800` (wide) across all tabs (`Providers | Workspace | Appearance | Updates`).
   - **Narrow Pane & Composer Checks:** `360px` width (`360×220` compact composer footer, `360×420` 200-char token / 30-line paste & GFM table floor, `360×420` explorer context menu).
@@ -97,16 +104,16 @@ Each task targets real files inside `apps/skarn-gpui/src/` and is issued identic
 
 ## 4. Objective Gates & Enforced Craft Invariants
 
-### 4.1 Six Repository Verification Gates (CI & Local Parity)
+### 4.1 Repository checks in CI
 
-Mirroring `.github/workflows/ci.yml` (`repo-gates`, `rust-core-linux`, `rust-gpui-windows`) using low-RAM `-j 2` concurrency locally:
+See [CI](../.github/workflows/ci.yml) for the full matrix and [Contributing](../CONTRIBUTING.md#local-verification) for local checks.
 
 | # | Gate | Command | Pass Condition |
 |---|---|---|---|
 | **1** | **Dependency Advisories & Licenses** | `cargo deny check` | Exit `0`; zero banned licenses or unsound advisories (e.g., `RUSTSEC-2026-0706` resolved via `git2 0.22`). |
 | **2** | **Formatting** | `cargo fmt --all -- --check` | Exit `0`; zero formatting diffs across all 11 workspace members. |
-| **3** | **Clippy (`-D warnings`)** | `cargo clippy -j 2 --workspace --all-targets --locked -- -D warnings` *(CI splits core on Linux and `skarn-gpui` on Windows)* | Exit `0`; zero compiler or clippy warnings. |
-| **4** | **Test Suite (Core + 118 GPUI Tests)** | `cargo test -j 2 --workspace --locked` *(and `cargo test -p skarn-gpui --locked --target-dir target -j 2` for the 118 GPUI tests)* | Exit `0`; zero failures or regressions across all unit, async, and `#[gpui::test]` suites. |
+| **3** | **Clippy (`-D warnings`)** | `cargo clippy -j 2 --workspace --all-targets --locked -- -D warnings` *(CI checks GPUI on Linux and Windows)* | Exit `0`; zero compiler or clippy warnings. |
+| **4** | **Core and GPUI tests** | [CI test jobs](../.github/workflows/ci.yml) | All applicable unit, async and GPUI suites pass. |
 | **5** | **Decision Hygiene** | `node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs` | Exit `0`; decision/policy invariants intact. |
 | **6** | **Supply-Chain & Legacy-Ref Gate** | `node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict` | Exit `0`; zero P0 supply-chain hits and zero legacy brand leaks. |
 
@@ -138,7 +145,7 @@ An eval arm is **ineligible** on a task if any applicable gate fails:
 | **G4 Contrast & Luminance** | `theme.rs` + `ui/primitives.rs` monolith contrast & font/geometry unit tests | Exit `0`; `AlabasterDaylight` seam `>= 5.8:1` (`>= 4.5:1` test floor across all 3 themes). |
 | **G5 Headless Bounds, Scroll & Resize** | All `#[gpui::test]` suites across `360px`, `640×460`, `900×620`, `1280×760`, `1280×800` | Exit `0`; zero overflow/overlap, zero scroll bleed, zero resize transcript rebuilds, zero table crushing. |
 | **G6 Visual Screenshot Review** | Native Windows captures across all 3 mineral themes at compact & wide sizes | Crisp `1px` hairlines, zero clipped controls, legible `CommitMono` `tnum`, zero glow/blur/neon artifacts. |
-| **G7 Full Test Suite & Idle Process Check** | Gate 4 (`118` `skarn-gpui` tests + core crates) + cold-boot `Get-Process skarn-gpui, msedgewebview2 -ErrorAction SilentlyContinue` | Exit `0`; strictly **1** `skarn-gpui` process, **0** idle browser helper processes (~80 MB baseline). |
+| **G7 Full Test Suite & Idle Process Check** | Gate 4 (`skarn-gpui` tests + core crates) + cold-boot `Get-Process skarn-gpui, msedgewebview2 -ErrorAction SilentlyContinue` | Exit `0`; strictly **1** `skarn-gpui` process, **0** idle browser helper processes. |
 
 ---
 
@@ -149,33 +156,19 @@ An eval arm is **ineligible** on a task if any applicable gate fails:
 | **S1 Design Fidelity** | 25% | Adherence to the 3 mineral palettes (`theme.rs`), `#C9A24B` monolith brand identity, `1px` hairlines, concentric radii, `Schibsted Grotesk` + `CommitMono` `tnum`, and calm Workspace HUD / thinking-well grammar. |
 | **S2 Craft & Architecture Hygiene** | 20% | Zero raw color literals outside `theme.rs`, clean reuse of `ui/{primitives,icons,brand_icon,launch_emblem,context_menu}.rs` (58 SVGs + 24 brand PNGs), zero clippy warnings, zero legacy refs, scroll isolation, 1-process idle discipline. |
 | **S3 Accessibility & Ergonomics** | 20% | WCAG contrast margins across all 3 themes (incl. `>= 5.8:1` Alabaster monolith seam), `App::reduce_motion` safety, `360px` / `640×460` / `900×620` / `1280×800` safety, keyboard nav (`Ctrl+K`, `Ctrl+P`, `Ctrl+,`, `Shift+Tab`, `Esc`). |
-| **S4 Functional Correctness** | 20% | All 6 repo gates & 118 GPUI tests green, live `RuntimeBridge` bindings, zero resize transcript rebuilds, `FollowMode::Tail` stability, dual-window & lazy Live Browser lifecycle intact. |
-| **S5 Blind Visual Preference** | 15% | Context-free pairwise judge inspects unlabeled native GPUI screenshots of Arm A vs Arm B across all 3 mineral themes and chooses the stronger design. |
+| **S4 Functional Correctness** | 20% | All 6 repo gates & GPUI tests green, live `RuntimeBridge` bindings, zero resize transcript rebuilds, `FollowMode::Tail` stability, dual-window & lazy Live Browser lifecycle intact. |
+| **S5 Blind Visual Preference** | 15% | Context-free pairwise judge inspects unlabeled native GPUI screenshots of the candidate and baseline across all 3 mineral themes and chooses the stronger design. |
 
 **Composite Score (per task, 0–100):**
 $$\text{Composite} = 0.25 \cdot S_1 + 0.20 \cdot S_2 + 0.20 \cdot S_3 + 0.20 \cdot S_4 + 0.15 \cdot S_5$$
 
 ---
 
-## 6. Eval Harness Protocol & Victory Bar
+## 6. Compare two builds
 
-1. **Identical Task Brief:** Issue T1–T6 verbatim to both arms with §1 attached.
-2. **Arm A — Skarn + GPUI Design System:** Agent works with `theme.rs`, `ui/` primitives, `SKARN_REDESIGN_SPEC.md`, and `skarn-craft-constitution` discipline.
-3. **Arm B — Kimi K3.1 Pro Baseline:** `moonshotai/kimi-k3.1-pro` receives the same prompt without Skarn design-system injection (optional Arm B′ with §1 attached isolates system lift from base capability).
-4. **Objective Gate Execution:** Run G1–G7 mechanically; record exact exit codes, test counts, contrast ratios, idle process count, and working-set RAM (MB).
-5. **Blind Judging (S5):** Render real native `skarn-gpui` screenshots across all 3 mineral themes and viewport classes, strip arm identifiers, and collect majority verdicts from >= 3 fresh context-free judges.
-6. **Numerical Victory Bar:** Across T1–T6, Skarn **beats** Kimi K3.1 Pro iff **all three** hold:
-   - **Hard-gate sweep:** Skarn passes G1–G7 on **100%** of tasks (6/6).
-   - **Composite margin:** Mean Skarn composite >= Mean Kimi composite **+ 10 points** (100 scale).
-   - **Blind dominance:** Skarn wins **>= 60%** of blind pairwise S5 comparisons (ties = 0.5), with **zero** tasks where Kimi strictly dominates Skarn on hard gates.
+1. Record both commit IDs, operating system, display scale, GPU and window sizes. Use the same sample workspace and session state for both builds.
+2. Repeat T1–T6 and record the G1–G7 results for each build. Include failures and skipped checks alongside the score.
+3. Capture each theme at the same viewport. Remove identifying information and randomize the order before asking at least three reviewers to compare the screenshots.
+4. Report the individual scores and weighted mean. If you skipped visual review, leave S5 and the composite unscored. Record idle memory separately with the measurement method.
 
----
-
-## 7. Open Dependencies & Planned Eval Extensions
-
-| # | Dependency | Impact | Mitigation |
-|---|---|---|---|
-| **D1** | **Kimi K3.1 Pro endpoint/credentials** | Required to execute Arm B baseline runs. | Configure endpoint and key prior to running head-to-head evals. |
-| **D2** | **Automated native screenshot capture** | Needed for repeatable G6 / S5 captures across 3 themes and viewport classes. | Add a Windows desktop window-capture helper using seeded sample session state. |
-| **D3** | **Locked cold-boot RAM ceiling** | Turns the ~80 MB idle observation into a strict automated regression bar for G7. | Capture cold-boot release-build private working set (MB) and fail regressions > 10%. |
-| **D4** | **Judge variance (S5)** | Softest signal in the composite. | Use >= 3 independent context-free judges; keep S5 weight capped at `15%`. |
+The [historical evaluation protocol](https://github.com/codeREDxbt/Skarn/blob/a4e5a16cf06313ff334754451c1d04f0660b1c6b/docs/SKARN_FRONTEND_EVAL_SPEC.md) describes the earlier model comparison.

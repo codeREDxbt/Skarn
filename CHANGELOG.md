@@ -7,9 +7,8 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [0.2.1] - 2026-12-31
 
-Stability, Linux compatibility, multi-plane UX, and Wayland responsiveness patch
-release covering PRs #65–#67 (`Skarn-Setup-0.2.1.exe`,
-`skarn-0.2.1-x86_64-linux.tar.gz`, and `skarn_0.2.1_amd64.deb`).
+This patch improves first-run setup, agent controls and Linux responsiveness.
+[Compare v0.2.0 with v0.2.1](https://github.com/codeREDxbt/Skarn/compare/v0.2.0...v0.2.1) · [Published downloads](https://github.com/codeREDxbt/Skarn/releases/latest)
 
 ### Added
 
