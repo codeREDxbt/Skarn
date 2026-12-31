@@ -4420,8 +4420,9 @@ pub fn render() -> bool { true }
                 .find(|r| r.font.family.as_ref() == FONT_MONO)
                 .expect("inline code must use FONT_MONO");
             assert_eq!(code_run.color, gpui::Hsla::from(t.code_inline_ink));
-            assert_eq!(pills[0].bg, gpui::Hsla::from(t.code_inline_bg));
-            assert_eq!(pills[0].border, gpui::Hsla::from(t.code_inline_border));
+            let (expected_pill_bg, expected_pill_border) = inline_code_pill_colors(t);
+            assert_eq!(pills[0].bg, expected_pill_bg);
+            assert_eq!(pills[0].border, expected_pill_border);
 
             // Sweep every single byte offset (including mid-UTF-8 continuation bytes!)
             // as stale fade boundaries and verify zero panic + exact byte coverage.
@@ -4578,8 +4579,9 @@ pub fn render() -> bool { true }
                 .find(|r| r.font.family.as_ref() == FONT_MONO)
                 .expect("inline code must use FONT_MONO");
             assert_eq!(code_run.color, gpui::Hsla::from(t.code_inline_ink));
-            assert_eq!(pills[0].bg, gpui::Hsla::from(t.code_inline_bg));
-            assert_eq!(pills[0].border, gpui::Hsla::from(t.code_inline_border));
+            let (expected_pill_bg, expected_pill_border) = inline_code_pill_colors(t);
+            assert_eq!(pills[0].bg, expected_pill_bg);
+            assert_eq!(pills[0].border, expected_pill_border);
 
             // Nested list item italic side-note steps down to `prose_muted`.
             let MdBlock::List {
