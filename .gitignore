@@ -44,3 +44,4 @@ promo/
 **/.skarn/workflow-runs/
 **/.selora/workflow-runs/
 crates/selora-workflow/target/
+social/
