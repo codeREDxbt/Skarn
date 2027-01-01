@@ -8,7 +8,6 @@
     "**/examples/**"
   ],
   "overrides": {
-    "apps/skarn-gpui/src/markdown.rs": 3796,
     "apps/skarn-gpui/src/runtime_bridge.rs": 13047,
     "apps/skarn-gpui/src/transcript.rs": 7434,
     "crates/skarn-ai/src/agent/router.rs": 2909,
