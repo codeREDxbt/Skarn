@@ -8,8 +8,6 @@
     "**/examples/**"
   ],
   "overrides": {
-    "apps/skarn-gpui/src/markdown.rs": 3796,
-    "apps/skarn-gpui/src/transcript.rs": 7434,
     "crates/skarn-ai/src/agent/router.rs": 2909,
     "crates/skarn-ai/src/agent/session.rs": 2078,
     "crates/skarn-ai/src/agent/subagent.rs": 1562,
@@ -28,7 +26,6 @@
     "crates/skarn-lsp/src/client.rs": 908,
     "crates/skarn-lsp/src/manager.rs": 906,
     "crates/skarn-protocol/src/lib.rs": 4433,
-    "crates/skarn-runtime/src/sessions.rs": 11542,
     "crates/skarn-settings/src/settings.rs": 1462,
     "crates/skarn-workflow/src/effects.rs": 1079,
     "crates/skarn-workflow/src/facade/mod.rs": 1267,
