@@ -29,7 +29,6 @@
     "crates/skarn-lsp/src/client.rs": 908,
     "crates/skarn-lsp/src/manager.rs": 906,
     "crates/skarn-protocol/src/lib.rs": 4433,
-    "crates/skarn-runtime/src/sessions.rs": 11542,
     "crates/skarn-settings/src/settings.rs": 1462,
     "crates/skarn-workflow/src/effects.rs": 1079,
     "crates/skarn-workflow/src/facade/mod.rs": 1267,
