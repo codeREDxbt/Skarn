@@ -7,30 +7,5 @@
     "**/benches/**",
     "**/examples/**"
   ],
-  "overrides": {
-    "crates/skarn-ai/src/agent/router.rs": 2909,
-    "crates/skarn-ai/src/agent/session.rs": 2078,
-    "crates/skarn-ai/src/agent/subagent.rs": 1562,
-    "crates/skarn-ai/src/agent/tools/bash.rs": 1627,
-    "crates/skarn-ai/src/agent/tools/fs.rs": 1475,
-    "crates/skarn-ai/src/agent/tools/web.rs": 834,
-    "crates/skarn-ai/src/agent/turn.rs": 1900,
-    "crates/skarn-ai/src/client.rs": 2260,
-    "crates/skarn-ai/src/decision_providers.rs": 1166,
-    "crates/skarn-ai/src/reasoning.rs": 970,
-    "crates/skarn-ai/src/types.rs": 836,
-    "crates/skarn-decision/src/laya.rs": 1064,
-    "crates/skarn-decision/src/orchestrator.rs": 954,
-    "crates/skarn-decision/src/validator.rs": 898,
-    "crates/skarn-fs/src/search.rs": 1367,
-    "crates/skarn-lsp/src/client.rs": 908,
-    "crates/skarn-lsp/src/manager.rs": 906,
-    "crates/skarn-protocol/src/lib.rs": 4433,
-    "crates/skarn-settings/src/settings.rs": 1462,
-    "crates/skarn-workflow/src/effects.rs": 1079,
-    "crates/skarn-workflow/src/facade/mod.rs": 1267,
-    "crates/skarn-workflow/src/journal.rs": 1221,
-    "crates/skarn-workflow/src/lib.rs": 806,
-    "crates/skarn-workflow/src/persisted.rs": 947
-  }
+  "overrides": {}
 }
