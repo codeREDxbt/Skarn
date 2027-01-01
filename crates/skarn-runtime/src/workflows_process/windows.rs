@@ -10,18 +10,21 @@ use skarn_workflow::HostError;
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
-    io,
-    os::windows::{ffi::OsStrExt, io::RawHandle},
+    io::{self, Read},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, RawHandle},
+    },
     path::{Path, PathBuf},
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{ERROR_BROKEN_PIPE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Pipes::PeekNamedPipe,
     System::Threading::{
         CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-        EXTENDED_STARTUPINFO_PRESENT, INFINITE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW,
+        EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     },
 };
 
@@ -45,8 +48,8 @@ type AssignFn<'a> = dyn Fn(HANDLE, HANDLE) -> Result<(), HostError> + 'a;
 pub struct WorldProcess {
     job: JobHandle,
     process: ProcessHandle,
-    stdout: Option<File>,
-    stderr: Option<File>,
+    stdout: File,
+    stderr: File,
 }
 
 impl WorldProcess {
@@ -62,14 +65,15 @@ impl WorldProcess {
         spawn_with_assign(program, args, cwd, environment, &JobHandle::assign_raw)
     }
 
-    /// The child's stdout read end, if the spawn created it.
-    pub fn take_stdout(&mut self) -> Option<File> {
-        self.stdout.take()
-    }
-
-    /// The child's stderr read end, if the spawn created it.
-    pub fn take_stderr(&mut self) -> Option<File> {
-        self.stderr.take()
+    pub(crate) fn capture_available(
+        &mut self,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        budget: &mut usize,
+    ) -> Result<bool, HostError> {
+        let out = drain_pipe(&mut self.stdout, stdout, budget)?;
+        let err = drain_pipe(&mut self.stderr, stderr, budget)?;
+        Ok(out || err)
     }
 
     /// Poll for exit without blocking. `Ok(Some(code))` is the child's own
@@ -126,14 +130,7 @@ impl WorldProcess {
     /// The job kill above is authoritative; this only guarantees the direct
     /// handle is reaped even when the job termination call failed.
     pub fn kill_and_reap(&mut self) {
-        // SAFETY: both calls use the live process handle owned by this
-        // value. A process that already exited makes them fail harmlessly,
-        // which is why the results are ignored exactly as the previous
-        // `Child::kill`/`Child::wait` fallback ignored them.
-        unsafe {
-            TerminateProcess(self.process.raw(), JOB_EXIT_CODE);
-            WaitForSingleObject(self.process.raw(), INFINITE);
-        }
+        terminate_and_wait(self.process.raw());
     }
 
     /// The Windows process id of the contained child.
@@ -205,6 +202,49 @@ impl ProcessTree {
 // calls.
 unsafe impl Send for ProcessTree {}
 unsafe impl Sync for ProcessTree {}
+
+/// The read end has one owner. Only read bytes already in the pipe, so an
+/// inherited writer cannot stall teardown. A fixed snapshot lets a continuous
+/// writer reach the next timeout check even after exhausting the shared cap.
+pub(super) fn drain_pipe(
+    pipe: &mut File,
+    captured: &mut Vec<u8>,
+    budget: &mut usize,
+) -> Result<bool, HostError> {
+    let mut available = 0;
+    // SAFETY: the pipe is live, available is writable, and no buffer is requested.
+    if unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            &mut available,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+            return Ok(false);
+        }
+        return Err(HostError::new(format!(
+            "cannot inspect command output: {error}"
+        )));
+    }
+    let mut remaining = available as usize;
+    let mut chunk = [0; 8192];
+    while remaining > 0 {
+        let size = remaining.min(chunk.len());
+        pipe.read_exact(&mut chunk[..size])
+            .map_err(|error| HostError::new(format!("cannot read command output: {error}")))?;
+        let take = size.min(*budget);
+        captured.extend_from_slice(&chunk[..take]);
+        *budget -= take;
+        remaining -= size;
+    }
+    Ok(available != 0)
+}
 
 /// The real spawn path; `assign` exists so a test can force the assignment
 /// step to fail without weakening the production call.
@@ -305,8 +345,8 @@ pub(super) fn spawn_with_assign(
     Ok(WorldProcess {
         job,
         process,
-        stdout: Some(stdout),
-        stderr: Some(stderr),
+        stdout,
+        stderr,
     })
 }
 
@@ -375,7 +415,8 @@ fn terminate_and_wait(process: HANDLE) {
     // are intentionally ignored; the caller reports its own error.
     unsafe {
         TerminateProcess(process, JOB_EXIT_CODE);
-        WaitForSingleObject(process, INFINITE);
+        // The caller audits job membership. Bound this fallback even if termination fails.
+        WaitForSingleObject(process, 2_000);
     }
 }
 

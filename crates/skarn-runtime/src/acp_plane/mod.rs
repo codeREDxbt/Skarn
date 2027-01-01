@@ -289,7 +289,9 @@ impl Drop for AcpPlane {
             .sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        sessions.clear();
+        let drained = std::mem::take(&mut *sessions);
+        drop(sessions);
+        drop(drained);
     }
 }
 

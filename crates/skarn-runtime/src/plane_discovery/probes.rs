@@ -234,6 +234,12 @@ async fn probe_codex_app_server_models(
         child.terminate_tree().await;
         return ModelProbeOutcome::Failed("Codex stdio pipes unavailable".to_owned());
     };
+    // A verbose peer can fill stderr before replying to initialize. Scope the
+    // drain to this probe so every early return also aborts a blocked reader.
+    let mut drains = tokio::task::JoinSet::new();
+    if let Some(mut stderr) = child.take_stderr() {
+        drains.spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+    }
     let mut reader = tokio::io::BufReader::new(stdout);
     let mut buf = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;

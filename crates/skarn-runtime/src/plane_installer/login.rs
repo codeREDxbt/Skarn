@@ -80,11 +80,6 @@ pub fn extract_oauth_url_from_line(line: &str, after_prompt_hint: bool) -> Optio
     None
 }
 
-pub(super) enum LoginStreamEvent {
-    Line { is_stderr: bool, line: String },
-    Closed,
-}
-
 pub(super) struct ActiveLoginSession {
     pub(super) generation: u64,
     pub(super) cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -170,10 +165,9 @@ impl PlaneLoginController {
 
     /// Synchronously cancel all active login flows and kill any unreaped child trees.
     pub fn cancel_all_sync(&self) {
-        let drained: Vec<ActiveLoginSession> = {
+        let drained = {
             let mut map = self.active.lock().unwrap_or_else(|p| p.into_inner());
-            map.values_mut().for_each(|_| {});
-            std::mem::take(&mut *map).into_values().collect()
+            std::mem::take(&mut *map).into_values()
         };
         for mut session in drained {
             if let Some(tx) = session.cancel_tx.take() {

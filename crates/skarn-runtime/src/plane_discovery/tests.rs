@@ -546,6 +546,44 @@ mod cases {
     }
 
     #[test]
+    fn codex_model_probe_drains_stderr_before_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let exe = write_unix_script(
+            dir.path(),
+            "noisy-codex",
+            r#"#!/bin/sh
+IFS= read -r init || exit 2
+head -c 1048576 /dev/zero >&2
+echo '{"id":1,"result":{}}'
+IFS= read -r ready || exit 3
+IFS= read -r list || exit 4
+echo '{"id":2,"result":{"data":[{"model":"test-model"}]}}'
+"#,
+        );
+        #[cfg(windows)]
+        let exe = write_windows_ps_shim(
+            dir.path(),
+            "noisy-codex",
+            r#"
+$null = [Console]::In.ReadLine()
+[Console]::Error.WriteLine('x' * 1048576)
+[Console]::Out.WriteLine('{"id":1,"result":{}}')
+$null = [Console]::In.ReadLine()
+$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{"id":2,"result":{"data":[{"model":"test-model"}]}}')
+"#,
+        );
+        let result = crate::async_rt::block_on(probe_plane_models_detailed(
+            &PlaneId::codex_app_server(),
+            &exe,
+            &[],
+            Duration::from_secs(10),
+        ));
+        assert!(matches!(result, ModelProbeOutcome::Loaded(models) if models.len() == 1));
+    }
+
+    #[test]
     fn probe_antigravity_acp_pipes_stdin_and_parses_authenticated_models() {
         let tmp = tempfile::tempdir().expect("tempdir");
         #[cfg(unix)]

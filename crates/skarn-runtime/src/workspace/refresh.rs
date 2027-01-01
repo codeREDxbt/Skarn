@@ -26,6 +26,7 @@ struct RefreshCandidate {
     version: u64,
     /// The local buffer text at capture time.
     text: String,
+    dirty: bool,
 }
 
 impl Workspace {
@@ -46,6 +47,13 @@ impl Workspace {
     /// that each candidate is still at the version and text it was captured
     /// at, so an edit racing the refresh is never overwritten.
     pub fn refresh_clean_buffers(&self) -> BufferRefreshOutcome {
+        self.refresh_with_reader(Self::read_editor_text)
+    }
+
+    pub(super) fn refresh_with_reader(
+        &self,
+        read: impl Fn(&Path, &str) -> WsResult<String>,
+    ) -> BufferRefreshOutcome {
         let candidates = {
             let buffers = self.buffers_lock();
             buffers
@@ -56,6 +64,7 @@ impl Workspace {
                     abs_path: state.abs_path.clone(),
                     version: state.version,
                     text: state.text.clone(),
+                    dirty: state.text != state.saved_text,
                 })
                 .collect::<Vec<_>>()
         };
@@ -91,7 +100,7 @@ impl Workspace {
                 }
                 Ok(_) => {}
             }
-            match Self::read_editor_text(&candidate.abs_path, &rel) {
+            match read(&candidate.abs_path, &rel) {
                 Ok(text) => reloaded.push((candidate, text)),
                 Err(error) => outcome.skipped.push(SkippedBufferRefresh {
                     path: candidate.path,
@@ -108,12 +117,16 @@ impl Workspace {
                 // The tab was closed while the disk read ran; nothing to update.
                 continue;
             };
-            if state.version != candidate.version || state.text != candidate.text {
+            // Saving changes the baseline without bumping the edit version.
+            let dirty = state.text != state.saved_text;
+            if state.version != candidate.version
+                || state.text != candidate.text
+                || dirty != candidate.dirty
+            {
                 // Edited (or already refreshed) while the disk read ran: leave
                 // the current text and version alone. The next refresh sees it.
                 continue;
             }
-            let dirty = state.text != state.saved_text;
             if dirty {
                 outcome.dirty.push(state.path.clone());
                 if text == state.saved_text {

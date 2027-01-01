@@ -14,7 +14,6 @@ use super::SkarnRuntime;
 
 impl SkarnRuntime {
     /// Core epoch accessor retained for reconnect/event adapter wiring.
-    #[allow(dead_code)]
     pub fn core_instance_id(&self) -> CoreInstanceId {
         self.log.core_instance_id()
     }

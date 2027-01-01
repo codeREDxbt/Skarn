@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::cli_process::{
-    looks_like_auth_error, parse_jsonrpc_frame, read_bounded_line, sanitize_diagnostic_text,
+    looks_like_auth_error, parse_jsonrpc_frame, read_frame, sanitize_diagnostic_text,
     write_json_line, BoundedLine, JsonRpcFrame, CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
 };
 use crate::plane::emit_launch_state;
@@ -187,6 +187,7 @@ pub(super) async fn run_codex_turn(
     let mut pending_rpc_approvals: BTreeMap<ApprovalId, Value> = BTreeMap::new();
     let mut server_turn_id: Option<String> = None;
     let mut cancelled = false;
+    let mut consumed = 0;
     let mut cancel_deadline: Option<tokio::time::Instant> = None;
     let mut keep_conn = true;
     let mut turn_error: Option<ProtocolErrorDto> = None;
@@ -204,7 +205,8 @@ pub(super) async fn run_codex_turn(
             changed = ctx.cancel_rx.changed(), if !cancelled => {
                 if changed.is_ok() && *ctx.cancel_rx.borrow() {
                     cancelled = true;
-                    cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE_WINDOW);
+                    let deadline = tokio::time::Instant::now() + CANCEL_GRACE_WINDOW;
+                    cancel_deadline = Some(deadline);
                     // Cancel all parked server-initiated approval requests immediately.
                     for (approval_id, rpc_id) in std::mem::take(&mut pending_rpc_approvals) {
                         ctx.shared
@@ -218,7 +220,7 @@ pub(super) async fn run_codex_turn(
                             "id": rpc_id,
                             "result": codex_approval_decision_payload(DecisionDto::Stop),
                         });
-                        let _ = write_json_line(&mut conn.stdin, &resp).await;
+                        let _ = crate::cli_process::write_cancel_frame(&mut conn.stdin, &resp, deadline).await;
                     }
                     let interrupt_id = conn.next_id();
                     let interrupt = json!({
@@ -230,7 +232,10 @@ pub(super) async fn run_codex_turn(
                             "turnId": server_turn_id.as_deref().unwrap_or(""),
                         }
                     });
-                    let _ = write_json_line(&mut conn.stdin, &interrupt).await;
+                    if crate::cli_process::write_cancel_frame(&mut conn.stdin, &interrupt, deadline).await.is_err() {
+                        keep_conn = false;
+                        break;
+                    }
                 }
             }
             _ = cancel_sleep, if cancelled => {
@@ -275,7 +280,7 @@ pub(super) async fn run_codex_turn(
                     ctx.session_id.clone(),
                 );
             }
-            line_res = read_bounded_line(&mut conn.stdout, &mut buf, MAX_STDIO_LINE_BYTES) => {
+            line_res = read_frame(&mut conn.stdout, &mut buf, &mut consumed, MAX_STDIO_LINE_BYTES) => {
                 match line_res {
                     Ok(BoundedLine::Eof) => {
                         keep_conn = false;

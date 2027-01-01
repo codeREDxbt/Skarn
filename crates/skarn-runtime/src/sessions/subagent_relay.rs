@@ -8,7 +8,7 @@ use super::*;
 
 pub(super) struct SubagentRelayCtx {
     pub(super) log: Arc<EventLog>,
-    pub(super) engine: Arc<SessionEngine>,
+    pub(super) engine: std::sync::Weak<SessionEngine>,
     pub(super) events_rx: mpsc::Receiver<skarn_ai::SubagentEvent>,
 }
 
@@ -123,13 +123,21 @@ fn flush_subagent_deltas(
 pub(super) async fn subagent_relay(ctx: SubagentRelayCtx) {
     let SubagentRelayCtx {
         log,
-        engine,
+        engine: owner,
         mut events_rx,
     } = ctx;
     let mut delta_buffers = SubagentDeltaBuffers::new();
-    let mut changes = engine.subagents.subscribe_changes();
+    let Some(mut changes) = owner
+        .upgrade()
+        .map(|engine| engine.subagents.subscribe_changes())
+    else {
+        return;
+    };
     let mut sink_closed = false;
     loop {
+        let Some(engine) = owner.upgrade() else {
+            return;
+        };
         // Drain already queued activity before terminal events retained on
         // overflow. The retained terminal is bounded to one per child.
         let event = match events_rx.try_recv() {
@@ -142,6 +150,8 @@ pub(super) async fn subagent_relay(ctx: SubagentRelayCtx) {
                 if let Some(event) = engine.subagents.take_sink_terminal() {
                     Some(event)
                 } else {
+                    // The engine owns the sender. Do not keep it alive waiting for itself.
+                    drop(engine);
                     tokio::select! {
                         event = events_rx.recv() => event,
                         _ = changes.changed() => continue,
@@ -150,6 +160,9 @@ pub(super) async fn subagent_relay(ctx: SubagentRelayCtx) {
             }
         };
         let Some(event) = event else { break };
+        let Some(engine) = owner.upgrade() else {
+            return;
+        };
         // Preserve event order while the keyring is unavailable. No event or
         // buffered text is emitted until the active key can be read again.
         let Ok(api_key) = engine.fetch_api_key() else {
@@ -428,6 +441,9 @@ pub(super) async fn subagent_relay(ctx: SubagentRelayCtx) {
             }
         }
     }
+    let Some(engine) = owner.upgrade() else {
+        return;
+    };
     if let Ok(api_key) = engine.fetch_api_key() {
         if !api_key.is_empty() {
             engine.register_subagent_redaction_key(&api_key);

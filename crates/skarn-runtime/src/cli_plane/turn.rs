@@ -242,19 +242,23 @@ pub(super) async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcom
 
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
-    let mut cancelled = false;
-
-    loop {
+    let exit_status = loop {
         tokio::select! {
             changed = ctx.cancel_rx.changed() => {
-                if changed.is_ok() && *ctx.cancel_rx.borrow() {
-                    cancelled = true;
-                    break;
+                if changed.is_err() || *ctx.cancel_rx.borrow() {
+                    break None;
                 }
             }
             line_res = read_bounded_line(&mut reader, &mut buf, MAX_STDIO_LINE_BYTES) => {
                 match line_res {
-                    Ok(BoundedLine::Eof) => break,
+                    Ok(BoundedLine::Eof) => {
+                        // A child may close stdout before it exits. Stop must
+                        // still be able to interrupt the wait.
+                        break tokio::select! {
+                            status = child.wait() => Some(status),
+                            _ = ctx.cancel_rx.changed() => None,
+                        };
+                    }
                     Ok(BoundedLine::TooLong(_)) => continue,
                     Ok(BoundedLine::Line(line)) => {
                         let trimmed = line.trim();
@@ -409,12 +413,12 @@ pub(super) async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcom
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner()) =
                                             Some(snapshot.clone());
-                                        if let Some(path) = ctx
+                                        let path = ctx
                                             .cache_path
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner())
-                                            .clone()
-                                        {
+                                            .clone();
+                                        if let Some(path) = path {
                                             let _ = save_cached_usage(&path, &snapshot);
                                         }
                                         ctx.log.record(
@@ -429,14 +433,15 @@ pub(super) async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcom
                     Err(err) => {
                         let msg = format!("Error reading {} output: {err}", ctx.display_name);
                         result_error = Some(ProtocolErrorDto::new("cli_io_error", msg, false));
-                        break;
+                        child.terminate_tree().await;
+                        break Some(Err(err));
                     }
                 }
             }
         }
-    }
+    };
 
-    if cancelled {
+    let Some(exit_status) = exit_status else {
         stdin_task.abort();
         child.terminate_tree().await;
         let _ = finish_stderr_drain(stderr_task, &stderr_ring).await;
@@ -465,16 +470,8 @@ pub(super) async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcom
             model_id,
             error: None,
         };
-    }
-
-    let exit_status = child.wait().await;
-    if tokio::time::timeout(std::time::Duration::from_millis(500), stdin_task)
-        .await
-        .is_err()
-    {
-        // Timed out waiting for stdin writer after child exited; likely a stray
-        // descendant still holds the read end of the pipe.
-    }
+    };
+    crate::cli_process::finish_pipe_task(stdin_task, crate::cli_process::STDERR_DRAIN_GRACE).await;
     let stderr_text = finish_stderr_drain(stderr_task, &stderr_ring).await;
     if !launch_cleared {
         emit_launch_state(

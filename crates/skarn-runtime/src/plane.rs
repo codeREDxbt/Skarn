@@ -320,16 +320,26 @@ impl PlaneRegistry {
     /// Register or replace an execution plane keyed by its descriptor's [`PlaneId`].
     pub fn register(&self, plane: Arc<dyn ExecutionPlane>) {
         let id = plane.descriptor().id;
-        self.planes
+        let replaced = self
+            .planes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, plane);
+        drop(replaced);
+    }
+
+    fn registered_planes(&self) -> Vec<Arc<dyn ExecutionPlane>> {
+        self.planes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Attach a shared [`crate::plane_discovery::PlaneDiscoveryCache`] to all registered planes.
     pub fn set_discovery_cache(&self, cache: Arc<crate::plane_discovery::PlaneDiscoveryCache>) {
-        let guard = self.planes.lock().unwrap_or_else(|p| p.into_inner());
-        for plane in guard.values() {
+        for plane in self.registered_planes() {
             plane.set_discovery_cache(Arc::clone(&cache));
         }
     }
@@ -347,8 +357,11 @@ impl PlaneRegistry {
     /// `NativeSkarn`, `AntigravityAcp`, `ClaudeAgentCli`, `CodexAppServer`,
     /// `GeminiCliAcp`, then custom planes sorted by id.
     pub fn list_planes(&self) -> Vec<PlaneDescriptor> {
-        let guard = self.planes.lock().unwrap_or_else(|p| p.into_inner());
-        let mut list: Vec<PlaneDescriptor> = guard.values().map(|p| p.descriptor()).collect();
+        let mut list: Vec<_> = self
+            .registered_planes()
+            .into_iter()
+            .map(|p| p.descriptor())
+            .collect();
         list.sort_by(|a, b| {
             plane_sort_rank(&a.id)
                 .cmp(&plane_sort_rank(&b.id))
@@ -363,8 +376,15 @@ impl PlaneRegistry {
         &self,
         requested: &PlaneId,
     ) -> Result<PlaneResolution, ProtocolErrorDto> {
-        let guard = self.planes.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(plane) = guard.get(requested) {
+        let native_id = PlaneId::native_skarn();
+        let (requested_plane, native) = {
+            let guard = self.planes.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                guard.get(requested).cloned(),
+                guard.get(&native_id).cloned(),
+            )
+        };
+        if let Some(plane) = &requested_plane {
             if plane.descriptor().available {
                 return Ok(PlaneResolution {
                     plane: Arc::clone(plane),
@@ -374,9 +394,8 @@ impl PlaneRegistry {
                 });
             }
         }
-        let native_id = PlaneId::native_skarn();
-        if let Some(native) = guard.get(&native_id) {
-            let reason = if guard.contains_key(requested) {
+        if let Some(native) = native {
+            let reason = if requested_plane.is_some() {
                 format!(
                     "Execution plane '{}' is currently unavailable; falling back to Native Skarn.",
                     requested.as_str()
@@ -388,7 +407,7 @@ impl PlaneRegistry {
                 )
             };
             return Ok(PlaneResolution {
-                plane: Arc::clone(native),
+                plane: native,
                 requested_id: requested.clone(),
                 resolved_id: native_id,
                 fallback_reason: Some(reason),
@@ -423,15 +442,6 @@ impl PlaneRegistry {
         Ok(())
     }
 
-    /// Record which execution plane owns an accepted active request id.
-    pub fn record_active_request(&self, request_id: RequestId, plane_id: PlaneId) {
-        self.activity
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .active_requests
-            .insert(request_id, plane_id);
-    }
-
     /// Remove an active request mapping once its turn completes or is torn down.
     pub fn clear_active_request(&self, request_id: &RequestId) {
         self.activity
@@ -449,16 +459,6 @@ impl PlaneRegistry {
             .active_requests
             .get(request_id)
             .cloned()
-    }
-
-    /// Return `true` if any active request is currently running on `plane_id`.
-    pub fn has_active_request_for_plane(&self, plane_id: &PlaneId) -> bool {
-        self.activity
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .active_requests
-            .values()
-            .any(|active_id| active_id == plane_id)
     }
 
     /// Return `true` if an in-place CLI update is currently running for `plane_id`.
@@ -531,14 +531,7 @@ impl PlaneRegistry {
 
     /// Configure Skarn's local app-data directory across all registered planes.
     pub fn configure_usage_cache_dir(&self, app_data_dir: &std::path::Path) {
-        let planes: Vec<Arc<dyn ExecutionPlane>> = self
-            .planes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for plane in planes {
+        for plane in self.registered_planes() {
             plane.configure_usage_cache_dir(app_data_dir);
         }
     }
@@ -662,6 +655,7 @@ mod tests {
     }
 
     struct MockExecutionPlane {
+        registry: std::sync::Weak<PlaneRegistry>,
         id: PlaneId,
         cancel_tx_map: Mutex<BTreeMap<RequestId, tokio::sync::watch::Sender<bool>>>,
         started: AtomicBool,
@@ -674,6 +668,7 @@ mod tests {
     impl MockExecutionPlane {
         fn new(id: &str) -> Self {
             Self {
+                registry: std::sync::Weak::new(),
                 id: PlaneId::new(id).unwrap(),
                 cancel_tx_map: Mutex::new(BTreeMap::new()),
                 started: AtomicBool::new(false),
@@ -686,7 +681,16 @@ mod tests {
     }
 
     impl ExecutionPlane for MockExecutionPlane {
+        fn set_discovery_cache(&self, _: Arc<crate::PlaneDiscoveryCache>) {
+            if let Some(registry) = self.registry.upgrade() {
+                assert!(registry.planes.try_lock().is_ok());
+            }
+        }
+
         fn descriptor(&self) -> PlaneDescriptor {
+            if let Some(registry) = self.registry.upgrade() {
+                assert!(registry.planes.try_lock().is_ok());
+            }
             PlaneDescriptor {
                 id: self.id.clone(),
                 kind: PlaneKind::Unknown,
@@ -814,6 +818,18 @@ mod tests {
             self.approval_seen.store(true, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[test]
+    fn registry_callbacks_run_without_the_registry_lock() {
+        let registry = Arc::new(PlaneRegistry::empty());
+        let mut mock = MockExecutionPlane::new("lock-test");
+        mock.registry = Arc::downgrade(&registry);
+        let id = mock.id.clone();
+        registry.register(Arc::new(mock));
+        registry.set_discovery_cache(Arc::new(crate::PlaneDiscoveryCache::new()));
+        assert_eq!(registry.list_planes().len(), 1);
+        assert!(registry.resolve_for_session(&id).is_ok());
     }
 
     #[test]

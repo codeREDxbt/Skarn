@@ -130,7 +130,9 @@ mod cases {
         let plane_id = PlaneId::codex_app_server();
         let req_id = skarn_protocol::RequestId::new("req-busy").unwrap();
 
-        registry.record_active_request(req_id.clone(), plane_id.clone());
+        registry
+            .try_record_active_request(req_id.clone(), plane_id.clone())
+            .unwrap();
         let err = registry
             .try_claim_plane_update(&plane_id)
             .expect_err("active request must block update");

@@ -89,9 +89,9 @@ impl AgentPreferencesState {
         if guard.is_none() {
             *guard = Some(load_from_path(prefs_path)?);
         }
-        let current = guard.as_ref().expect("preferences initialized").clone();
+        let current = guard.as_ref().expect("preferences initialized");
         let selects_model = patch.selected_model.is_some();
-        let mut next = patched(&current, patch)?;
+        let mut next = patched(current, patch)?;
 
         let previous_active = if selects_model {
             let previous = runtime.sessions().active_model_id();

@@ -49,13 +49,13 @@ impl SessionEngine {
     /// state/todos files are atomic replacements. A failed append leaves the
     /// durable counter unchanged so the next flush retries it.
     pub(super) fn flush_session(&self, session_id: &SessionId) {
-        let _metadata = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
         let Some(store) = self.store() else {
             return;
         };
         // Queued tool records keep their arrival order relative to the message
         // tail; when they cannot land yet, leave the tail in memory too.
-        if self.drain_pending_transcript(&store).is_err() {
+        if self.drain_pending_transcript(&mut pending).is_err() {
             return;
         }
         let (start, entries, pending_images, state, todos) = {
@@ -237,7 +237,8 @@ impl SessionEngine {
             // so a refused cleanup leaves the session completely intact.
             self.cleanup_session_worktree(session_id, force_worktree)?;
         }
-        let store = self.store();
+        let mut pending = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        let store = self.base_store();
         let mut inner = self
             .inner
             .lock()
@@ -273,10 +274,11 @@ impl SessionEngine {
             None => {}
         }
         // A queued retry must not resurrect a deleted session's directory.
-        self.pending_transcript
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|record| record.session_id != *session_id);
+        if let Some(store) = store {
+            pending.retain(|record| {
+                record.session_id != *session_id || record.store.root() != store.root()
+            });
+        }
         inner.sessions.remove(session_id);
         if inner.active_session.as_ref() == Some(session_id) {
             inner.active_session = inner
@@ -295,6 +297,7 @@ impl SessionEngine {
             inner.active_session = None;
         }
         drop(inner);
+        drop(pending);
         if let Some(plane_id) = closed_plane_id {
             if let Some(plane) = self.planes.get(&plane_id) {
                 plane.close_session(session_id);

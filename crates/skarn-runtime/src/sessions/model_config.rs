@@ -42,6 +42,7 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.tool_capability_cache.clear_base_url(&inner.base_url);
+        inner.connection_generation = inner.connection_generation.wrapping_add(1);
         inner.base_url = base_url;
     }
 
@@ -163,6 +164,7 @@ impl SessionEngine {
                 .apply_to_model(provider_id, &inner.base_url, model);
         }
         inner.models = models;
+        inner.connection_generation = inner.connection_generation.wrapping_add(1);
         inner.connection = connection;
         if connection == ConnectionStatus::Connected {
             inner.last_connection_error = None;

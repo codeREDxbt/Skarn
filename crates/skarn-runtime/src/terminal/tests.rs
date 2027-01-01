@@ -110,7 +110,10 @@ mod cases {
         events: &Arc<Mutex<Vec<FrontendEvent>>>,
     ) -> TerminalCreatedDto {
         let created = manager.create(emit, root, 80, 24).expect("terminal starts");
+        #[cfg(windows)]
         answer_cursor_queries(manager, events, &created.terminal_id);
+        #[cfg(not(windows))]
+        let _ = events;
         created
     }
 
@@ -160,6 +163,7 @@ mod cases {
     /// it boots and blocks until the answer arrives. A real frontend (xterm.js)
     /// replies; this harness does the same so the tests exercise the shell
     /// rather than its DSR handshake. The reply is 1-based: row 1, column 1.
+    #[cfg(windows)]
     fn answer_cursor_queries(
         manager: &TerminalManager,
         events: &Arc<Mutex<Vec<FrontendEvent>>>,
@@ -177,13 +181,17 @@ mod cases {
                     let text: String = events
                         .iter()
                         .filter_map(|event| match event {
-                            FrontendEvent::TerminalOutput(output) => Some(output.data.as_str()),
+                            FrontendEvent::TerminalOutput(output)
+                                if output.terminal_id == terminal_id =>
+                            {
+                                Some(output.data.as_str())
+                            }
                             _ => None,
                         })
                         .collect();
                     let exited = events
                         .iter()
-                        .any(|event| matches!(event, FrontendEvent::TerminalExited(_)));
+                        .any(|event| matches!(event, FrontendEvent::TerminalExited(exit) if exit.terminal_id == terminal_id));
                     (text.matches("\u{1b}[6n").count(), exited)
                 };
                 if exited {
@@ -247,6 +255,40 @@ mod cases {
         assert_eq!(
             batcher.push(b" world", now + OUTPUT_FLUSH_INTERVAL),
             vec!["hello world".to_string()]
+        );
+    }
+
+    #[test]
+    fn flush_releases_the_batcher_before_calling_the_sink() {
+        let now = Instant::now();
+        let pending = Arc::new(Mutex::new(OutputBatcher::new(now)));
+        pending.lock().unwrap().push(b"pending", now);
+        let observed = Arc::clone(&pending);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let emit: Emit = Arc::new(move |_| tx.send(observed.try_lock().is_ok()).unwrap());
+        flush_pending(&pending, &emit, "test");
+        assert!(rx.try_recv().unwrap());
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn last_manager_drop_shuts_down_the_terminal() {
+        let workspace = workspace();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let emit: Emit = Arc::new(move |event| {
+            if let FrontendEvent::TerminalExited(exit) = event {
+                let _ = tx.send(exit.terminal_id);
+            }
+        });
+        let manager = TerminalManager::new();
+        let created = manager.create(&emit, workspace.path(), 80, 24).unwrap();
+        let other = manager.clone();
+        drop(manager);
+        assert_eq!(other.len(), 1);
+        drop(other);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            created.terminal_id
         );
     }
 
@@ -436,6 +478,19 @@ mod cases {
     #[test]
     fn child_environment_has_no_api_keys_and_no_ambient_secrets() {
         let workspace = workspace();
+        let _env_lock = crate::API_KEY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreKey(Option<std::ffi::OsString>);
+        impl Drop for RestoreKey {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+                    None => std::env::remove_var("OPENAI_API_KEY"),
+                }
+            }
+        }
+        let _restore = RestoreKey(std::env::var_os("OPENAI_API_KEY"));
         let sentinel = format!("skarn-terminal-secret-{}", std::process::id());
         // A credential-shaped variable in Skarn's own environment must not
         // reach the PTY.
@@ -446,10 +501,10 @@ mod cases {
         manager
             .input(
                 &created.terminal_id,
-                "Write-Output ('KEY=' + $env:OPENAI_API_KEY)\r",
+                "Write-Output ('KEY=' + $env:OPENAI_API_KEY + '=END')\r",
             )
             .expect("input accepted");
-        let text = wait_for_output(&events, "KEY=", Duration::from_secs(20));
+        let text = wait_for_output(&events, "KEY==END", Duration::from_secs(20));
         assert!(
             !text.contains(&sentinel),
             "the API key leaked into the terminal: {text}"

@@ -213,7 +213,6 @@ impl WorkflowHost {
 
     /// The canonical workspace root every read is confined to.
     #[must_use]
-    #[allow(dead_code)] // read by the shell once the panel is wired
     pub fn workspace_root(&self) -> &Path {
         &self.root
     }
@@ -244,13 +243,11 @@ impl WorkflowHost {
 
     /// Whether [`Self::cancel`] has been called.
     #[must_use]
-    #[allow(dead_code)] // consumed by the panel/wiring slice
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
 
     /// Add external costs to the run's meter; agent receipts accrue automatically.
-    #[allow(dead_code)] // consumed by the cost-meter wiring
     pub fn add_cost_usd(&self, cost_usd: f64) {
         if !cost_usd.is_finite() || cost_usd <= 0.0 {
             return;
@@ -272,28 +269,24 @@ impl WorkflowHost {
 
     /// The report items collected so far (`report()` calls, in order).
     #[must_use]
-    #[allow(dead_code)] // consumed by the panel/wiring slice
     pub fn reports(&self) -> Vec<ReportItem> {
         self.lock(&self.reports).clone()
     }
 
     /// The artifacts collected so far, in creation order.
     #[must_use]
-    #[allow(dead_code)] // consumed by the panel/wiring slice
     pub fn artifacts(&self) -> Vec<Artifact> {
         self.lock(&self.artifacts).clone()
     }
 
     /// The run-log lines, in order.
     #[must_use]
-    #[allow(dead_code)] // consumed by the panel/wiring slice
     pub fn logs(&self) -> Vec<String> {
         self.lock(&self.logs).clone()
     }
 
     /// The full stored conversation, including tool messages and failed turns.
     #[must_use]
-    #[allow(dead_code)] // consumed by the panel/wiring slice
     pub fn conversation(&self, agent: &str) -> Option<Vec<ChatMessage>> {
         self.lock(&self.conversations).get(agent).cloned()
     }

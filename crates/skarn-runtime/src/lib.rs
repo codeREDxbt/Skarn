@@ -31,11 +31,11 @@ pub mod plane_usage;
 pub mod security;
 pub mod sessions;
 pub mod state;
-pub mod terminal;
-pub mod workflow_broker;
-pub mod workflow_command;
+mod terminal;
+mod workflow_broker;
+mod workflow_command;
 pub mod workflows_host;
-pub mod workflows_process;
+mod workflows_process;
 pub mod workspace;
 
 pub use acp_plane::{AcpPlane, AcpPlaneSpec};

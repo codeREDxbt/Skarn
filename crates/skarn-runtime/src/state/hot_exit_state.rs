@@ -59,6 +59,7 @@ struct HotExitWriterState {
     /// building a backlog while the user types.
     pending: Option<HotExitJob>,
     writing: bool,
+    closed: bool,
 }
 
 /// Serializes hot-exit I/O onto one background thread.
@@ -67,29 +68,33 @@ struct HotExitWriterState {
 /// waits for a snapshot write. A failed write is dropped: recovery is best
 /// effort and must never fail an edit or a close.
 pub(super) struct HotExitWriter {
-    state: Mutex<HotExitWriterState>,
-    signal: Condvar,
+    state: Arc<Mutex<HotExitWriterState>>,
+    signal: Arc<Condvar>,
     started: std::sync::OnceLock<()>,
-    /// Fingerprint of the last successful snapshot per root, so an unchanged
-    /// dirty set is not rewritten on every timer tick.
-    written: Mutex<HashMap<PathBuf, u64>>,
+}
+
+impl Drop for HotExitWriter {
+    fn drop(&mut self) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).closed = true;
+        self.signal.notify_all();
+    }
 }
 
 impl HotExitWriter {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(HotExitWriterState {
+            state: Arc::new(Mutex::new(HotExitWriterState {
                 pending: None,
                 writing: false,
-            }),
-            signal: Condvar::new(),
+                closed: false,
+            })),
+            signal: Arc::new(Condvar::new()),
             started: std::sync::OnceLock::new(),
-            written: Mutex::new(HashMap::new()),
         })
     }
 
     /// Queue `job`, replacing any job that has not started yet.
-    fn submit(self: &Arc<Self>, job: HotExitJob) {
+    fn submit(&self, job: HotExitJob) {
         self.ensure_started();
         {
             let mut state = self
@@ -101,44 +106,35 @@ impl HotExitWriter {
         self.signal.notify_one();
     }
 
-    fn ensure_started(self: &Arc<Self>) {
+    fn ensure_started(&self) {
         self.started.get_or_init(|| {
-            let worker = Arc::clone(self);
+            let state = Arc::clone(&self.state);
+            let signal = Arc::clone(&self.signal);
             let _ = std::thread::Builder::new()
                 .name("skarn-hot-exit".into())
-                .spawn(move || worker.run());
+                .spawn(move || {
+                    // Only this worker consults the last successful fingerprint per root.
+                    let mut written = HashMap::new();
+                    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                    loop {
+                        if let Some(job) = guard.pending.take() {
+                            guard.writing = true;
+                            drop(guard);
+                            Self::perform(job, &mut written);
+                            guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.writing = false;
+                            signal.notify_all();
+                        } else if guard.closed {
+                            return;
+                        } else {
+                            guard = signal.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                    }
+                });
         });
     }
 
-    fn run(self: Arc<Self>) {
-        loop {
-            let job = {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                loop {
-                    if let Some(job) = state.pending.take() {
-                        state.writing = true;
-                        break job;
-                    }
-                    state = self
-                        .signal
-                        .wait(state)
-                        .unwrap_or_else(|poison| poison.into_inner());
-                }
-            };
-            self.perform(job);
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            state.writing = false;
-            self.signal.notify_all();
-        }
-    }
-
-    fn perform(&self, job: HotExitJob) {
+    fn perform(job: HotExitJob, written: &mut HashMap<PathBuf, u64>) {
         match job {
             HotExitJob::Snapshot {
                 app_data_dir,
@@ -146,23 +142,12 @@ impl HotExitWriter {
                 dirty,
             } => {
                 let fingerprint = hot_exit_fingerprint(&root, &dirty);
-                if !dirty.is_empty()
-                    && self
-                        .written
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .get(&root)
-                        == Some(&fingerprint)
-                {
+                if !dirty.is_empty() && written.get(&root) == Some(&fingerprint) {
                     return;
                 }
                 // Errors are intentionally ignored: an unwritable app-data
                 // directory must not affect the editor.
                 if let Ok(report) = hot_exit::save(&app_data_dir, &root, &dirty) {
-                    let mut written = self
-                        .written
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
                     if report.saved > 0 {
                         written.insert(root, fingerprint);
                     } else {
@@ -596,4 +581,20 @@ impl SkarnRuntime {
     pub(super) fn hot_exit_flush(&self) {
         self.hot_exit_writer.flush(Duration::from_secs(10));
     }
+}
+
+#[test]
+fn hot_exit_worker_releases_its_owner_and_observes_shutdown() {
+    let writer = HotExitWriter::new();
+    let weak = Arc::downgrade(&writer);
+    let state = Arc::clone(&writer.state);
+    let dir = tempfile::tempdir().unwrap();
+    writer.submit(HotExitJob::Prune {
+        app_data_dir: dir.path().to_owned(),
+    });
+    writer.flush(Duration::from_secs(5));
+    drop(writer);
+    assert!(weak.upgrade().is_none());
+    let guard = state.lock().unwrap();
+    assert!(guard.closed && !guard.writing && guard.pending.is_none());
 }

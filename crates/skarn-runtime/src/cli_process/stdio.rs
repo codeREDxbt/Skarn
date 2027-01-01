@@ -76,8 +76,23 @@ pub fn spawn_stderr_drain(mut stderr: ChildStderr) -> (StderrRing, tokio::task::
 /// Await the stderr drain task briefly after child exit without hanging forever
 /// if a stray descendant kept the stderr write handle open.
 pub async fn finish_stderr_drain(handle: tokio::task::JoinHandle<()>, ring: &StderrRing) -> String {
-    let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, handle).await;
+    finish_pipe_task(handle, STDERR_DRAIN_GRACE).await;
     ring.snapshot_sanitized()
+}
+
+/// A timed-out JoinHandle detaches on drop. Cancel and reap the pipe task instead.
+pub(crate) async fn finish_pipe_task<T>(
+    mut handle: tokio::task::JoinHandle<T>,
+    grace: std::time::Duration,
+) -> Option<T> {
+    match tokio::time::timeout(grace, &mut handle).await {
+        Ok(result) => result.ok(),
+        Err(_) => {
+            handle.abort();
+            let _ = handle.await;
+            None
+        }
+    }
 }
 
 /// Outcome of reading one newline-delimited frame with a strict byte bound.
@@ -96,51 +111,42 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> io::Result<BoundedLine> {
-    buf.clear();
-    let mut overflow = false;
-    let mut total_bytes = 0usize;
+    read_frame(reader, buf, &mut 0, max_bytes).await
+}
 
+/// Keep progress outside the future: an approval or cancellation branch can
+/// win select after a partial read, including while draining an oversized line.
+pub(crate) async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    consumed: &mut usize,
+    max_bytes: usize,
+) -> io::Result<BoundedLine> {
+    if *consumed == 0 {
+        buf.clear();
+    }
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
-            if overflow {
-                return Ok(BoundedLine::TooLong(total_bytes));
-            }
-            if buf.is_empty() {
+            if *consumed == 0 {
                 return Ok(BoundedLine::Eof);
             }
             break;
         }
-        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
-            if !overflow {
-                if buf.len().saturating_add(nl) > max_bytes {
-                    overflow = true;
-                    total_bytes = buf.len().saturating_add(nl);
-                } else {
-                    buf.extend_from_slice(&chunk[..nl]);
-                }
-            } else {
-                total_bytes = total_bytes.saturating_add(nl);
-            }
-            reader.consume(nl + 1);
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let len = newline.unwrap_or(chunk.len());
+        *consumed = consumed.saturating_add(len);
+        if *consumed <= max_bytes {
+            buf.extend_from_slice(&chunk[..len]);
+        }
+        reader.consume(len + usize::from(newline.is_some()));
+        if newline.is_some() {
             break;
         }
-        let len = chunk.len();
-        if !overflow {
-            if buf.len().saturating_add(len) > max_bytes {
-                overflow = true;
-                total_bytes = buf.len().saturating_add(len);
-            } else {
-                buf.extend_from_slice(chunk);
-            }
-        } else {
-            total_bytes = total_bytes.saturating_add(len);
-        }
-        reader.consume(len);
     }
-
-    if overflow {
-        return Ok(BoundedLine::TooLong(total_bytes));
+    let total = std::mem::take(consumed);
+    if total > max_bytes {
+        return Ok(BoundedLine::TooLong(total));
     }
     if buf.last() == Some(&b'\r') {
         buf.pop();
@@ -228,4 +234,15 @@ pub async fn write_json_line<W: AsyncWrite + Unpin>(
     line.push(b'\n');
     writer.write_all(&line).await?;
     writer.flush().await
+}
+
+/// Cancellation writes share the existing turn deadline, including all parked replies.
+pub(crate) async fn write_cancel_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &Value,
+    deadline: tokio::time::Instant,
+) -> io::Result<()> {
+    tokio::time::timeout_at(deadline, write_json_line(writer, value))
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
 }

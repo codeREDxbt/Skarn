@@ -120,10 +120,6 @@ pub(super) fn production_workflow_host(
 /// (the id `WorkflowStop`/`WorkflowDecision` name). The host is kept alive for
 /// the run's lifetime and its `cancel` closure is the stop switch.
 pub(super) struct ActiveRun {
-    /// Kept for the run's lifetime; the engine's own `Arc` clone does the work.
-    /// The `WorkflowDecision` slice will read the approval slot through it.
-    #[allow(dead_code)]
-    pub(super) host: Arc<dyn skarn_workflow::Host>,
     pub(super) cancel: WorkflowCancel,
     pub(super) decide: Option<WorkflowDecide>,
     pub(super) run_id: String,

@@ -37,7 +37,7 @@
 //! - one in-flight request per session (`session_busy` otherwise);
 //! - every event rides the shared monotonic sequence (the `EventLog`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -249,6 +249,7 @@ impl ActiveRequest {
 /// again. Records are kept in arrival order so the durable transcript never
 /// reorders a tool call after the result that answers it.
 struct PendingTranscriptRecord {
+    store: AgentSessionStore,
     session_id: SessionId,
     entry: TranscriptEntry,
 }
@@ -460,6 +461,7 @@ struct SubagentCardRoute {
 }
 
 struct EngineInner {
+    connection_generation: u64,
     base_url: String,
     active_model: Option<String>,
     sessions: BTreeMap<SessionId, ChatSession>,
@@ -486,8 +488,8 @@ pub struct SessionEngine {
     operations: Mutex<()>,
     accepted_sends: Mutex<BTreeMap<RequestId, serde_json::Value>>,
     accepted_decisions: Mutex<BTreeMap<ApprovalId, serde_json::Value>>,
-    metadata_io: Mutex<()>,
-    queue_allowed: AtomicBool,
+    /// Serialize metadata writes, deletion, and ordered retries across root changes.
+    metadata_io: Mutex<VecDeque<PendingTranscriptRecord>>,
     pub(crate) action_operations: Mutex<()>,
     pub(crate) action_results:
         Mutex<BTreeMap<RequestId, (serde_json::Value, skarn_protocol::CommandResultDto)>>,
@@ -508,9 +510,6 @@ pub struct SessionEngine {
     subagent_cards: Mutex<BTreeMap<ApprovalId, SubagentCardRoute>>,
     /// Keys captured by child backends, including keys rotated before activity arrives.
     subagent_redaction_keys: Mutex<Vec<String>>,
-    /// Tool records that arrived while the keyring was unavailable. Drained in
-    /// arrival order by the next store access; never dropped.
-    pending_transcript: Mutex<Vec<PendingTranscriptRecord>>,
     /// Steering notes left unconsumed when a turn finished, errored, or was
     /// cancelled, preserved so the frontend can promote them into the Follow-Up
     /// Queue instead of silently dropping them.

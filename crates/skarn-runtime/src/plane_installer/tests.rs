@@ -546,7 +546,8 @@ exit 1
                 }
                 "no_url" => {
                     r#"#!/bin/sh
-sleep 10
+exec 1>&- 2>&-
+IFS= read -r unused
 exit 1
 "#
                 }

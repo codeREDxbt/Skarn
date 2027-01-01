@@ -186,7 +186,9 @@ impl SkarnRuntime {
             let _ = skarn_settings::keyring::brave_key_get();
         }
         let previous = self.sessions.active_model_id();
-        self.sessions.connect_probe(self.event_log()).await;
+        if !self.sessions.connect_probe(self.event_log()).await {
+            return;
+        }
         let current = self.sessions.active_model_id();
         if current != previous {
             let base_url = self.sessions.base_url();

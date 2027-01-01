@@ -1,8 +1,7 @@
 //! Process containment, capture, and PowerShell decoding helpers for `world.run`.
 
 use std::{
-    io::Read,
-    sync::{Arc, Mutex, OnceLock},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -108,42 +107,6 @@ fn program_on_path(name: &str) -> bool {
             candidate.is_file()
         })
     })
-}
-
-/// Read `reader` while charging every captured byte to the shared budget, so
-/// stdout+stderr together never exceed the configured cap. Reads continue
-/// after the budget is exhausted (and bytes are discarded) so the child never
-/// blocks on a full pipe.
-pub(super) fn spawn_capture<R: Read + Send + 'static>(
-    mut reader: R,
-    budget: Arc<Mutex<usize>>,
-) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut captured = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => {
-                    let take = {
-                        let mut remaining = budget
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let take = read.min(*remaining);
-                        *remaining -= take;
-                        take
-                    };
-                    captured.extend_from_slice(&chunk[..take]);
-                }
-                Err(_) => break,
-            }
-        }
-        captured
-    })
-}
-
-pub(super) fn join_capture(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Option<Vec<u8>> {
-    handle.and_then(|handle| handle.join().ok())
 }
 
 /// Decode a child's bytes: Windows PowerShell writes UTF-16LE when its stdout

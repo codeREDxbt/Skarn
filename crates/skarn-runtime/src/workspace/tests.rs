@@ -1067,6 +1067,27 @@ mod cases {
     }
 
     #[test]
+    fn refresh_does_not_replace_a_buffer_saved_during_the_read() {
+        let fixture = Fixture::new();
+        let workspace = fixture.workspace();
+        let id = workspace.open_file("README.md").unwrap().buffer_id;
+        workspace
+            .apply_change(&id, 1, &[change(position(0, 0), position(0, 9), "# Local")])
+            .unwrap();
+        let file = fixture.root.join("README.md");
+        fs::write(&file, "# External\n").unwrap();
+        let outcome = workspace.refresh_with_reader(|path, rel| {
+            let stale = Workspace::read_editor_text(path, rel)?;
+            workspace.save_buffer(&id)?;
+            Ok(stale)
+        });
+        assert!(outcome.updated.is_empty());
+        assert_eq!(workspace.buffer(&id).unwrap().text, "# Local\n");
+        assert_eq!(fs::read_to_string(file).unwrap(), "# Local\n");
+        assert!(workspace.refresh_clean_buffers().updated.is_empty());
+    }
+
+    #[test]
     fn reload_never_discards_an_edit_made_while_the_disk_read_is_in_flight() {
         let fixture = Fixture::new();
         let workspace = fixture.workspace();

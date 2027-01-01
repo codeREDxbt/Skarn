@@ -130,7 +130,7 @@ impl ExternalCliSpec {
 /// Execution plane driving a one-shot NDJSON CLI subprocess per turn.
 pub struct ExternalCliPlane {
     spec: ExternalCliSpec,
-    cancels: Mutex<BTreeMap<RequestId, watch::Sender<bool>>>,
+    cancels: Arc<Mutex<BTreeMap<RequestId, watch::Sender<bool>>>>,
     last_usage: Arc<Mutex<Option<PlaneUsageSnapshotDto>>>,
     cache_path: Arc<Mutex<Option<PathBuf>>>,
 }
@@ -139,7 +139,7 @@ impl ExternalCliPlane {
     pub fn new(spec: ExternalCliSpec) -> Self {
         Self {
             spec,
-            cancels: Mutex::new(BTreeMap::new()),
+            cancels: Arc::default(),
             last_usage: Arc::new(Mutex::new(None)),
             cache_path: Arc::new(Mutex::new(None)),
         }
@@ -220,7 +220,8 @@ impl ExecutionPlane for ExternalCliPlane {
         )?;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.cancels
+        let cancels = Arc::clone(&self.cancels);
+        cancels
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(request.request_id.clone(), cancel_tx);
@@ -270,6 +271,10 @@ impl ExecutionPlane for ExternalCliPlane {
             })
             .await;
 
+            cancels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&request_id);
             engine_clone.finish_external_turn(
                 &request_id,
                 &session_id,

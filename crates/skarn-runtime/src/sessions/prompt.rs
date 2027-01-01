@@ -94,15 +94,6 @@ pub(super) fn system_prompt(
     system_prompt_for_scope_with_mentions(payload, Some(root), rules_instructions, "")
 }
 
-#[allow(dead_code)]
-fn system_prompt_for_scope(
-    payload: &skarn_protocol::AgentRequestDto,
-    root: Option<&Path>,
-    rules_instructions: &str,
-) -> String {
-    system_prompt_for_scope_with_mentions(payload, root, rules_instructions, "")
-}
-
 #[cfg(windows)]
 pub(super) fn local_utc_offset_minutes() -> Option<i32> {
     #[repr(C)]

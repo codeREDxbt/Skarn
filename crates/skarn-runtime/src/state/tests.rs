@@ -64,6 +64,20 @@ mod cases {
     // Ã‚Â§2.2's toggle routing table.
     // ------------------------------------------------------------------
 
+    #[cfg(unix)]
+    #[test]
+    fn recent_projects_preserve_distinct_posix_paths() {
+        let state = SkarnRuntime::with_settings(skarn_settings::Settings::default());
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Case", "case", "Case"] {
+            state.record_recent_project(&dir.path().join(name));
+        }
+        let recent = state.recent_projects.lock().unwrap();
+        assert_eq!(recent.len(), 2);
+        assert!(recent[0].path.ends_with("/Case"));
+        assert!(recent[1].path.ends_with("/case"));
+    }
+
     #[test]
     fn toggle_table_routes_each_surface() {
         // Sidebar surfaces, from the default (open, activity_view = Files):
@@ -475,6 +489,44 @@ mod cases {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lsp_cannot_restart_against_the_outgoing_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SkarnRuntime::with_settings(skarn_settings::Settings::default());
+        state.attach_workspace(dir.path().to_owned()).unwrap();
+        state.trust.set_trusted(true);
+        state.begin_workspace_switch();
+        assert!(state.workspace_root_path().is_some());
+        assert!(state.with_lsp_result(|_| ()).is_none());
+        assert!(state.lsp.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn rejected_patch_cannot_grant_workspace_trust_or_change_privacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            SkarnRuntime::from_settings_path_without_keyring(dir.path().join("settings.json"));
+        state.attach_workspace(dir.path().to_owned()).unwrap();
+        assert!(!state.trust.is_trusted());
+        let before = state.trust.global_local_only();
+        let error = state
+            .apply_settings_update(
+                SettingsPatchDto {
+                    workspace_trusted: Some(true),
+                    local_only: Some(!before),
+                    workspace_local_only: Some(true),
+                    plane_install_root: Some("relative/install".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_install_dir");
+        assert!(!state.trust.is_trusted());
+        assert_eq!(state.trust.global_local_only(), before);
+        assert_eq!(state.trust.workspace_local_only(), None);
     }
 
     #[test]

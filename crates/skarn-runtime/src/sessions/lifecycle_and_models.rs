@@ -12,127 +12,86 @@ impl SessionEngine {
     /// `ModelsChanged` + `SkarnStatusChanged`. A missing key or a failed
     /// probe is a quiet `Disconnected` (never fabricates a catalog and never
     /// overwrites an explicit persisted model selection).
-    pub(crate) async fn connect_probe(self: &Arc<Self>, log: Arc<EventLog>) {
-        let key = match self.fetch_api_key() {
-            Ok(key) => key,
+    pub(crate) async fn connect_probe(self: &Arc<Self>, log: Arc<EventLog>) -> bool {
+        let (generation, base_url) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.connection_generation = inner.connection_generation.wrapping_add(1);
+            (inner.connection_generation, inner.base_url.clone())
+        };
+        let mut keyring_error = false;
+        let result = match self.fetch_api_key() {
             Err(err) => {
-                let is_keyring_err = err.code == "keyring_unavailable";
-                let reason = if err.code == "not_connected" {
-                    None
-                } else {
-                    Some(err.message)
-                };
-                {
-                    let mut inner = self
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    inner.connection = ConnectionStatus::Disconnected;
-                    inner.last_connection_error = reason.clone();
+                keyring_error = err.code == "keyring_unavailable";
+                Err((err.code != "not_connected").then_some(err.message))
+            }
+            Ok(key) => {
+                let client = skarn_ai::SkarnClient::new(&base_url, &key);
+                match client.list_models().await {
+                    Ok(mut models) if !models.is_empty() => {
+                        self.apply_cached_capabilities_to_models(&mut models);
+                        Ok(models)
+                    }
+                    result => {
+                        let error = result.err().unwrap_or_else(|| {
+                            SkarnError::Ai("provider returned an empty model catalog".into())
+                        });
+                        Err(Some(discovery_error_message(&base_url, &key, &error)))
+                    }
                 }
-                let active = self.active_model_id();
-                log.record(
-                    status_changed_with_error(ConnectionStatus::Disconnected, &active, reason),
-                    None,
-                );
-                if is_keyring_err {
-                    log.record(
-
-                        FrontendEvent::Toast(ToastDto {
-                            severity: ToastSeverity::Warning,
-                            message: "Saved API key could not be read from Windows Credential Manager — click Connect to re-enter it.".into(),
-                        }),
-                        None,
-                    );
-                }
-                return;
             }
         };
-        let base_url = self.base_url();
-        let client = skarn_ai::SkarnClient::new(&base_url, &key);
-        let models = match client.list_models().await {
-            Ok(models) if !models.is_empty() => models,
-            Ok(_) => {
-                let reason = discovery_error_message(
-                    &base_url,
-                    &key,
-                    &SkarnError::Ai("provider returned an empty model catalog".into()),
-                );
-                {
-                    let mut inner = self
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    inner.connection = ConnectionStatus::Disconnected;
-                    inner.last_connection_error = Some(reason.clone());
-                }
-                let active = self.active_model_id();
-                log.record(
-                    status_changed_with_error(
-                        ConnectionStatus::Disconnected,
-                        &active,
-                        Some(reason),
-                    ),
-                    None,
-                );
-                return;
+        // A later connect/disconnect owns the catalog, even at the same URL.
+        let (active, status, reason) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.connection_generation != generation {
+                return false;
             }
-            Err(err) => {
-                let reason = discovery_error_message(&base_url, &key, &err);
-                {
-                    let mut inner = self
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    inner.connection = ConnectionStatus::Disconnected;
-                    inner.last_connection_error = Some(reason.clone());
+            match result {
+                Ok(models) => {
+                    self.clear_capability_cache_for(&base_url);
+                    inner.active_model =
+                        reconcile_catalog_active_model(inner.active_model.clone(), &models);
+                    inner.models = models;
+                    inner.connection = ConnectionStatus::Connected;
+                    inner.last_connection_error = None;
                 }
-                let active = self.active_model_id();
-                log.record(
-                    status_changed_with_error(
-                        ConnectionStatus::Disconnected,
-                        &active,
-                        Some(reason),
-                    ),
-                    None,
-                );
-                return;
+                Err(reason) => {
+                    inner.connection = ConnectionStatus::Disconnected;
+                    inner.last_connection_error = reason;
+                }
             }
+            (
+                inner.active_model.clone(),
+                inner.connection,
+                inner.last_connection_error.clone(),
+            )
         };
-        let mut models = models;
-        self.apply_cached_capabilities_to_models(&mut models);
-        self.clear_capability_cache_for(&base_url);
-        let active_model = {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let active_model = reconcile_catalog_active_model(inner.active_model.clone(), &models);
-            inner.models = models;
-            inner.connection = ConnectionStatus::Connected;
-            inner.last_connection_error = None;
-            inner.active_model = active_model.clone();
-            active_model
-        };
-        log.record(
-            FrontendEvent::ModelsChanged(ModelsDto {
-                models: self.models_dto(),
-                discovered_models: self.discovered_models_dto(),
-                active_model_id: active_model.clone(),
-            }),
-            None,
-        );
-        log.record(
-            status_changed(ConnectionStatus::Connected, &active_model),
-            None,
-        );
+        if status == ConnectionStatus::Connected {
+            log.record(
+                FrontendEvent::ModelsChanged(ModelsDto {
+                    models: self.models_dto(),
+                    discovered_models: self.discovered_models_dto(),
+                    active_model_id: active.clone(),
+                }),
+                None,
+            );
+            log.record(status_changed(status, &active), None);
+        } else {
+            log.record(status_changed_with_error(status, &active, reason), None);
+            if keyring_error {
+                log.record(FrontendEvent::Toast(ToastDto {
+                    severity: ToastSeverity::Warning,
+                    message: "Saved API key could not be read from Windows Credential Manager — click Connect to re-enter it.".into(),
+                }), None);
+            }
+        }
+        true
     }
 
     pub(crate) fn set_connection(&self, status: ConnectionStatus) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .connection = status;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.connection_generation = inner.connection_generation.wrapping_add(1);
+        inner.connection = status;
     }
 
     // -----------------------------------------------------------------

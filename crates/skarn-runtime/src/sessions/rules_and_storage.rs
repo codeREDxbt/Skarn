@@ -315,6 +315,7 @@ impl SessionEngine {
     }
 
     pub(crate) fn set_workspace_root(&self, root: Option<PathBuf>) {
+        let metadata = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
         let changed = {
             let mut current = self
                 .workspace_root
@@ -356,6 +357,7 @@ impl SessionEngine {
         inner.active.clear();
         inner.active_session = None;
         drop(inner);
+        drop(metadata);
         for (req_id, sid) in external_to_cancel {
             if let Some(plane_id) = self.planes.plane_for_request(&req_id) {
                 if let Some(plane) = self.planes.get(&plane_id) {
@@ -387,10 +389,6 @@ impl SessionEngine {
         }
     }
 
-    pub(crate) fn set_queue_allowed(&self, allowed: bool) {
-        self.queue_allowed.store(allowed, Ordering::SeqCst);
-    }
-
     // -----------------------------------------------------------------
     // Phase 9d — durable sessions
     // -----------------------------------------------------------------
@@ -410,29 +408,40 @@ impl SessionEngine {
         }
     }
 
-    fn store_for_project_root(&self, root: Option<&Path>) -> Result<AgentSessionStore, ()> {
-        let current = self.config.key_source.get().map_err(|_| ())?;
-        if let Some(key) = current {
-            self.register_subagent_redaction_key(&key);
-        }
-        let keys = self
-            .subagent_redaction_keys
+    // Deletion and queueing need a destination even if the keyring is offline.
+    pub(super) fn base_store(&self) -> Option<AgentSessionStore> {
+        let root = self
+            .workspace_root
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let base_store = match root {
-            Some(project_root) => AgentSessionStore::new(project_root),
-            None => {
-                let scratch_dir = self
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match root {
+            Some(root) => Some(AgentSessionStore::new(root)),
+            None if self.allow_scratch_store.load(Ordering::SeqCst) => {
+                let scratch = self
                     .app_data_dir
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .unwrap_or_else(|p| p.into_inner())
                     .join("scratch-sessions");
-                AgentSessionStore::from_store_root(scratch_dir)
+                Some(AgentSessionStore::from_store_root(scratch))
             }
-        };
-        Ok(keys
+            None => None,
+        }
+    }
+
+    fn keyed_store(&self, store: AgentSessionStore) -> AgentSessionStore {
+        self.subagent_redaction_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .fold(base_store, |store, key| store.with_redaction_key(key)))
+            .fold(store, |store, key| store.with_redaction_key(key))
+    }
+
+    fn refresh_store_keys(&self) -> Result<(), ()> {
+        if let Some(key) = self.config.key_source.get().map_err(|_| ())? {
+            self.register_subagent_redaction_key(&key);
+        }
+        Ok(())
     }
 
     /// The store rooted at the live workspace, or `<app_data_dir>/scratch-sessions`
@@ -445,15 +454,11 @@ impl SessionEngine {
     /// from an unconfigured store (`Ok(None)`). Writing without the active key
     /// would leak it into the durable transcript.
     pub(super) fn store_with_keys(&self) -> Result<Option<AgentSessionStore>, ()> {
-        let root = self
-            .workspace_root
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if root.is_none() && !self.allow_scratch_store.load(Ordering::SeqCst) {
+        let Some(store) = self.base_store() else {
             return Ok(None);
-        }
-        self.store_for_project_root(root.as_deref()).map(Some)
+        };
+        self.refresh_store_keys()?;
+        Ok(Some(self.keyed_store(store)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -497,59 +502,53 @@ impl SessionEngine {
         session_id: &SessionId,
         entry: TranscriptEntry,
     ) -> Result<(), TranscriptAppend> {
-        let store = match self.store_with_keys() {
-            Ok(Some(store)) => store,
-            Ok(None) => return Err(TranscriptAppend::Failed),
-            Err(()) => {
-                self.pending_transcript
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(PendingTranscriptRecord {
-                        session_id: session_id.clone(),
-                        entry,
-                    });
-                return Err(TranscriptAppend::Queued);
-            }
-        };
-        // Earlier records must land first: a queued call cannot follow its
-        // own result on disk.
-        self.drain_pending_transcript(&store)?;
-        store
+        let mut pending = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        // A late relay from a closed workspace must never append in its successor.
+        if !self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .contains_key(session_id)
+        {
+            return Err(TranscriptAppend::Failed);
+        }
+        let store = self.base_store().ok_or(TranscriptAppend::Failed)?;
+        if self.refresh_store_keys().is_err() {
+            pending.push_back(PendingTranscriptRecord {
+                store,
+                session_id: session_id.clone(),
+                entry,
+            });
+            return Err(TranscriptAppend::Queued);
+        }
+        self.drain_pending_transcript(&mut pending)?;
+        self.keyed_store(store)
             .append(session_id.as_str(), &entry)
             .map_err(|_| TranscriptAppend::Failed)
     }
 
-    /// Append every queued record, keeping the queue intact when an append
-    /// fails so a later retry still delivers it.
+    /// Replay in arrival order to the original destination, using all keys
+    /// known at retry time. Remove only records that actually reached disk.
     pub(super) fn drain_pending_transcript(
         &self,
-        store: &AgentSessionStore,
+        pending: &mut VecDeque<PendingTranscriptRecord>,
     ) -> Result<(), TranscriptAppend> {
-        let mut pending = self
-            .pending_transcript
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while let Some(record) = pending.first() {
-            store
+        while let Some(record) = pending.front() {
+            self.keyed_store(record.store.clone())
                 .append(record.session_id.as_str(), &record.entry)
                 .map_err(|_| TranscriptAppend::Failed)?;
-            pending.remove(0);
+            pending.pop_front();
         }
         Ok(())
     }
 
-    /// Retry queued tool records. `Ok(())` when nothing is queued, even while
-    /// the keyring is unavailable.
     pub(super) fn persist_pending_transcript(&self) -> Result<(), ()> {
-        if self
-            .pending_transcript
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_empty()
-        {
+        let mut pending = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        if pending.is_empty() {
             return Ok(());
         }
-        let store = self.store_with_keys().map_err(|_| ())?.ok_or(())?;
-        self.drain_pending_transcript(&store).map_err(|_| ())
+        self.refresh_store_keys()?;
+        self.drain_pending_transcript(&mut pending).map_err(|_| ())
     }
 }

@@ -33,6 +33,7 @@ pub use self::discovery::{
 pub(crate) use self::process::terminate_pid_tree_sync;
 pub use self::process::{run_bounded_cli_probe, BoundedProbeOutput, ManagedChild};
 pub use self::sanitize::{looks_like_auth_error, sanitize_diagnostic_text};
+pub(crate) use self::stdio::{finish_pipe_task, read_frame, write_cancel_frame};
 pub use self::stdio::{
     finish_stderr_drain, parse_jsonrpc_frame, read_bounded_line, spawn_stderr_drain,
     write_json_line, BoundedLine, JsonRpcError, JsonRpcFrame, StderrRing,

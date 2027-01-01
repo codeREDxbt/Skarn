@@ -215,11 +215,6 @@ pub(super) fn stored_transcript_with_store(
         .collect()
 }
 
-#[allow(dead_code)]
-fn stored_transcript(entries: &[TranscriptEntry]) -> Vec<StoredMessage> {
-    stored_transcript_with_store(None, None, entries)
-}
-
 pub(super) fn handoff_event_dto(event: &skarn_ai::ModelHandoffEvent) -> ModelHandoffEventDto {
     ModelHandoffEventDto {
         from_model_id: event.from_model_id.clone(),

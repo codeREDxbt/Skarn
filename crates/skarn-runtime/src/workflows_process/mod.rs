@@ -20,7 +20,7 @@
 //! job, and the job does not grant `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, so the tree
 //! cannot leave it. The caller keeps the returned [`WorldProcess`] alive for the
 //! whole wait/capture path and calls [`WorldProcess::terminate_job`] before the
-//! direct-child kill and before the capture joins.
+//! direct-child kill and the final nonblocking capture.
 //!
 //! Handle lifetime is RAII: job, process, thread, pipe and NUL handles all
 //! close on every path. `JobHandle`'s `Drop` calls `TerminateJobObject` and then
@@ -78,10 +78,10 @@ mod windows;
 mod windows_handles;
 
 #[cfg(windows)]
-pub use windows::WorldProcess;
+pub(crate) use windows::WorldProcess;
 
 #[cfg(not(windows))]
-pub use fallback::WorldProcess;
+pub(crate) use fallback::WorldProcess;
 
 /// One read-back of the Job Object's membership after a run.
 ///
@@ -90,7 +90,7 @@ pub use fallback::WorldProcess;
 /// must leave `active` empty; [`crate::workflows_host`] fails the run when it
 /// does not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JobAudit {
+pub(crate) struct JobAudit {
     /// Process ids still assigned to the job.
     pub active: Vec<u32>,
     /// Every process that was ever assigned to the job.
@@ -99,7 +99,3 @@ pub struct JobAudit {
 
 #[cfg(windows)]
 pub(crate) use windows::ProcessTree;
-
-#[cfg(not(windows))]
-#[allow(unused_imports)] // the terminal stub needs no job object
-pub(crate) use fallback::ProcessTree;

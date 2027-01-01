@@ -157,10 +157,8 @@ pub struct Restore {
     /// The desktop restore only consumes the buffers (it already knows the
     /// root it asked about); the field stays part of the public shape for
     /// callers that report where a snapshot came from.
-    #[allow(dead_code)]
     pub workspace_root: PathBuf,
     /// Snapshot timestamp, Unix milliseconds. Same note as `workspace_root`.
-    #[allow(dead_code)]
     pub saved_at_unix_ms: u64,
     /// Buffers whose disk file still exists.
     pub buffers: Vec<HotExitBuffer>,
