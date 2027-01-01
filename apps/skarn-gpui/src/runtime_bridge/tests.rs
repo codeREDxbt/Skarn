@@ -713,13 +713,10 @@ mod cases {
 
         // 2. `download_and_install_update` must run `install_verified_update` inside
         //    `background_executor().spawn(...)`, never inside `this.update(...)`.
-        let update_fn = src
+        let update_fn = include_str!("updates.rs")
             .split("pub fn download_and_install_update(")
             .nth(1)
-            .expect("download_and_install_update exists")
-            .split("pub(crate) struct UpdateDownloadProgress")
-            .next()
-            .expect("download_and_install_update body");
+            .expect("download_and_install_update exists");
         let spawn_idx = update_fn
             .find("install_verified_update(")
             .expect("install_verified_update call");
