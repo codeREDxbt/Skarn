@@ -63,6 +63,9 @@ jobs:
               - 'scripts/**'
               - 'CHANGELOG.md'
               - 'Cargo.toml'
+              - 'social/**'
+              - 'AGENTS.md'
+              - '.agents/**'
             rust_core:
               - 'crates/**'
               - '!crates/**/*.md'
@@ -119,6 +122,9 @@ jobs:
 
       - name: Rust production file-size ratchet
         run: node scripts/check-file-sizes.mjs
+
+      - name: Rust hygiene & repo-clutter gate
+        run: node scripts/check-rust-hygiene.mjs
 
       - name: Decision hygiene gate
         run: node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs
