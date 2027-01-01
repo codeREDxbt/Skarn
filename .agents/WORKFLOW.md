@@ -21,15 +21,15 @@ This document is the operating constitution for multi-agent work in Skarn Studio
 - Follow the **Swarm Single-Verifier Rule** in root [AGENTS.md](../AGENTS.md): parallel writers never invoke Cargo concurrently; one designated verifier runs batched checks after all writers finish.
 - **HARD STOP after `gh pr create`:** Never poll `gh pr checks --watch` or auto-merge after opening a PR.
 
-## 4. Quota-Fallback Routing (`Astra` / `Sol` -> `Helium`)
+## 4. Quota-Fallback Routing
 
-| Task Class | Primary | Fallback |
-| --- | --- | --- |
-| Hard concurrency, lock, or cross-crate audits | `Astra (High)` | `Helium (High)` |
-| Stateful or runtime module splits | `Astra (High)` + `Sol (High)` | `Helium (High)` |
-| Mechanical UI or DTO splits | `Sol (Medium)` or `Helium (Medium/High)` | Default to `Helium` when `Astra` quota is tight |
-| Tier 0 docs, skills, and scripts (zero Cargo) | `Helium (Low/Medium)` | — |
+| Model / Lane | Responsibility |
+| --- | --- |
+| `Astra (High)` | Orchestrator, reviewer, single-verifier (`mod.rs`, `tests.rs`, ratchets, `cargo`, `git`, `gh`), plus narrow `< 80 LOC` surgical direct-edit exception for deep concurrency/lock/GPUI lifetime fixes. |
+| `Sol (Medium/Low)` or `Luna` | Scouting, dead-code/visibility sweeps, mechanical extractions, and scoped edits (**never** `Sol (High)`). |
+| `Helium (Medium/High)` | Quota fallback for splits, factory scripts, and bulk debloating. |
 
+- **Separate Design & UI/UX Lane:** Zero quality compromise; enforce a Figma/Figcraft design-first gate before coding new UI in `apps/skarn-gpui`.
 - **Circuit Breaker:** Max **2 consecutive retries** on the same borrow-checker, GPUI trait-bound, or Linux CI error. On the second identical failure, **STOP** and escalate to the Principal Architect with the minimal reproduction, root-cause hypothesis, and concrete options.
 
 ## 5. Evidence Gate
@@ -40,7 +40,7 @@ Paste **raw command output** (not summaries) before requesting any audit:
 - `cargo clippy -p <touched_crates> ... --no-deps --locked -- -D warnings` (when Rust files changed)
 - Targeted `cargo test -p <crate> ... --locked` (when Rust files changed)
 - `cargo deny check` (whenever `Cargo.toml` or `Cargo.lock` changes, or on full pre-merge audits)
-- Tier 0 scripts (`node scripts/check-file-sizes.mjs`, `node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict`, and `node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs` when applicable)
+- Tier 0 scripts (`node scripts/check-file-sizes.mjs`, `node scripts/check-rust-hygiene.mjs`, `node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict`, and `node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs` when applicable)
 - `git diff --cached --stat`
 
 ## 6. Evaluator-Optimizer Loop (Max 2 Passes)
@@ -70,3 +70,31 @@ Do **not** emit fragile unified diff chunk headers (`@@ -x,y +a,b @@`) or code e
   ```
 - **Verification Command:** `<exact single command to prove the patch>`
 ````
+
+## 8. Mandatory Staff-Engineer RFC Gate
+
+Before approving non-trivial architectural or cross-crate changes, complete this 5-point critique:
+
+1. **Weaknesses:** Concrete flaws, brittle invariants, or blind spots in the proposed design.
+2. **Two alternatives:** Viable competing approaches with distinct shapes (not strawmen).
+3. **Trade-offs:** Explicit costs/benefits across complexity, reliability, maintenance, and compile/runtime impact.
+4. **Failure, concurrency, and scaling bottlenecks:** Real risks at desktop IDE scale (large repos, concurrent agents, PTY/subprocess lifecycles, UI-thread latency).
+5. **Assumptions to validate:** Premises that must be proven by measurement, tests, or source inspection before implementation.
+
+- **Anti-Over-Engineering Rule:** Reject speculative frameworks, premature abstractions, and platform machinery that do not solve a verified desktop-IDE failure mode. Prefer the smallest reversible invariant.
+
+## 9. 6-Field Agent Contract
+
+Every delegated task brief uses these 6 explicit fields:
+
+- **JOB:** Single concrete outcome the agent owns.
+- **INPUT:** Exact branch, paths, baseline refs, and authoritative specs.
+- **OUTPUT:** Exact files changed, PR/commit, or report artifact to return.
+- **DONE WELL:** Measurable acceptance criteria and raw verification commands.
+- **NEVER:** Hard boundaries (no out-of-scope edits, no Cargo contention, no unapproved refactors).
+- **ASK ME FIRST:** Ambiguities, irreversible changes, or contract shifts requiring human/Judge sign-off.
+
+## 10. Debloat Priority Ladder & Weekly Self-Improving Loop
+
+- **Debloat Priority Ladder:** Execute strictly in order — `delete -> simplify -> optimize -> automate` — scoped to **one crate per PR**.
+- **Weekly Self-Improving Loop:** Spend 15 minutes per week reviewing **one metric** (first-pass CI green rate or Pass-1 Judge approval rate), then make at most **one surgical edit** to rules, gates, or workflow docs.

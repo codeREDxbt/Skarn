@@ -9,10 +9,12 @@ const ratchetPath = new URL('./allow-ratchet.json', import.meta.url);
 const writeRatchet = process.argv.includes('--write-ratchet');
 
 const INCLUDE_MACRO_RE = /\binclude!\s*\(/g;
-const ALLOW_ATTR_RE = /#!?\s*\[\s*(?:cfg_attr\s*\([^)]*,\s*)?allow\s*\(/g;
+const ATTR_START_RE = /#!?\s*\[/g;
+const ALLOW_CALL_RE = /^allow\s*\(/;
+const CFG_ATTR_CALL_RE = /^cfg_attr\s*\(/;
 const CRATE_CARGO_TOML_RE = /^crates\/(?:.*\/)?Cargo\.toml$/;
 const CRATE_RS_RE = /^crates\/.*\.rs$/;
-const GPUI_TOML_DEP_RE = /^\s*gpui\s*=/;
+const GPUI_TOML_DEP_RE = /^\s*(?:gpui\s*=|\[\s*(?:(?:dev|build)-)?dependencies\.gpui\s*\])/;
 const GPUI_RS_REF_RE = /\b(?:use|extern\s+crate)\s+gpui\b|\bgpui::/g;
 const CLUTTER_SOCIAL_RE = /^social\//;
 const CLUTTER_PROGRESS_RE = /(^|\/)progress\.md$/i;
@@ -56,6 +58,89 @@ function lex(source) {
   }
   parts.push(source.slice(start));
   return parts.join('');
+}
+
+function findMatchingDelimiter(code, openIndex, openChar, closeChar, limit = code.length) {
+  let depth = 0;
+  for (let i = openIndex; i < limit; i++) {
+    const ch = code[i];
+    if (ch === openChar) depth++;
+    else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function countAllowInAttrList(code, start, end) {
+  let count = 0;
+  let segStart = start;
+  let parens = 0;
+  let brackets = 0;
+  let braces = 0;
+
+  const inspectSegment = (from, to) => {
+    let s = from;
+    while (s < to && /\s/.test(code[s])) s++;
+    if (s >= to) return;
+    const slice = code.slice(s, to);
+    if (ALLOW_CALL_RE.test(slice)) {
+      count++;
+      return;
+    }
+    if (CFG_ATTR_CALL_RE.test(slice)) {
+      const openParen = code.indexOf('(', s);
+      if (openParen < 0 || openParen >= to) return;
+      const closeParen = findMatchingDelimiter(code, openParen, '(', ')', to);
+      if (closeParen < 0) return;
+      let innerDepth = 0;
+      let firstComma = -1;
+      for (let i = openParen + 1; i < closeParen; i++) {
+        const ch = code[i];
+        if (ch === '(' || ch === '[' || ch === '{') innerDepth++;
+        else if (ch === ')' || ch === ']' || ch === '}') innerDepth--;
+        else if (ch === ',' && innerDepth === 0) {
+          firstComma = i;
+          break;
+        }
+      }
+      if (firstComma >= 0) {
+        count += countAllowInAttrList(code, firstComma + 1, closeParen);
+      }
+    }
+  };
+
+  for (let i = start; i < end; i++) {
+    const ch = code[i];
+    if (ch === '(') parens++;
+    else if (ch === ')' && parens > 0) parens--;
+    else if (ch === '[') brackets++;
+    else if (ch === ']' && brackets > 0) brackets--;
+    else if (ch === '{') braces++;
+    else if (ch === '}' && braces > 0) braces--;
+    else if (ch === ',' && parens === 0 && brackets === 0 && braces === 0) {
+      inspectSegment(segStart, i);
+      segStart = i + 1;
+    }
+  }
+  inspectSegment(segStart, end);
+  return count;
+}
+
+function countAllowAttributes(code) {
+  let count = 0;
+  ATTR_START_RE.lastIndex = 0;
+  for (let match; (match = ATTR_START_RE.exec(code));) {
+    const openBracket = match.index + match[0].length - 1;
+    const closeBracket = findMatchingDelimiter(code, openBracket, '[', ']');
+    if (closeBracket < 0) {
+      throw new Error(`unterminated attribute at offset ${openBracket}`);
+    }
+    count += countAllowInAttrList(code, openBracket + 1, closeBracket);
+    ATTR_START_RE.lastIndex = closeBracket + 1;
+  }
+  return count;
 }
 
 function lineNumberAt(text, offset) {
@@ -144,9 +229,14 @@ for (const file of allFiles) {
     errors.push(`${file}:${line}: forbidden include! macro call`);
   }
 
-  // 2. Count #[allow] / #![allow] / cfg_attr(..., allow(...))
-  const allows = code.match(ALLOW_ATTR_RE);
-  allowCounts.set(file, allows ? allows.length : 0);
+  // 2. Count #[allow] / #![allow] / cfg_attr(..., allow(...)) including nested parens
+  try {
+    allowCounts.set(file, countAllowAttributes(code));
+  } catch (error) {
+    lexFailed = true;
+    errors.push(`${file}: ${error.message}`);
+    continue;
+  }
 
   // 3b. Zero gpui references in crates/**/*.rs
   if (CRATE_RS_RE.test(file)) {

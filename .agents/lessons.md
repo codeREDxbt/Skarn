@@ -71,3 +71,11 @@ This is the **Judge-gated**, terse pitfall checklist for agents operating in Ska
 - **Root Cause:** Passing divergent `--target-dir`, `RUSTFLAGS`, `--features`, or profile flags across commands, or linking multiple heavy Rust binaries concurrently.
 - **Rule:** Omit `--target-dir` everywhere; inherit `CARGO_TARGET_DIR` and `CARGO_HOME` from the host environment and enforce the Single-Verifier Rule in root [AGENTS.md](../AGENTS.md).
 - **Verify:** Confirm build commands omit `--target-dir` and only one verifier executes Cargo at a time.
+
+### L-008: Locked-In PR #99 `skarn-runtime` Architectural Boundaries
+- **Status:** `ACTIVE`
+- **Scope:** `crates/skarn-runtime/**`
+- **Symptom:** Audit loops re-escalate already-decided OS process-launch, orphan-tracking, control-plane lock granularity, or public-API stability concerns.
+- **Root Cause:** Treating internal desktop-IDE runtime code as a public library or over-engineering kernel-level process supervision beyond verified failure modes.
+- **Rule:** Do not propose custom suspended-`CreateProcess` or Linux subreaper terminal launch contracts (use a lightweight workspace-generation guard on in-flight terminal creates instead). Accept Windows Job Objects + Unix explicit cancel-before-reap as the CLI process ownership boundary (no `pidfd`/cgroup orphan tracking). Do not split low-contention updater/login control-plane locks (collapse into one coarse `Mutex` if touched later). Treat `skarn-runtime` as strictly internal with no external API guarantees (narrow unused `pub` exports to `pub(crate)` or delete).
+- **Verify:** Check PR/audit proposals against these boundaries before filing findings; cite `L-008` when closing re-escalations.
