@@ -37,7 +37,6 @@
     "crates/skarn-runtime/src/plane_discovery.rs": 2254,
     "crates/skarn-runtime/src/plane_installer.rs": 2379,
     "crates/skarn-runtime/src/plane_updater.rs": 2356,
-    "crates/skarn-runtime/src/sessions/mod.rs": 5497,
     "crates/skarn-runtime/src/state.rs": 8494,
     "crates/skarn-runtime/src/terminal.rs": 1460,
     "crates/skarn-runtime/src/workflows_host.rs": 1874,
