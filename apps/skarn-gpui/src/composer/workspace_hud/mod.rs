@@ -604,7 +604,6 @@ impl ComposerView {
             hb.tasks_popover = None;
             hb.tasks_popover_header = None;
             hb.tasks_popover_first_row = None;
-            hb.diff_pill = None;
             hb.tasks_pill = None;
         }
         #[cfg(test)]

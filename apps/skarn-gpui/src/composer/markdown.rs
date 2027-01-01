@@ -1,22 +1,19 @@
 use super::*;
 
 /// Large-paste guard thresholds: pastes exceeding either limit attach as a compact snippet chip.
-pub const LARGE_PASTE_MAX_BYTES: usize = 32 * 1024;
-pub const LARGE_PASTE_MAX_LINES: usize = 400;
+pub(super) const LARGE_PASTE_MAX_BYTES: usize = 32 * 1024;
+const LARGE_PASTE_MAX_LINES: usize = 400;
 
 /// Active fenced code block context at a byte cursor offset inside the composer buffer.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FenceCursorState {
-    pub fence_char: char,
-    pub fence_len: usize,
-    pub lang: Option<String>,
-    pub is_on_closing_line: bool,
+pub(super) enum FenceCursorState {
+    Body,
+    ClosingLine,
 }
 
 /// Determine whether `cursor` is currently inside an open fenced code block (` ``` ` or `~~~`).
-pub fn cursor_fence_state(text: &str, cursor: usize) -> Option<FenceCursorState> {
+pub(super) fn cursor_fence_state(text: &str, cursor: usize) -> Option<FenceCursorState> {
     let safe_cursor = cursor.min(text.len());
-    let mut open_fence: Option<(char, usize, Option<String>)> = None;
+    let mut open_fence: Option<(char, usize)> = None;
     let mut offset = 0usize;
 
     for raw_line in text.split('\n') {
@@ -24,7 +21,7 @@ pub fn cursor_fence_state(text: &str, cursor: usize) -> Option<FenceCursorState>
         let line_end = offset + raw_line.len();
         let trimmed = raw_line.trim_start();
 
-        let is_closing = open_fence.as_ref().is_some_and(|(ch, flen, _)| {
+        let is_closing = open_fence.as_ref().is_some_and(|(ch, flen)| {
             let count = trimmed.chars().take_while(|&c| c == *ch).count();
             count >= *flen && trimmed[count * ch.len_utf8()..].trim().is_empty()
         });
@@ -44,15 +41,13 @@ pub fn cursor_fence_state(text: &str, cursor: usize) -> Option<FenceCursorState>
         };
 
         if safe_cursor >= line_start && safe_cursor <= line_end {
-            if let Some((ch, flen, lang)) = open_fence {
-                return Some(FenceCursorState {
-                    fence_char: ch,
-                    fence_len: flen,
-                    lang,
-                    is_on_closing_line: is_closing,
-                });
-            }
-            return None;
+            return open_fence.map(|_| {
+                if is_closing {
+                    FenceCursorState::ClosingLine
+                } else {
+                    FenceCursorState::Body
+                }
+            });
         }
 
         if is_closing {
@@ -60,24 +55,13 @@ pub fn cursor_fence_state(text: &str, cursor: usize) -> Option<FenceCursorState>
         } else if is_opening {
             let ch = trimmed.chars().next().unwrap();
             let count = trimmed.chars().take_while(|&c| c == ch).count();
-            let info = trimmed[count * ch.len_utf8()..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            open_fence = Some((ch, count, (!info.is_empty()).then_some(info)));
+            open_fence = Some((ch, count));
         }
 
         offset = line_end + 1;
     }
 
-    open_fence.map(|(ch, flen, lang)| FenceCursorState {
-        fence_char: ch,
-        fence_len: flen,
-        lang,
-        is_on_closing_line: false,
-    })
+    None
 }
 
 /// Returns `true` if `text` already contains a fenced code block opening marker.
@@ -97,7 +81,7 @@ fn contains_code_fence(text: &str) -> bool {
 
 /// High-confidence heuristic detecting whether a multi-line plain-text paste is source code or
 /// a shell script, returning an unambiguous language tag when clear.
-pub fn detect_code_or_script_language(text: &str) -> Option<&'static str> {
+fn detect_code_or_script_language(text: &str) -> Option<&'static str> {
     let trimmed = text.trim();
     let non_empty_lines: Vec<&str> = trimmed
         .lines()
@@ -293,7 +277,7 @@ pub fn detect_code_or_script_language(text: &str) -> Option<&'static str> {
 /// - `@file` mentions: NEVER italic-mangled (even with `__test__` / `_build`).
 /// - Bold (`**...**`): `FontWeight::BOLD` (700).
 /// - Italic (`*...*` ONLY): NEVER matches intraword `_` like `snake_case`, `node_modules`, `_build`.
-pub fn build_composer_line_runs(
+pub(super) fn build_composer_line_runs(
     line: &str,
     line_start: usize,
     cursor: usize,
@@ -623,7 +607,7 @@ pub fn build_composer_line_runs(
 
 impl ComposerView {
     /// Handle plain-text paste with large-paste snippet guard and smart code/script auto-fencing.
-    pub fn apply_smart_text_paste(
+    pub(super) fn apply_smart_text_paste(
         &mut self,
         raw_text: &str,
         raw_inline: bool,
@@ -649,7 +633,7 @@ impl ComposerView {
                 format!("pasted-snippet-{}.txt", self.snippet_seq)
             };
             let byte_size = normalized.len();
-            self.pending_snippets.push(PendingTextSnippet {
+            self.pending_snippets.push(QueuedTextSnippet {
                 id: format!("snip-{}", self.snippet_seq),
                 filename: filename.clone(),
                 content: normalized,
@@ -734,7 +718,7 @@ impl ComposerView {
     ) {
         let cursor = self.cursor_offset();
         if let Some(fence) = cursor_fence_state(self.content.as_ref(), cursor) {
-            if fence.is_on_closing_line {
+            if matches!(fence, FenceCursorState::ClosingLine) {
                 // Typing closing ``` + Enter cleanly exits the block without carrying code indent.
                 self.replace_text_in_range(None, "\n", window, cx);
                 return;

@@ -10,7 +10,6 @@
   "overrides": {
     "apps/skarn-gpui/src/code_editor.rs": 1682,
     "apps/skarn-gpui/src/command_palette.rs": 1018,
-    "apps/skarn-gpui/src/composer/mod.rs": 1080,
     "apps/skarn-gpui/src/editor_window.rs": 1861,
     "apps/skarn-gpui/src/explorer_pane.rs": 1779,
     "apps/skarn-gpui/src/file_preview_pane.rs": 1354,

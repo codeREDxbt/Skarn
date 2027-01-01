@@ -152,12 +152,10 @@ impl ComposerView {
             let plane = b.active_session_plane();
             plane_display_label(&plane).to_string()
         });
-        let has_plane_items = items.iter().any(|i| i.section == SlashItemSection::Plane);
-        let has_skarn_items = items.iter().any(|i| i.section == SlashItemSection::Skarn);
         let mut rendered_rows = Vec::with_capacity(items.len() + 2);
         let mut last_section: Option<SlashItemSection> = None;
         for (ix, item) in items.iter().enumerate() {
-            if last_section != Some(item.section) && (has_plane_items || has_skarn_items) {
+            if last_section != Some(item.section) {
                 last_section = Some(item.section);
                 let (sec_id, sec_label, sec_debug) = match item.section {
                     SlashItemSection::Plane => (
