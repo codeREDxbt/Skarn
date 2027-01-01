@@ -25,9 +25,11 @@ mod tests;
 #[cfg(test)]
 pub use self::install::{
     atomic_swap_tarball_binary, check_for_update_at, download_and_verify_update_with_key,
-    update_dir, verify_authenticode, verify_sha256_bytes,
+    verify_sha256_bytes,
 };
 pub use self::install::{check_for_update, download_and_verify_update, install_verified_update};
+#[cfg(all(windows, test))]
+pub use self::install::{update_dir, verify_authenticode};
 #[cfg(test)]
 pub use self::platform::{
     detect_linux_install_kind_with, select_artifact_for_platform, LinuxInstallKind,
