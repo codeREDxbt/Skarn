@@ -1150,8 +1150,8 @@ mod cases {
         for src in [
             include_str!("mod.rs"),
             include_str!("workspace_hud/isolation_section.rs"),
-            include_str!("../sidebar.rs"),
-            include_str!("../explorer_pane.rs"),
+            include_str!("../sidebar/workspace_switcher.rs"),
+            include_str!("../explorer_pane/render.rs"),
         ] {
             let code_only = src.split("#[cfg(test)]").next().unwrap_or(src);
             assert!(
