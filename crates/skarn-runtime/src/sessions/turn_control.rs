@@ -78,25 +78,17 @@ impl SessionEngine {
         };
         crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log,
-            engine: Arc::clone(self),
+            engine: Arc::downgrade(self),
             events_rx,
         }));
     }
 
-    /// Phase 9e: start one background child and emit its single typed
-    /// completion event. The runtime outlives the parent turn; the relay
-    /// only maps the one accepted result onto `skarn://event`. A cancelled
-    /// child emits nothing, and a late result is discarded by the runtime.
-    ///
-    /// The host-facing spawn tool (Phase 9c) calls this seam; keeping the
-    /// relay here means every consumer gets the same event contract.
-    #[allow(dead_code)]
     /// Cancel a single running subagent without stopping its siblings or parent turn.
     pub fn cancel_subagent(&self, child_id: &str) -> bool {
         self.subagents.cancel_child(child_id)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn spawn_background_subagent<F>(
         self: &Arc<Self>,
         log: Arc<EventLog>,

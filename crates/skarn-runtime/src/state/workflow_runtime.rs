@@ -336,7 +336,6 @@ impl SkarnRuntime {
             runs.insert(
                 request_id.clone(),
                 ActiveRun {
-                    host: Arc::clone(&bundle.host),
                     cancel: bundle.cancel,
                     decide: bundle.decide,
                     run_id: durable_run_id.to_string(),

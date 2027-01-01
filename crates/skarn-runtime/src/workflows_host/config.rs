@@ -126,7 +126,6 @@ impl WorkflowHostConfig {
 
     /// Replace the plain chat transport for legacy deterministic tests.
     #[must_use]
-    #[allow(dead_code)] // used by tests and by the wiring slice
     pub fn with_chat<F>(mut self, chat: F) -> Self
     where
         F: Fn(&str, &[ChatMessage]) -> Result<String, HostError> + Send + Sync + 'static,
@@ -199,7 +198,6 @@ impl WorkflowHostConfig {
 
     /// Override the ask concurrency cap (`0` is clamped to `1`).
     #[must_use]
-    #[allow(dead_code)] // used by tests and by the wiring slice
     pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
         self.max_concurrency = max_concurrency;
         self
@@ -207,7 +205,6 @@ impl WorkflowHostConfig {
 
     /// Override the read/list/diff cap.
     #[must_use]
-    #[allow(dead_code)] // used by tests and by the wiring slice
     pub fn with_max_read_bytes(mut self, max_read_bytes: usize) -> Self {
         self.max_read_bytes = max_read_bytes.max(1);
         self
@@ -215,7 +212,6 @@ impl WorkflowHostConfig {
 
     /// Override the `world.run` capture cap.
     #[must_use]
-    #[allow(dead_code)] // settings-driven overrides are a wave-3 concern
     pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
         self.max_output_bytes = max_output_bytes.max(1);
         self
@@ -223,7 +219,6 @@ impl WorkflowHostConfig {
 
     /// Override the glob/grep item cap.
     #[must_use]
-    #[allow(dead_code)] // used by tests and by the wiring slice
     pub fn with_max_items(mut self, max_items: usize) -> Self {
         self.max_items = max_items.max(1);
         self
@@ -231,7 +226,6 @@ impl WorkflowHostConfig {
 
     /// Override the default `world.run` timeout.
     #[must_use]
-    #[allow(dead_code)] // settings-driven overrides are a wave-3 concern
     pub fn with_default_timeout_ms(mut self, default_timeout_ms: u64) -> Self {
         self.default_timeout_ms = default_timeout_ms;
         self

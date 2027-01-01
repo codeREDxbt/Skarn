@@ -370,10 +370,6 @@ impl SkarnRuntime {
         let is_active = self
             .workspace_root_path()
             .is_some_and(|root| skarn_decision::same_path(&root, &normalized));
-        if is_active {
-            self.trust.set_trusted(true);
-            self.sessions.set_queue_allowed(true);
-        }
         self.layout_store
             .save_settings(&settings)
             .map_err(|error| ProtocolErrorDto {
@@ -382,6 +378,9 @@ impl SkarnRuntime {
                 retryable: true,
                 ..Default::default()
             })?;
+        if is_active {
+            self.trust.set_trusted(true);
+        }
         drop(_settings_io);
         self.sync_decision_settings_view(&settings);
         if is_active {

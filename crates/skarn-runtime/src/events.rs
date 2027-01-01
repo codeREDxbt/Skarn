@@ -495,8 +495,7 @@ impl AgentsProjection {
     }
 }
 
-/// Replay helper retained for the event-stream slice; the empty shell has no producer yet.
-#[allow(dead_code)]
+/// Replay events strictly after the supplied sequence.
 pub fn replay_after(
     events: &[EventEnvelope<FrontendEvent>],
     sequence: u64,

@@ -44,17 +44,19 @@ impl SkarnRuntime {
             .recent_projects
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let norm_new = skarn_fs::strip_verbatim_prefix(path_str.trim())
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
-        guard.retain(|entry| {
-            skarn_fs::strip_verbatim_prefix(entry.path.trim())
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_ascii_lowercase()
-                != norm_new
-        });
+        #[cfg(windows)]
+        {
+            let key = |path: &str| {
+                skarn_fs::strip_verbatim_prefix(path.trim())
+                    .replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase()
+            };
+            let new_key = key(&path_str);
+            guard.retain(|entry| key(&entry.path) != new_key);
+        }
+        #[cfg(not(windows))]
+        guard.retain(|entry| entry.path != path_str);
         guard.insert(
             0,
             RecentProjectDto {
@@ -81,7 +83,7 @@ impl SkarnRuntime {
         self.terminals.close_all();
         // The old root's servers must die before the new workspace becomes
         // visible; `reset_lsp` also invalidates any event still in flight.
-        self.reset_lsp();
+        self.begin_workspace_switch();
         let root = workspace.root().to_path_buf();
         let ws_id = workspace_id_for(&root);
         self.record_recent_project(&root);
@@ -129,7 +131,7 @@ impl SkarnRuntime {
         // workspace removes its snapshot instead of leaving a stale one.
         self.hot_exit_save_sync();
         self.terminals.close_all();
-        self.reset_lsp();
+        self.begin_workspace_switch();
         self.trust.set_workspace_local_only(None);
         let global_trusted = self
             .layout_store
@@ -155,15 +157,24 @@ impl SkarnRuntime {
             .clear();
     }
 
+    // Withdraw the published root before shutdown. Lazy LSP start stays
+    // disabled until the new workspace and its trust state are both installed.
+    pub(super) fn begin_workspace_switch(&self) {
+        self.workspace_root
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.reset_lsp();
+    }
+
     /// Invalidate and drop the language-server bridge. The epoch bump makes
     /// any event the old manager already queued a no-op.
     pub(super) fn reset_lsp(&self) {
-        self.lsp_epoch.fetch_add(1, Ordering::SeqCst);
-        let previous = self
-            .lsp
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let previous = {
+            let mut guard = self.lsp.lock().unwrap_or_else(|p| p.into_inner());
+            self.lsp_epoch.fetch_add(1, Ordering::SeqCst);
+            guard.take()
+        };
         if let Some(bridge) = previous {
             bridge.shutdown();
         }
@@ -433,43 +444,33 @@ impl SkarnRuntime {
 
     /// [`Self::with_lsp`] with a value. `None` means no workspace was open.
     pub(super) fn with_lsp_result<T>(&self, action: impl FnOnce(&LspBridge) -> T) -> Option<T> {
-        // Untrusted workspaces must never auto-spawn language servers.
+        let started_at = self.lsp_epoch.load(Ordering::SeqCst);
+        let root = self.workspace_root_hint()?;
+        let mut guard = self.lsp.lock().unwrap_or_else(|poison| poison.into_inner());
+        if self.lsp_epoch.load(Ordering::SeqCst) != started_at {
+            return None;
+        }
         if !self.trust.is_trusted() {
             return None;
         }
-        // A concurrent OpenFolderAt/CloseFolder can race this lazy start.
-        // Re-check the root and epoch under the bridge lock: once we hold it,
-        // `reset_lsp` cannot run, so a bridge we create here belongs to the
-        // workspace the shell currently reports.
-        for _ in 0..3 {
-            let root = self.workspace_root_path()?;
-            let started_at = self.lsp_epoch.load(Ordering::SeqCst);
-            let mut guard = self.lsp.lock().unwrap_or_else(|poison| poison.into_inner());
-            if self.workspace_root_path().as_ref() != Some(&root)
-                || self.lsp_epoch.load(Ordering::SeqCst) != started_at
-            {
-                continue;
-            }
-            if guard.is_none() {
-                let log = Arc::clone(&self.log);
-                let epoch = Arc::clone(&self.lsp_epoch);
-                let emit: crate::lsp_bridge::Emit = Arc::new(move |event| {
-                    // A bridge from a workspace that has since been switched or
-                    // closed must not record anything against the new epoch.
-                    if epoch.load(Ordering::SeqCst) != started_at {
-                        return;
-                    }
-                    log.record(event, None);
-                });
-                *guard = Some(LspBridge::start_with_paths(
-                    root.clone(),
-                    emit,
-                    self.lsp_paths.clone(),
-                ));
-            }
-            return guard.as_ref().map(action);
+        if guard.is_none() {
+            let log = Arc::clone(&self.log);
+            let epoch = Arc::clone(&self.lsp_epoch);
+            let emit: crate::lsp_bridge::Emit = Arc::new(move |event| {
+                // A bridge from a workspace that has since been switched or
+                // closed must not record anything against the new epoch.
+                if epoch.load(Ordering::SeqCst) != started_at {
+                    return;
+                }
+                log.record(event, None);
+            });
+            *guard = Some(LspBridge::start_with_paths(
+                root,
+                emit,
+                self.lsp_paths.clone(),
+            ));
         }
-        None
+        guard.as_ref().map(action)
     }
 
     /// Restart one language server for the open workspace.

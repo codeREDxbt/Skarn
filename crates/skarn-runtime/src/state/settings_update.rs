@@ -306,69 +306,6 @@ impl SkarnRuntime {
             }
             decision_changed = true;
         }
-        let mut trust_changed_to = None;
-        if let Some(trusted) = patch.workspace_trusted {
-            settings.agent.workspace_trusted = trusted;
-            if let Some(root) = self.workspace_root_path() {
-                if trusted {
-                    settings.trust_workspace(&root);
-                } else {
-                    settings.revoke_workspace_trust(&root);
-                }
-            }
-            self.trust.set_trusted(trusted);
-            self.sessions.set_queue_allowed(true);
-            if !trusted {
-                self.sessions.revoke_live_trust();
-                self.reset_lsp();
-            }
-            trust_changed_to = Some(trusted);
-        }
-        if let Some(local_only) = patch.local_only {
-            settings.agent.local_only = local_only;
-            self.trust.set_global_local_only(local_only);
-        }
-        if let Some(ws_id) = self.current_workspace_id() {
-            let mut overrides = load_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id);
-            let mut write_override = false;
-            if patch.clear_workspace_local_only == Some(true) {
-                overrides.local_only = None;
-                self.trust.set_workspace_local_only(None);
-                write_override = true;
-            } else if let Some(ws_local_only) = patch.workspace_local_only {
-                overrides.local_only = Some(ws_local_only);
-                self.trust.set_workspace_local_only(Some(ws_local_only));
-                write_override = true;
-            }
-            if let Some(ref dp) = patch.decision_providers {
-                if dp.clear_workspace_provider_order == Some(true) {
-                    overrides.provider_order = None;
-                    self.sessions.set_workspace_provider_order(None);
-                    write_override = true;
-                } else if let Some(ref ws_order) = dp.workspace_provider_order {
-                    let normalized = normalize_provider_order(ws_order)?;
-                    overrides.provider_order = Some(normalized.clone());
-                    self.sessions.set_workspace_provider_order(Some(normalized));
-                    write_override = true;
-                }
-            }
-            if write_override {
-                save_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id, &overrides)
-                    .map_err(|error| ProtocolErrorDto {
-                        code: "settings_save_failed".into(),
-                        message: format!("Failed to save workspace override: {error}"),
-                        retryable: true,
-                        ..Default::default()
-                    })?;
-            }
-        }
-        if let Some(disabled) = disabled_providers {
-            settings.skarn.disabled_providers = disabled;
-        }
-        let plane_binaries_changed = patch.plane_binaries.is_some();
-        if let Some(ref overrides_dto) = patch.plane_binaries {
-            settings.plane_binaries = plane_binaries_from_dto(overrides_dto);
-        }
         if let Some(ref raw_root) = patch.plane_install_root {
             let sanitized = skarn_settings::sanitize_plane_install_root(Some(raw_root.as_str()));
             if let Some(ref path_str) = sanitized {
@@ -381,6 +318,58 @@ impl SkarnRuntime {
                 }
             }
             settings.plane_install_root = sanitized;
+        }
+        let mut pending_overrides = None;
+        if let Some(trusted) = patch.workspace_trusted {
+            settings.agent.workspace_trusted = trusted;
+            if let Some(root) = self.workspace_root_path() {
+                if trusted {
+                    settings.trust_workspace(&root);
+                } else {
+                    settings.revoke_workspace_trust(&root);
+                }
+            }
+        }
+        if let Some(local_only) = patch.local_only {
+            settings.agent.local_only = local_only;
+        }
+        if let Some(ws_id) = self.current_workspace_id() {
+            let mut overrides = load_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id);
+            let mut write_override = false;
+            if patch.clear_workspace_local_only == Some(true) {
+                overrides.local_only = None;
+                write_override = true;
+            } else if let Some(ws_local_only) = patch.workspace_local_only {
+                overrides.local_only = Some(ws_local_only);
+                write_override = true;
+            }
+            if let Some(ref dp) = patch.decision_providers {
+                if dp.clear_workspace_provider_order == Some(true) {
+                    overrides.provider_order = None;
+                    write_override = true;
+                } else if let Some(ref ws_order) = dp.workspace_provider_order {
+                    let normalized = normalize_provider_order(ws_order)?;
+                    overrides.provider_order = Some(normalized);
+                    write_override = true;
+                }
+            }
+            if write_override {
+                save_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id, &overrides)
+                    .map_err(|error| ProtocolErrorDto {
+                        code: "settings_save_failed".into(),
+                        message: format!("Failed to save workspace override: {error}"),
+                        retryable: true,
+                        ..Default::default()
+                    })?;
+                pending_overrides = Some(overrides);
+            }
+        }
+        if let Some(disabled) = disabled_providers {
+            settings.skarn.disabled_providers = disabled;
+        }
+        let plane_binaries_changed = patch.plane_binaries.is_some();
+        if let Some(ref overrides_dto) = patch.plane_binaries {
+            settings.plane_binaries = plane_binaries_from_dto(overrides_dto);
         }
         if let Some(last_plane) = next_last_execution_plane {
             settings.last_execution_plane = last_plane;
@@ -396,6 +385,22 @@ impl SkarnRuntime {
                 retryable: true,
                 ..Default::default()
             })?;
+        // Publish live permissions only after validation and persistence succeed.
+        if let Some(trusted) = patch.workspace_trusted {
+            self.trust.set_trusted(trusted);
+            if !trusted {
+                self.sessions.revoke_live_trust();
+                self.reset_lsp();
+            }
+        }
+        if let Some(local_only) = patch.local_only {
+            self.trust.set_global_local_only(local_only);
+        }
+        if let Some(overrides) = pending_overrides {
+            self.trust.set_workspace_local_only(overrides.local_only);
+            self.sessions
+                .set_workspace_provider_order(overrides.provider_order);
+        }
         drop(_settings_io);
         if let Some(mode) = patch.startup_mode {
             *self
@@ -426,7 +431,7 @@ impl SkarnRuntime {
             );
         }
 
-        if let Some(trusted) = trust_changed_to {
+        if let Some(trusted) = patch.workspace_trusted {
             if let Some(root) = self.workspace_root_path() {
                 let rules_dto = self.sessions.load_and_cache_rules(&root, trusted);
                 self.record_event(FrontendEvent::RulesLoaded(rules_dto), request_id.clone());

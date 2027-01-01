@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::cli_process::{
-    looks_like_auth_error, parse_jsonrpc_frame, read_bounded_line, write_json_line, BoundedLine,
+    looks_like_auth_error, parse_jsonrpc_frame, read_frame, write_json_line, BoundedLine,
     JsonRpcFrame, CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
 };
 use crate::plane::emit_launch_state;
@@ -301,6 +301,7 @@ pub(super) async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option
         ),
     };
     let mut cancelled = false;
+    let mut consumed = 0;
     let mut cancel_deadline: Option<tokio::time::Instant> = None;
     let mut keep_conn = true;
     let mut turn_error: Option<ProtocolErrorDto> = None;
@@ -318,7 +319,8 @@ pub(super) async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option
             changed = ctx.cancel_rx.changed(), if !cancelled => {
                 if changed.is_ok() && *ctx.cancel_rx.borrow() {
                     cancelled = true;
-                    cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE_WINDOW);
+                    let deadline = tokio::time::Instant::now() + CANCEL_GRACE_WINDOW;
+                    cancel_deadline = Some(deadline);
                     for (approval_id, (rpc_id, options)) in std::mem::take(&mut pending_permissions) {
                         ctx.shared
                             .approvals
@@ -331,7 +333,7 @@ pub(super) async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option
                             "id": rpc_id,
                             "result": build_acp_permission_response(&options, DecisionDto::Stop),
                         });
-                        let _ = write_json_line(&mut conn.stdin, &resp).await;
+                        let _ = crate::cli_process::write_cancel_frame(&mut conn.stdin, &resp, deadline).await;
                     }
                     let cancel_notif = json!({
                         "jsonrpc": "2.0",
@@ -340,7 +342,10 @@ pub(super) async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option
                             "sessionId": conn.acp_session_id,
                         }
                     });
-                    let _ = write_json_line(&mut conn.stdin, &cancel_notif).await;
+                    if crate::cli_process::write_cancel_frame(&mut conn.stdin, &cancel_notif, deadline).await.is_err() {
+                        keep_conn = false;
+                        break;
+                    }
                 }
             }
             _ = cancel_sleep, if cancelled => {
@@ -388,7 +393,7 @@ pub(super) async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option
                     ctx.session_id.clone(),
                 );
             }
-            line_res = read_bounded_line(&mut conn.stdout, &mut buf, MAX_STDIO_LINE_BYTES) => {
+            line_res = read_frame(&mut conn.stdout, &mut buf, &mut consumed, MAX_STDIO_LINE_BYTES) => {
                 match line_res {
                     Ok(BoundedLine::Eof) => {
                         keep_conn = false;

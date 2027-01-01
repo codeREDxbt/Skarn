@@ -40,6 +40,18 @@
 //! Every failure is a typed [`ProtocolErrorDto`]: `invalid_terminal_size`,
 //! `terminal_limit`, `terminal_not_found`, `terminal_cwd_unavailable`,
 
+#[cfg(any(windows, unix))]
+use skarn_protocol::TerminalOutputDto;
+#[cfg(any(windows, unix))]
+use std::{
+    io::Read,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Instant,
+};
+
 mod batcher;
 mod env;
 #[cfg(not(any(windows, unix)))]
@@ -77,7 +89,6 @@ pub(crate) const MAX_INPUT_BYTES: usize = 64 * 1024;
 /// How long `close`/`close_all` wait for a killed tree to be reaped before
 /// returning. The kill is already issued at that point; the wait only makes
 /// `close` a proof of teardown instead of a signal.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const CLOSE_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// ConPTY size bounds (a zero would make the console invalid).
 pub(crate) const MIN_TERMINAL_COLS: u16 = 1;
@@ -181,4 +192,58 @@ pub(crate) fn workspace_cwd(root: &Path) -> Result<std::path::PathBuf, ProtocolE
         });
     }
     Ok(clean)
+}
+
+#[cfg(any(windows, unix))]
+fn emit_chunks(emit: &Emit, terminal_id: &str, chunks: Vec<String>) {
+    for chunk in chunks {
+        emit(FrontendEvent::TerminalOutput(TerminalOutputDto {
+            terminal_id: terminal_id.to_string(),
+            data: chunk,
+        }));
+    }
+}
+
+#[cfg(any(windows, unix))]
+fn flush_pending(pending: &Mutex<OutputBatcher>, emit: &Emit, terminal_id: &str) {
+    let chunks = pending
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .flush(Instant::now());
+    emit_chunks(emit, terminal_id, chunks);
+}
+
+#[cfg(any(windows, unix))]
+fn read_output(
+    mut reader: Box<dyn Read + Send>,
+    terminal_id: String,
+    emit: Emit,
+    pending: Arc<Mutex<OutputBatcher>>,
+    stop: Arc<AtomicBool>,
+    reader_done: Arc<AtomicBool>,
+) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        #[cfg(unix)]
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            // Keep draining ConPTY while ClosePseudoConsole flushes its output.
+            // Otherwise a full pipe can block the master handle's destructor.
+            Ok(_) if stop.load(Ordering::SeqCst) => continue,
+            Ok(read) => {
+                let chunks = {
+                    let mut batcher = pending.lock().unwrap_or_else(|poison| poison.into_inner());
+                    batcher.push(&buffer[..read], Instant::now())
+                };
+                emit_chunks(&emit, &terminal_id, chunks);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    flush_pending(&pending, &emit, &terminal_id);
+    reader_done.store(true, Ordering::SeqCst);
 }

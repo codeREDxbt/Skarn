@@ -1569,6 +1569,26 @@ mod cases {
     // ------------------------------------------------------------------
 
     #[test]
+    fn stale_boot_probe_cannot_disconnect_a_new_connection() {
+        crate::async_rt::block_on(async {
+            let server = MockServer::start().await;
+            let state = DesktopState::with_settings(gateway_settings(server.uri()));
+            let engine = state.sessions();
+            let probe = engine.connect_probe(state.event_log());
+            tokio::pin!(probe);
+            tokio::select! {
+                biased;
+                _ = &mut probe => panic!("probe finished before the request was sent"),
+                _ = std::future::ready(()) => {}
+            }
+            engine.set_connection(ConnectionStatus::Connected);
+            assert!(!probe.await);
+            assert_eq!(engine.connection(), ConnectionStatus::Connected);
+            assert!(state.events_after(0).is_empty());
+        });
+    }
+
+    #[test]
     fn boot_probe_announces_models_and_connection() {
         let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
@@ -3008,6 +3028,35 @@ mod cases {
     }
 
     #[test]
+    fn delete_with_unavailable_keyring_cannot_resurrect_a_session() {
+        let root = tempfile::tempdir().unwrap();
+        let key = Arc::new(Mutex::new(Ok(None)));
+        let engine = SessionEngine::new(EngineConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            active_model: None,
+            agent: skarn_settings::AgentSettings::default(),
+            key_source: ApiKeySource::Mutable(Arc::clone(&key)),
+        });
+        engine.set_workspace_root(Some(root.path().to_owned()));
+        let id = engine.new_session().unwrap();
+        let store = AgentSessionStore::new(root.path());
+        assert!(store.exists(id.as_str()));
+        *key.lock().unwrap() = Err(ProtocolErrorDto::new(
+            "keyring_unavailable",
+            "offline",
+            true,
+        ));
+        assert_eq!(
+            engine.record_tool_calls(&id, vec![]),
+            Err(TranscriptAppend::Queued)
+        );
+        engine.delete_session(&id).unwrap();
+        *key.lock().unwrap() = Ok(None);
+        engine.flush_session(&id);
+        assert!(!store.session_dir(id.as_str()).unwrap().exists());
+    }
+
+    #[test]
     fn keyring_failure_queues_tool_records_and_retries_in_order() {
         let root = temp_workspace("queued-tool-records");
         let key = Arc::new(Mutex::new(Ok(Some("secret".to_owned()))));
@@ -3042,16 +3091,26 @@ mod cases {
             engine.record_tool_result(&session_id, &skarn_ai::ToolResult::success("call-1", "ok")),
             Err(TranscriptAppend::Queued)
         );
-        assert_eq!(engine.pending_transcript.lock().unwrap().len(), 2);
+        assert_eq!(engine.metadata_io.lock().unwrap().len(), 2);
         assert!(store
             .load_transcript(session_id.as_str())
             .unwrap()
             .entries
             .is_empty());
-        // The key comes back: the retry writes both records, call before result.
+        let other = tempfile::tempdir().unwrap();
+        engine.set_workspace_root(Some(other.path().to_owned()));
+        assert_eq!(
+            engine.record_tool_calls(&session_id, vec![]),
+            Err(TranscriptAppend::Failed)
+        );
+        // Recovery after a switch must still target the original store.
         *key.lock().unwrap() = Ok(Some("secret".to_owned()));
         engine.persist_pending_transcript().unwrap();
-        assert!(engine.pending_transcript.lock().unwrap().is_empty());
+        assert!(engine.metadata_io.lock().unwrap().is_empty());
+        assert!(!AgentSessionStore::new(other.path())
+            .session_dir(session_id.as_str())
+            .unwrap()
+            .exists());
         let entries = store.load_transcript(session_id.as_str()).unwrap().entries;
         let order: Vec<&str> = entries
             .iter()
@@ -3247,6 +3306,34 @@ mod cases {
     }
 
     #[test]
+    fn idle_subagent_relay_does_not_retain_the_engine() {
+        let state = DesktopState::with_settings(skarn_settings::Settings::default());
+        let engine = state.sessions();
+        let weak = Arc::downgrade(&engine);
+        let log = state.event_log();
+        let rx = engine.subagent_events.lock().unwrap().take().unwrap();
+        crate::async_rt::block_on(async {
+            let relay = subagent_relay(SubagentRelayCtx {
+                log,
+                engine: weak.clone(),
+                events_rx: rx,
+            });
+            tokio::pin!(relay);
+            tokio::select! {
+                biased;
+                _ = &mut relay => panic!("relay exited before owner drop"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(engine);
+            drop(state);
+            assert!(weak.upgrade().is_none());
+            tokio::time::timeout(Duration::from_secs(2), relay)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
     fn overflow_cancellation_is_relayed_after_queue_drains() {
         let state = DesktopState::with_settings(skarn_settings::Settings::default());
         let log = Arc::new(EventLog::new(state.core_instance_id()));
@@ -3285,7 +3372,7 @@ mod cases {
         let rx = engine.subagent_events.lock().unwrap().take().unwrap();
         let task = crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
-            engine,
+            engine: Arc::downgrade(&engine),
             events_rx: rx,
         }));
         let deadline = Instant::now() + TEST_TIMEOUT;
@@ -3354,7 +3441,7 @@ mod cases {
         drop(tx);
         crate::async_rt::block_on(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
-            engine: Arc::clone(&engine),
+            engine: Arc::downgrade(&engine),
             events_rx: rx,
         }));
         assert!(log.events_after(0).is_empty());
@@ -3391,7 +3478,7 @@ mod cases {
         drop(tx);
         let task = crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
-            engine,
+            engine: Arc::downgrade(&engine),
             events_rx: rx,
         }));
         std::thread::sleep(Duration::from_millis(250));
@@ -3415,7 +3502,7 @@ mod cases {
         let (tx, rx) = mpsc::channel(256);
         let task = crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
-            engine,
+            engine: Arc::downgrade(&engine),
             events_rx: rx,
         }));
         let activity = |text: &str, sequence| {
@@ -3502,7 +3589,7 @@ mod cases {
         drop(tx);
         crate::async_rt::block_on(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
-            engine,
+            engine: Arc::downgrade(&engine),
             events_rx: rx,
         }));
         let events = log.events_after(0);
@@ -3556,7 +3643,7 @@ mod cases {
         let (tx, rx) = mpsc::channel(256);
         let task = crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
-            engine,
+            engine: Arc::downgrade(&engine),
             events_rx: rx,
         }));
         for (child, message, sequence, text) in [
@@ -3637,7 +3724,7 @@ mod cases {
         let (tx, rx) = mpsc::channel(256);
         crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
-            engine: Arc::clone(&engine),
+            engine: Arc::downgrade(&engine),
             events_rx: rx,
         }));
         tx.try_send(skarn_ai::SubagentEvent::Activity(

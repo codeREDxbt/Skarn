@@ -20,6 +20,28 @@ mod cases {
         OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
 
+    #[test]
+    fn capture_drains_both_pipes_without_waiting_for_open_writers() {
+        use super::super::{windows::drain_pipe, windows_handles::StdioHandles};
+        use std::io::Write;
+        let pipes = StdioHandles::create().unwrap();
+        let mut out = pipes.out_read.into_file();
+        let mut err = pipes.err_read.into_file();
+        let mut out_writer = pipes.out_write.into_file();
+        let mut err_writer = pipes.err_write.into_file();
+        out_writer.write_all(b"abc").unwrap();
+        err_writer.write_all(b"defghi").unwrap();
+        let mut budget = 5;
+        let mut captured = Vec::new();
+        assert!(drain_pipe(&mut out, &mut captured, &mut budget).unwrap());
+        assert!(drain_pipe(&mut err, &mut captured, &mut budget).unwrap());
+        assert_eq!(captured, b"abcde");
+        assert_eq!(budget, 0);
+        assert!(!drain_pipe(&mut err, &mut captured, &mut budget).unwrap());
+        drop(err_writer);
+        assert!(!drain_pipe(&mut err, &mut captured, &mut budget).unwrap());
+    }
+
     fn powershell() -> &'static str {
         if skarn_core::hidden_std_command("pwsh")
             .args(["-NoProfile", "-Command", "exit 0"])

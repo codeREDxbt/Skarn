@@ -71,7 +71,6 @@ impl Workspace {
     }
 
     /// Stage 3: whether `rel_path` currently has an open dirty editor buffer.
-    #[allow(dead_code)]
     pub fn has_dirty_buffer(&self, rel_path: &str) -> bool {
         self.buffer_snapshot_for_path(rel_path)
             .is_some_and(|b| b.dirty)
@@ -175,7 +174,6 @@ impl Workspace {
     }
 
     /// Return one open buffer by id.
-    #[allow(dead_code)]
     pub fn buffer(&self, id: &skarn_protocol::BufferId) -> WsResult<BufferSnapshotDto> {
         self.buffers_lock()
             .values()

@@ -271,9 +271,11 @@ pub fn save_cached_usage(
         uuid::Uuid::new_v4()
     );
     let tmp_path = cache_path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, json)?;
-    std::fs::rename(&tmp_path, cache_path)?;
-    Ok(())
+    std::fs::write(&tmp_path, json)
+        .and_then(|()| std::fs::rename(&tmp_path, cache_path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+        })
 }
 
 #[cfg(test)]
@@ -327,6 +329,17 @@ mod tests {
             parse_timestamp_epoch_secs(&serde_json::json!("1970-01-01T02:00:00+02:00")),
             Some(0)
         );
+    }
+
+    #[test]
+    fn failed_cache_replace_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("occupied");
+        std::fs::create_dir(&target).unwrap();
+        let snapshot = PlaneUsageSnapshotDto::unsupported(PlaneId::claude_agent_cli(), "test");
+        assert!(save_cached_usage(&target, &snapshot).is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        assert!(target.is_dir());
     }
 
     #[test]

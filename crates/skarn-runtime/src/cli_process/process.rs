@@ -7,7 +7,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use super::discovery::{canonical_cwd_path, is_windows_batch_shim};
-use super::stdio::{finish_stderr_drain, spawn_stderr_drain, StderrRing};
+use super::stdio::{finish_pipe_task, finish_stderr_drain, spawn_stderr_drain, StderrRing};
 use super::STDERR_DRAIN_GRACE;
 
 /// Grace period given to a Unix process group after `SIGTERM` before `SIGKILL`.
@@ -68,10 +68,8 @@ pub async fn run_bounded_cli_probe(
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
-            let stdout_text = tokio::time::timeout(STDERR_DRAIN_GRACE, stdout_task)
+            let stdout_text = finish_pipe_task(stdout_task, STDERR_DRAIN_GRACE)
                 .await
-                .ok()
-                .and_then(Result::ok)
                 .unwrap_or_default();
             let stderr_text = finish_stderr_drain(stderr_task, &stderr_ring).await;
             Ok(BoundedProbeOutput {
@@ -106,7 +104,7 @@ pub async fn run_bounded_cli_probe(
 /// Spawned external CLI / ACP child process with cross-platform process-tree
 /// ownership and guaranteed teardown on cancel or drop.
 pub struct ManagedChild {
-    child: Option<Child>,
+    child: Child,
     pid: Option<u32>,
     #[cfg(windows)]
     job: Option<crate::workflows_process::ProcessTree>,
@@ -188,7 +186,7 @@ impl ManagedChild {
         };
 
         Ok(Self {
-            child: Some(child),
+            child,
             pid,
             #[cfg(windows)]
             job,
@@ -201,22 +199,19 @@ impl ManagedChild {
     }
 
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.as_mut().and_then(|c| c.stdin.take())
+        self.child.stdin.take()
     }
 
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.as_mut().and_then(|c| c.stdout.take())
+        self.child.stdout.take()
     }
 
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child.as_mut().and_then(|c| c.stderr.take())
+        self.child.stderr.take()
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        let Some(child) = self.child.as_mut() else {
-            return Ok(None);
-        };
-        let status = child.try_wait()?;
+        let status = self.child.try_wait()?;
         if status.is_some() {
             self.reaped = true;
         }
@@ -224,13 +219,7 @@ impl ManagedChild {
     }
 
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        let Some(child) = self.child.as_mut() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "child handle already taken",
-            ));
-        };
-        let status = child.wait().await?;
+        let status = self.child.wait().await?;
         self.reaped = true;
         Ok(status)
     }
@@ -248,56 +237,23 @@ impl ManagedChild {
             if let Some(pid) = self.pid {
                 let _ = tokio::task::spawn_blocking(move || taskkill_windows_tree(pid)).await;
             }
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.kill().await;
-                let _ = tokio::time::timeout(PROCESS_TEARDOWN_TIMEOUT, child.wait()).await;
-            }
-            self.reaped = true;
         }
         #[cfg(unix)]
-        {
-            if let Some(pid) = self.pid {
-                if pid > 1 {
-                    // Send SIGTERM to the entire child process group (`-pid`).
-                    // SAFETY: `pid` is a positive child pid returned by `spawn`
-                    // with `process_group(0)`, so `-pid` targets only that group.
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGTERM);
-                    }
-                }
+        if let Some(pid) = self.pid.filter(|&pid| pid > 1) {
+            // Keep the leader unreaped until escalation so its group id
+            // cannot be reused while a descendant ignores SIGTERM.
+            // SAFETY: spawn created this child's dedicated process group.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGTERM);
             }
-            let deadline = tokio::time::Instant::now() + SIGTERM_GRACE_WINDOW;
-            while tokio::time::Instant::now() < deadline {
-                if let Some(child) = self.child.as_mut() {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        self.reaped = true;
-                        return;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            if let Some(pid) = self.pid {
-                if pid > 1 {
-                    // SAFETY: same dedicated process group owned by this child.
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                    }
-                }
-            }
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.kill().await;
-                let _ = tokio::time::timeout(PROCESS_TEARDOWN_TIMEOUT, child.wait()).await;
-            }
-            self.reaped = true;
+            tokio::time::sleep(SIGTERM_GRACE_WINDOW).await;
+            terminate_pid_tree_sync(pid);
         }
-        #[cfg(not(any(windows, unix)))]
-        {
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.kill().await;
-                let _ = tokio::time::timeout(PROCESS_TEARDOWN_TIMEOUT, child.wait()).await;
-            }
-            self.reaped = true;
-        }
+        let _ = self.child.start_kill();
+        self.reaped = matches!(
+            tokio::time::timeout(PROCESS_TEARDOWN_TIMEOUT, self.child.wait()).await,
+            Ok(Ok(_))
+        );
     }
 }
 
@@ -326,11 +282,8 @@ impl Drop for ManagedChild {
                 }
             }
         }
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
-            let _ = child.try_wait();
-        }
-        self.reaped = true;
+        let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
     }
 }
 

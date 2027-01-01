@@ -11,9 +11,33 @@ use crate::cli_process::{
 use crate::state::EventLog;
 
 use super::login::{
-    extract_oauth_url_from_line, line_hints_oauth_prompt, LoginStreamEvent, PlaneLoginController,
-    PlaneLoginTimeouts, MAX_LOGIN_LINE_BYTES,
+    extract_oauth_url_from_line, line_hints_oauth_prompt, PlaneLoginController, PlaneLoginTimeouts,
+    MAX_LOGIN_LINE_BYTES,
 };
+
+async fn drain_login_stream(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    tx: tokio::sync::mpsc::Sender<(bool, String)>,
+    ring: StderrRing,
+    is_stderr: bool,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::with_capacity(1024);
+    while let Ok(frame) = read_bounded_line(&mut reader, &mut buf, MAX_LOGIN_LINE_BYTES).await {
+        match frame {
+            BoundedLine::TooLong(_) => continue,
+            BoundedLine::Eof => break,
+            BoundedLine::Line(line) => {
+                ring.push(line.as_bytes());
+                ring.push(b"\n");
+                // After URL discovery only the bounded diagnostic tail is needed.
+                if !tx.is_closed() {
+                    let _ = tx.send((is_stderr, line)).await;
+                }
+            }
+        }
+    }
+}
 
 impl PlaneLoginController {
     #[allow(clippy::too_many_arguments)]
@@ -95,52 +119,25 @@ impl PlaneLoginController {
             return;
         };
 
-        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<LoginStreamEvent>(64);
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel(64);
         let stdout_ring = StderrRing::new();
         let stderr_ring = StderrRing::new();
         let stdout_task = child.take_stdout().map(|stdout| {
-            let tx = line_tx.clone();
-            let ring = stdout_ring.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout);
-                let mut buf = Vec::with_capacity(1024);
-                while let Ok(BoundedLine::Line(line)) =
-                    read_bounded_line(&mut reader, &mut buf, MAX_LOGIN_LINE_BYTES).await
-                {
-                    ring.push(line.as_bytes());
-                    ring.push(b"\n");
-                    let _ = tx
-                        .send(LoginStreamEvent::Line {
-                            is_stderr: false,
-                            line,
-                        })
-                        .await;
-                }
-                let _ = tx.send(LoginStreamEvent::Closed).await;
-            })
+            tokio::spawn(drain_login_stream(
+                stdout,
+                line_tx.clone(),
+                stdout_ring.clone(),
+                false,
+            ))
         });
         let stderr_task = child.take_stderr().map(|stderr| {
-            let tx = line_tx.clone();
-            let ring = stderr_ring.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut buf = Vec::with_capacity(1024);
-                while let Ok(BoundedLine::Line(line)) =
-                    read_bounded_line(&mut reader, &mut buf, MAX_LOGIN_LINE_BYTES).await
-                {
-                    ring.push(line.as_bytes());
-                    ring.push(b"\n");
-                    let _ = tx
-                        .send(LoginStreamEvent::Line {
-                            is_stderr: true,
-                            line,
-                        })
-                        .await;
-                }
-                let _ = tx.send(LoginStreamEvent::Closed).await;
-            })
+            tokio::spawn(drain_login_stream(
+                stderr,
+                line_tx,
+                stderr_ring.clone(),
+                true,
+            ))
         });
-        drop(line_tx);
 
         // Phase A: Wait for OAuth URL (bounded by `url_timeout`), or early exit.
         let mut saw_prompt_stdout = false;
@@ -149,7 +146,7 @@ impl PlaneLoginController {
         let mut exit_status: Option<std::process::ExitStatus> = None;
         let url_deadline = tokio::time::Instant::now() + timeouts.url_timeout;
         let mut cancelled = false;
-        let mut timed_out_msg: Option<String> = None;
+        let mut failure_message: Option<String> = None;
 
         while auth_url.is_none() && exit_status.is_none() {
             tokio::select! {
@@ -159,7 +156,7 @@ impl PlaneLoginController {
                     break;
                 }
                 _ = tokio::time::sleep_until(url_deadline) => {
-                    timed_out_msg = Some(format!(
+                    failure_message = Some(format!(
                         "Sign-in link did not appear within {}s. Click Try again.",
                         timeouts.url_timeout.as_secs()
                     ));
@@ -169,31 +166,21 @@ impl PlaneLoginController {
                     exit_status = status.ok();
                     break;
                 }
-                maybe_ev = line_rx.recv() => {
-                    match maybe_ev {
-                        Some(LoginStreamEvent::Line { is_stderr, line }) => {
-                            let hint = if is_stderr {
-                                &mut saw_prompt_stderr
-                            } else {
-                                &mut saw_prompt_stdout
-                            };
-                            if let Some(url) = extract_oauth_url_from_line(&line, *hint) {
-                                auth_url = Some(url);
-                                break;
-                            }
-                            if line_hints_oauth_prompt(&line) {
-                                *hint = true;
-                            }
-                        }
-                        Some(LoginStreamEvent::Closed) => {}
-                        None => {
-                            exit_status = child.wait().await.ok();
-                            break;
-                        }
+                // EOF disables this branch. Child exit, cancellation and the
+                // deadline must remain selectable even with both pipes closed.
+                Some((is_stderr, line)) = line_rx.recv() => {
+                    let hint = if is_stderr { &mut saw_prompt_stderr } else { &mut saw_prompt_stdout };
+                    if let Some(url) = extract_oauth_url_from_line(&line, *hint) {
+                        auth_url = Some(url);
+                        break;
+                    }
+                    if line_hints_oauth_prompt(&line) {
+                        *hint = true;
                     }
                 }
             }
         }
+        drop(line_rx);
 
         if cancelled {
             drop(stdin);
@@ -251,41 +238,30 @@ impl PlaneLoginController {
             }
 
             let idle_deadline = tokio::time::Instant::now() + timeouts.idle_timeout;
-            while exit_status.is_none() && submitted_code.is_none() && timed_out_msg.is_none() {
+            {
                 tokio::select! {
                     biased;
                     _ = &mut *cancel_rx => {
                         cancelled = true;
-                        break;
                     }
                     code_res = &mut code_rx => {
                         match code_res {
                             Ok(code) => {
                                 submitted_code = Some(code);
-                                break;
                             }
                             Err(_) => {
                                 cancelled = true;
-                                break;
                             }
                         }
                     }
                     _ = tokio::time::sleep_until(idle_deadline) => {
-                        timed_out_msg = Some(
+                        failure_message = Some(
                             "Sign-in timed out after waiting for a code. Click Try again."
                                 .to_owned(),
                         );
-                        break;
                     }
                     status = child.wait() => {
                         exit_status = status.ok();
-                        break;
-                    }
-                    maybe_ev = line_rx.recv() => {
-                        if maybe_ev.is_none() {
-                            exit_status = child.wait().await.ok();
-                            break;
-                        }
                     }
                 }
             }
@@ -310,58 +286,27 @@ impl PlaneLoginController {
             let mut payload = String::with_capacity(code.len() + 1);
             payload.push_str(code);
             payload.push('\n');
-            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+            // Include backpressured stdin in the verification deadline.
+            let verify = async {
+                stdin.write_all(payload.as_bytes()).await?;
+                stdin.flush().await?;
                 drop(stdin);
-                child.terminate_tree().await;
-                self.set_child_pid(&plane_id, generation, None);
-                if let Some(t) = stdout_task {
-                    t.abort();
+                child.wait().await
+            };
+            tokio::select! {
+                biased;
+                _ = &mut *cancel_rx => cancelled = true,
+                _ = tokio::time::sleep(timeouts.verify_timeout) => {
+                    failure_message = Some(format!(
+                        "Sign-in timed out after {}s while verifying. Click Try again.",
+                        timeouts.verify_timeout.as_secs()
+                    ));
                 }
-                if let Some(t) = stderr_task {
-                    t.abort();
-                }
-                if self.is_current(&plane_id, generation) {
-                    let msg = crate::plane_discovery::sanitize_login_diagnostic(
-                        &format!("Could not send code to sign-in process: {err}"),
-                        submitted_code.as_deref(),
-                    );
-                    self.finish_session(&plane_id, generation);
-                    updater.set_login_flow(
-                        &log,
-                        &plane_id,
-                        PlaneLoginFlowState::Failed { message: msg },
-                    );
-                }
-                return;
-            }
-            let _ = stdin.flush().await;
-            drop(stdin);
-
-            let verify_deadline = tokio::time::Instant::now() + timeouts.verify_timeout;
-            while exit_status.is_none() && timed_out_msg.is_none() {
-                tokio::select! {
-                    biased;
-                    _ = &mut *cancel_rx => {
-                        cancelled = true;
-                        break;
-                    }
-                    _ = tokio::time::sleep_until(verify_deadline) => {
-                        timed_out_msg = Some(format!(
-                            "Sign-in timed out after {}s while verifying. Click Try again.",
-                            timeouts.verify_timeout.as_secs()
-                        ));
-                        break;
-                    }
-                    status = child.wait() => {
-                        exit_status = status.ok();
-                        break;
-                    }
-                    maybe_ev = line_rx.recv() => {
-                        if maybe_ev.is_none() {
-                            exit_status = child.wait().await.ok();
-                            break;
-                        }
-                    }
+                result = verify => match result {
+                    Ok(status) => exit_status = Some(status),
+                    Err(error) => failure_message = Some(crate::plane_discovery::sanitize_login_diagnostic(
+                        &format!("Could not verify sign-in code: {error}"), Some(code),
+                    )),
                 }
             }
         } else {
@@ -381,7 +326,7 @@ impl PlaneLoginController {
             return;
         }
 
-        if let Some(timeout_msg) = timed_out_msg {
+        if let Some(timeout_msg) = failure_message {
             child.terminate_tree().await;
             self.set_child_pid(&plane_id, generation, None);
             if let Some(t) = stdout_task {
@@ -413,7 +358,6 @@ impl PlaneLoginController {
             Some(t) => finish_stderr_drain(t, &stdout_ring).await,
             None => String::new(),
         };
-        drop(line_rx);
 
         if !self.is_current(&plane_id, generation) {
             return;
@@ -467,4 +411,16 @@ impl PlaneLoginController {
             }
         }
     }
+}
+
+#[test]
+fn login_reader_skips_oversized_frames_and_reports_eof() {
+    crate::async_rt::block_on(async {
+        let mut input = vec![b'x'; MAX_LOGIN_LINE_BYTES + 1];
+        input.extend_from_slice(b"\nnext\n");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        drain_login_stream(input.as_slice(), tx, StderrRing::new(), false).await;
+        assert_eq!(rx.recv().await, Some((false, "next".to_owned())));
+        assert_eq!(rx.recv().await, None);
+    });
 }

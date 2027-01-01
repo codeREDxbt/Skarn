@@ -8,6 +8,69 @@ mod cases {
     use skarn_protocol::{PlaneUsageStatus, UsageWindowKind};
 
     #[test]
+    fn failed_launch_releases_its_cancellation_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::SkarnRuntime::from_settings_path_without_keyring(
+            dir.path().join("settings.json"),
+        );
+        let engine = runtime.sessions();
+        let session_id = engine.new_session().unwrap();
+        let mut spec = ExternalCliSpec::claude_agent();
+        let invalid = dir.path().join("invalid.exe");
+        std::fs::write(&invalid, b"invalid executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&invalid, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        spec.fixed_executable = Some(invalid);
+        let plane = ExternalCliPlane::new(spec);
+        let mut events = runtime.subscribe();
+        let id = RequestId::new("launch-failure").unwrap();
+        plane
+            .start_turn(
+                &engine,
+                PlaneTurnRequest {
+                    log: runtime.event_log(),
+                    retry: None,
+                    envelope_session: Some(session_id.clone()),
+                    request_id: id.clone(),
+                    workspace_root: Some(dir.path().to_owned()),
+                    payload: skarn_protocol::AgentRequestDto {
+                        session_id,
+                        prompt: "test".into(),
+                        mode: skarn_protocol::AgentModeDto::Review,
+                        model_id: None,
+                        reasoning_effort: None,
+                        system_instructions: None,
+                        temperature: None,
+                        editor_context: None,
+                        attachments: vec![],
+                        context_mentions: vec![],
+                    },
+                },
+            )
+            .unwrap();
+        crate::async_rt::block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if let Some(FrontendEvent::AgentTurnDone(done)) =
+                        event.envelope().map(|event| &event.payload)
+                    {
+                        assert_eq!(done.request_id, id);
+                        assert!(done.error.is_some());
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        });
+        assert!(plane.cancels.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn claude_agent_descriptor_follows_branding_and_capability_rules() {
         let spec = ExternalCliSpec::claude_agent();
         assert_eq!(spec.id.as_str(), "claude_agent_cli");

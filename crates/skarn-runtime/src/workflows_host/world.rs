@@ -2,7 +2,6 @@
 
 use std::{
     ffi::OsString,
-    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -14,8 +13,8 @@ use super::{
     cancelled_error,
     config::ALLOWED_ENV_VARS,
     process::{
-        audit_quiet_job, decode_process_text, join_capture, merge_containment, powershell_program,
-        spawn_capture, stop_process_tree, with_containment,
+        audit_quiet_job, decode_process_text, merge_containment, powershell_program,
+        stop_process_tree, with_containment,
     },
     WorkflowHost,
 };
@@ -65,15 +64,18 @@ impl WorkflowHost {
                     err.message
                 ))
             })?;
-        let budget = Arc::new(Mutex::new(self.config.max_output_bytes));
-        let stdout_reader = child
-            .take_stdout()
-            .map(|pipe| spawn_capture(pipe, Arc::clone(&budget)));
-        let stderr_reader = child.take_stderr().map(|pipe| spawn_capture(pipe, budget));
+        let mut budget = self.config.max_output_bytes;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
 
         let timeout = Duration::from_millis(timeout_ms.unwrap_or(self.config.default_timeout_ms));
         let started = Instant::now();
         let status = loop {
+            // An unrelated Windows process may have inherited a writer.
+            // Drain a snapshot of both pipes without waiting for EOF.
+            let drained = child
+                .capture_available(&mut stdout, &mut stderr, &mut budget)
+                .map_err(|err| with_containment(err.message, stop_process_tree(&mut child)))?;
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {}
@@ -81,8 +83,6 @@ impl WorkflowHost {
                     // The wait itself failed, so the child's state is unknown:
                     // terminate the job, then fall back to the direct kill.
                     let containment = stop_process_tree(&mut child);
-                    join_capture(stdout_reader);
-                    join_capture(stderr_reader);
                     return Err(with_containment(
                         format!("cannot wait for `{cmd}`: {}", err.message),
                         containment,
@@ -91,14 +91,10 @@ impl WorkflowHost {
             }
             if self.is_cancelled() {
                 let containment = stop_process_tree(&mut child);
-                join_capture(stdout_reader);
-                join_capture(stderr_reader);
                 return Err(with_containment(cancelled_error().message, containment));
             }
             if started.elapsed() >= timeout {
                 let containment = stop_process_tree(&mut child);
-                join_capture(stdout_reader);
-                join_capture(stderr_reader);
                 return Err(with_containment(
                     format!(
                         "`{cmd}` timed out after {} ms (the process tree was killed)",
@@ -107,31 +103,17 @@ impl WorkflowHost {
                     containment,
                 ));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if !drained {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         };
 
-        // The direct child is gone; kill anything it left behind *before* the
-        // capture joins, so a grandchild holding the inherited pipes cannot
-        // block the run. The job handle stays open until both readers are done.
+        // Stop descendants before collecting the final buffered bytes.
         let containment = child.terminate_job().err();
-        // Membership is read back after every cleanup attempt. A non-empty job
-        // is a containment failure, not a successful command with debris.
-        if containment.is_some() {
-            child.kill_and_reap();
-        }
-        let containment = merge_containment(containment, audit_quiet_job(&child));
-        if containment.is_some() {
-            // The audit (or the kill) failed. Reap the direct child so the
-            // capture readers cannot block on its handles.
-            child.kill_and_reap();
-        }
-        let stdout = join_capture(stdout_reader).unwrap_or_default();
-        let stderr = join_capture(stderr_reader).unwrap_or_default();
-        if let Some(error) = containment {
-            // Containment is authoritative: a successful command whose leftover
-            // tree could not be killed is a failure, not a success with debris.
+        if let Some(error) = merge_containment(containment, audit_quiet_job(&child)) {
             return Err(error);
         }
+        child.capture_available(&mut stdout, &mut stderr, &mut budget)?;
         Ok(CommandOutput {
             exit_code: status as i32,
             stdout: decode_process_text(&stdout),

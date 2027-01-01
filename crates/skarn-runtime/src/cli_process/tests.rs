@@ -27,6 +27,109 @@ mod cases {
     }
 
     #[test]
+    fn a_losing_select_branch_resumes_partial_and_oversized_frames() {
+        use tokio::io::AsyncWriteExt;
+        crate::async_rt::block_on(async {
+            for limit in [3, 12] {
+                let (mut tx, rx) = tokio::io::duplex(64);
+                let mut reader = BufReader::new(rx);
+                let mut buf = Vec::new();
+                let mut consumed = 0;
+                tx.write_all(b"part").await.unwrap();
+                tokio::select! {
+                    biased;
+                    _ = read_frame(&mut reader, &mut buf, &mut consumed, limit) => panic!("incomplete line"),
+                    _ = std::future::ready(()) => {}
+                }
+                assert_eq!(consumed, 4);
+                tx.write_all(b"ial\nok\n").await.unwrap();
+                let line = read_frame(&mut reader, &mut buf, &mut consumed, limit)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    line,
+                    if limit == 3 {
+                        BoundedLine::TooLong(7)
+                    } else {
+                        BoundedLine::Line("partial".into())
+                    }
+                );
+                assert_eq!(
+                    read_frame(&mut reader, &mut buf, &mut consumed, limit)
+                        .await
+                        .unwrap(),
+                    BoundedLine::Line("ok".into())
+                );
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_kills_a_group_member_that_ignores_term_after_leader_exits() {
+        use tokio::io::AsyncReadExt;
+        crate::async_rt::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = ManagedChild::spawn(
+                std::path::Path::new("/bin/sh"),
+                &[
+                    "-c".into(),
+                    "exec 3<&0; (trap '' TERM; printf R; read -r line <&3) & wait".into(),
+                ],
+                dir.path(),
+                &[],
+                true,
+            )
+            .unwrap();
+            let _input = child.take_stdin().unwrap();
+            let mut out = child.take_stdout().unwrap();
+            assert_eq!(out.read_u8().await.unwrap(), b'R');
+            child.terminate_tree().await;
+            let mut byte = [0];
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), out.read(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn blocked_cancel_write_obeys_the_turn_deadline() {
+        crate::async_rt::block_on(async {
+            let (mut tx, _rx) = tokio::io::duplex(1);
+            let err = write_cancel_frame(
+                &mut tx,
+                &serde_json::json!({"id":1}),
+                tokio::time::Instant::now(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        });
+    }
+
+    #[test]
+    fn expired_pipe_task_is_dropped_before_cleanup_returns() {
+        crate::async_rt::block_on(async {
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                let _sender = tx;
+                std::future::pending::<()>().await;
+            });
+            assert!(finish_pipe_task(task, std::time::Duration::ZERO)
+                .await
+                .is_none());
+            assert_eq!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+        });
+    }
+
+    #[test]
     fn stderr_ring_retains_bounded_tail() {
         let ring = StderrRing::new();
         let big = vec![b'a'; MAX_STDERR_BYTES + 100];

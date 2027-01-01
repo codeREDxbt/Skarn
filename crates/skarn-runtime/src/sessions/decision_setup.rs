@@ -52,11 +52,11 @@ impl SessionEngine {
             operations: Mutex::new(()),
             accepted_sends: Mutex::new(BTreeMap::new()),
             accepted_decisions: Mutex::new(BTreeMap::new()),
-            metadata_io: Mutex::new(()),
-            queue_allowed: AtomicBool::new(true),
+            metadata_io: Mutex::default(),
             action_operations: Mutex::new(()),
             action_results: Mutex::new(BTreeMap::new()),
             inner: Mutex::new(EngineInner {
+                connection_generation: 0,
                 base_url: config.base_url.clone(),
                 active_model: initial_active_model,
                 sessions: BTreeMap::new(),
@@ -94,7 +94,6 @@ impl SessionEngine {
             subagent_events: Mutex::new(Some(rx)),
             subagent_cards: Mutex::new(BTreeMap::new()),
             subagent_redaction_keys: Mutex::new(initial_key.into_iter().collect()),
-            pending_transcript: Mutex::new(Vec::new()),
             unconsumed_steering: Mutex::new(HashMap::new()),
             planes,
         }

@@ -1,17 +1,11 @@
 use super::{
-    allowed_environment, env::resolve_shell, limit_reached, not_found, validate_size,
-    workspace_cwd, Emit, OutputBatcher, CLOSE_EXIT_TIMEOUT, MAX_INPUT_BYTES, MAX_TERMINAL_SESSIONS,
-    OUTPUT_FLUSH_INTERVAL,
+    allowed_environment, env::resolve_shell, flush_pending, limit_reached, not_found, read_output,
+    validate_size, workspace_cwd, Emit, OutputBatcher, CLOSE_EXIT_TIMEOUT, MAX_INPUT_BYTES,
+    MAX_TERMINAL_SESSIONS, OUTPUT_FLUSH_INTERVAL,
 };
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
-use skarn_protocol::{
-    FrontendEvent, ProtocolErrorDto, TerminalCreatedDto, TerminalExitedDto, TerminalOutputDto,
-};
-use std::{
-    collections::HashMap,
-    io::{Read, Write},
-    thread,
-};
+use skarn_protocol::{FrontendEvent, ProtocolErrorDto, TerminalCreatedDto, TerminalExitedDto};
+use std::{collections::HashMap, io::Write, thread};
 use std::{
     path::Path,
     sync::{
@@ -157,7 +151,7 @@ impl TerminalManager {
                 let _ = child.wait();
                 return Err(limit_reached(self.max_sessions));
             }
-            sessions.insert(terminal_id.clone(), Arc::clone(&session));
+            sessions.insert(terminal_id.clone(), session);
         }
 
         emit(FrontendEvent::TerminalCreated(created.clone()));
@@ -175,7 +169,7 @@ impl TerminalManager {
         let waiter_id = terminal_id.clone();
         let reader_id = terminal_id.clone();
         let flusher_id = terminal_id.clone();
-        let sessions = Arc::clone(&self.sessions);
+        let sessions = Arc::downgrade(&self.sessions);
 
         let reader_done = Arc::new(AtomicBool::new(false));
         let reader_done_thread = Arc::clone(&reader_done);
@@ -210,15 +204,20 @@ impl TerminalManager {
             }
             waiter_stop.store(true, Ordering::SeqCst);
             flush_pending(&waiter_pending, &waiter_emit, &waiter_id);
+            // Publish exit only after deregistration. Drop the master/job outside
+            // the registry lock, and never keep the manager alive just to wait.
+            let removed = sessions.upgrade().and_then(|sessions| {
+                sessions
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(&waiter_id)
+            });
             waiter_emit(FrontendEvent::TerminalExited(TerminalExitedDto {
-                terminal_id: waiter_id.clone(),
+                terminal_id: waiter_id,
                 code,
             }));
-            sessions
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&waiter_id);
             waiter_exited.store(true, Ordering::SeqCst);
+            drop(removed);
         });
 
         Ok(created)
@@ -314,7 +313,7 @@ impl TerminalManager {
         count
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock_sessions().len()
     }
@@ -405,49 +404,4 @@ fn wait_for_exit(session: &Session, timeout: Duration) {
     while Instant::now() < deadline && !session.exited.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(5));
     }
-}
-
-fn emit_chunks(emit: &Emit, terminal_id: &str, chunks: Vec<String>) {
-    for chunk in chunks {
-        emit(FrontendEvent::TerminalOutput(TerminalOutputDto {
-            terminal_id: terminal_id.to_string(),
-            data: chunk,
-        }));
-    }
-}
-
-fn flush_pending(pending: &Mutex<OutputBatcher>, emit: &Emit, terminal_id: &str) {
-    let mut batcher = pending.lock().unwrap_or_else(|poison| poison.into_inner());
-    let chunks = batcher.flush(Instant::now());
-    emit_chunks(emit, terminal_id, chunks);
-}
-
-fn read_output(
-    mut reader: Box<dyn Read + Send>,
-    terminal_id: String,
-    emit: Emit,
-    pending: Arc<Mutex<OutputBatcher>>,
-    stop: Arc<AtomicBool>,
-    reader_done: Arc<AtomicBool>,
-) {
-    let mut buffer = [0u8; 8192];
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => {
-                let chunks = {
-                    let mut batcher = pending.lock().unwrap_or_else(|poison| poison.into_inner());
-                    batcher.push(&buffer[..read], Instant::now())
-                };
-                emit_chunks(&emit, &terminal_id, chunks);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    flush_pending(&pending, &emit, &terminal_id);
-    reader_done.store(true, Ordering::SeqCst);
 }

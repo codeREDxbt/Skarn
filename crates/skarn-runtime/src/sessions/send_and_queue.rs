@@ -399,24 +399,13 @@ impl SessionEngine {
         };
         self.publish_queue(&log, session_id);
         // Recheck trust at execution, not just enqueue time. Credentials/model are checked by send.
-        let result = if !self.queue_allowed.load(Ordering::SeqCst) {
-            Err(ProtocolErrorDto {
-                code: "workspace_trust_restart_required".into(),
-                message:
-                    "Workspace trust changed. Restart Skarn before resuming queued agent work."
-                        .into(),
-                retryable: false,
-                ..Default::default()
-            })
-        } else {
-            self.send_agent_inner(
-                Arc::clone(&log),
-                Some(session_id.clone()),
-                item.request_id.clone(),
-                item.request,
-                None,
-            )
-        };
+        let result = self.send_agent_inner(
+            Arc::clone(&log),
+            Some(session_id.clone()),
+            item.request_id.clone(),
+            item.request,
+            None,
+        );
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(session) = inner.sessions.get_mut(session_id) {
