@@ -19,7 +19,6 @@
     "apps/skarn-gpui/src/main.rs": 1287,
     "apps/skarn-gpui/src/markdown.rs": 3796,
     "apps/skarn-gpui/src/runtime_bridge.rs": 13047,
-    "apps/skarn-gpui/src/settings_modal.rs": 5148,
     "apps/skarn-gpui/src/sidebar.rs": 1359,
     "apps/skarn-gpui/src/terminal_pane.rs": 909,
     "apps/skarn-gpui/src/transcript.rs": 7434,
