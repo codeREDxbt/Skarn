@@ -930,7 +930,7 @@ mod tests {
         // Titlebar height parity across all 3 windows (Agents, Editor, ImagePreview)
         for src in [
             include_str!("titlebar.rs"),
-            include_str!("editor_window.rs"),
+            include_str!("editor_window/titlebar.rs"),
             include_str!("image_preview_window.rs"),
         ] {
             let prod = src.split("mod tests {").next().unwrap_or(src);
