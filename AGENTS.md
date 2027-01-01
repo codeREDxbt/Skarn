@@ -6,6 +6,12 @@ description: Mandatory Rust compilation, Clippy, testing, and multi-agent Swarm 
 
 These rules are mandatory for every agent session and Swarm worker operating in this repository. Never bypass them.
 
+## Precedence & Operating Model
+
+- Closest `AGENTS.md` to the edited file wins; explicit user chat prompts override all files.
+- Hierarchy: root `AGENTS.md` -> [crates/AGENTS.md](crates/AGENTS.md) -> [crates/skarn-runtime/AGENTS.md](crates/skarn-runtime/AGENTS.md) and [apps/skarn-gpui/AGENTS.md](apps/skarn-gpui/AGENTS.md).
+- **Markdown Polis split:** Read-Only Principal Architect/Judge plans, critiques, and gates lessons; interchangeable write-enabled executors (`Astra`, `Sol`, `Helium`, or future models) implement in isolated worktrees (**1 branch = 1 worktree = 1 atomic task**).
+
 ## 1. Swarm Single-Verifier Rule (Zero Cargo Lock Contention)
 
 - Parallel Swarm workers **MUST NOT** run `cargo clippy`, `cargo test`, or `cargo build` concurrently against the shared build directory.
@@ -46,6 +52,11 @@ These rules are mandatory for every agent session and Swarm worker operating in 
   - If a follow-up edit is a comment/privacy scrub, formatting fix, or 1-line test-fixture tweak where production code is unchanged: run **ONLY** `cargo fmt --all -- --check` + the single affected test filter (or push directly to CI).
   - **NEVER** re-run `clippy --all-targets` or broad `cargo test`.
 
+### Evidence Gate
+
+- **Evidence beats confidence:** Paste raw command logs for `cargo fmt --all -- --check`, touched-crate `cargo clippy ... --no-deps --locked -- -D warnings`, targeted `cargo test --locked`, and `cargo deny check` (whenever `Cargo.toml`/`Cargo.lock` changes or on full pre-merge audits) before requesting an audit.
+- **HARD STOP after `gh pr create`** — never poll `gh pr checks --watch` or auto-merge.
+
 ## 3. Windows Link & RAM Guardrails (16 GB Host)
 
 - Never link multiple heavy Rust binaries concurrently on a 16 GB RAM machine.
@@ -61,5 +72,6 @@ Wait for the required **CI Gate** to pass before merging or tagging. It evaluate
 ## 5. Further guidance
 
 Read [architecture](docs/ARCHITECTURE.md), [conventions](docs/CONVENTIONS.md) and [lessons](docs/LESSONS.md).
-Apply the local rules for [GPUI](apps/skarn-gpui/AGENTS.md) and [runtime](crates/skarn-runtime/AGENTS.md).
+Apply the local rules for [crates](crates/AGENTS.md), [GPUI](apps/skarn-gpui/AGENTS.md) and [runtime](crates/skarn-runtime/AGENTS.md).
+Read the [Markdown Polis workflow](.agents/WORKFLOW.md) and [agentic lessons](.agents/lessons.md) (terse pitfall checklist synced with `docs/LESSONS.md`).
 Use the [bounded verify loop](.agents/skills/skarn-verify-loop/SKILL.md) to plan changes, limit retries, and record recurring fixes.

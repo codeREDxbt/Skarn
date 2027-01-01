@@ -8,6 +8,8 @@ The [CI workflow](../.github/workflows/ci.yml) runs decision hygiene, the strict
 
 ## Skills and hooks
 
+- [Operating workflow](WORKFLOW.md) defines Markdown Polis roles, quota-fallback routing, and the line-anchored Patch Manifest schema.
+- [Agentic lessons](lessons.md) tracks Judge-gated Rust/GPUI pitfalls synced with `docs/LESSONS.md`.
 - [Decision invariants](skills/skarn-decision-invariants/SKILL.md) cover snapshots, policy enforcement and provider boundaries.
 - [Supply chain](skills/skarn-supply-chain-gate/SKILL.md) covers release and dependency checks.
 - [Bounded verify loop](skills/skarn-verify-loop/SKILL.md) sets a retry limit and explains when to record a lesson.
