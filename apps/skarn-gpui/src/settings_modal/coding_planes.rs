@@ -1,4 +1,20 @@
+use super::plane_details::PlaneDetails;
+use super::plane_header::PlaneHeader;
 use super::*;
+
+pub(super) struct PlaneCardState<'a> {
+    pub(super) pid: &'a PlaneId,
+    pub(super) is_installed: bool,
+    pub(super) is_installing: bool,
+    pub(super) is_uninstalling: bool,
+    pub(super) is_authenticated: bool,
+    pub(super) is_streaming: bool,
+    pub(super) is_login_pending: bool,
+    pub(super) is_antigravity: bool,
+    pub(super) is_agy_login_active: bool,
+    pub(super) auth_action_label: &'static str,
+    pub(super) local_only: bool,
+}
 
 impl SettingsModalView {
     pub(super) fn render_coding_planes_section(
@@ -302,6 +318,20 @@ impl SettingsModalView {
             let path_input_for_browse = path_input.clone();
             let custom_target_for_install = custom_install_root.clone();
 
+            let state = PlaneCardState {
+                pid: &pid,
+                is_installed,
+                is_installing,
+                is_uninstalling,
+                is_authenticated,
+                is_streaming,
+                is_login_pending,
+                is_antigravity,
+                is_agy_login_active,
+                auth_action_label,
+                local_only,
+            };
+
             let card = div()
                 .id(SharedString::from(format!("settings-plane-card-{}", pid.as_str())))
                 .debug_selector({
@@ -321,7 +351,36 @@ impl SettingsModalView {
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_2))
-                .child(include!("plane_header.rs"))
+                .child(self.render_plane_header(
+                    &state,
+                    PlaneHeader {
+                        pid_toggle,
+                        pid_manual_toggle,
+                        pid_update,
+                        pid_install,
+                        pid_login,
+                        plane_kind,
+                        label: &label,
+                        version_label,
+                        badge_label,
+                        badge_bg,
+                        badge_fg,
+                        account_label: &account_label,
+                        custom_target_for_install: &custom_target_for_install,
+                        setup_cmds: &setup_cmds,
+                        latest_version: &latest_version,
+                        is_dark,
+                        is_auth_req,
+                        is_updating,
+                        has_update,
+                        can_self_update,
+                        is_redetecting,
+                        expanded,
+                        manual_expanded,
+                    },
+                    t,
+                    cx,
+                ))
                 .when_some(path_line, |col, (path_str, color)| {
                     col.child(
                         mono_label(TYPE_BADGE, color)
@@ -579,7 +638,28 @@ impl SettingsModalView {
                         )
                     },
                 )
-                .when(expanded, include!("plane_details.rs"));
+                .when(expanded, |col| {
+                    self.append_plane_details(
+                        col,
+                        &state,
+                        PlaneDetails {
+                            pid_save,
+                            pid_clear,
+                            pid_browse,
+                            live_model_count,
+                            is_models_refreshing,
+                            refresh_status_line,
+                            uninstall_confirm,
+                            has_override,
+                            path_input,
+                            path_input_for_save,
+                            path_input_for_clear,
+                            path_input_for_browse,
+                        },
+                        t,
+                        cx,
+                    )
+                });
 
             #[cfg(test)]
             let card = card.child(probe_card(

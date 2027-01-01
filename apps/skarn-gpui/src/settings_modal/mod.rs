@@ -38,6 +38,8 @@ mod cli_updates;
 mod coding_planes;
 mod labels;
 mod login;
+mod plane_details;
+mod plane_header;
 mod providers;
 mod shell;
 mod state;
