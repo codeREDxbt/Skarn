@@ -21,7 +21,6 @@
     "apps/skarn-gpui/src/runtime_bridge.rs": 13047,
     "apps/skarn-gpui/src/sidebar.rs": 1359,
     "apps/skarn-gpui/src/terminal_pane.rs": 909,
-    "apps/skarn-gpui/src/transcript.rs": 7434,
     "apps/skarn-gpui/src/ui/primitives.rs": 2312,
     "apps/skarn-gpui/src/updates.rs": 1044,
     "crates/skarn-ai/src/agent/router.rs": 2909,
