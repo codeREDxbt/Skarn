@@ -5216,7 +5216,7 @@ mod cases {
                         None,
                         None,
                     );
-                    sequences.push(event.sequence);
+                    sequences.push(event.expect("open event log").sequence);
                 }
                 sequences
             }));
