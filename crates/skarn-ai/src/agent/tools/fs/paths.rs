@@ -40,7 +40,7 @@ pub(super) fn path_or_policy_error(id: &str, msg: String) -> ToolResult {
     }
 }
 
-pub(super) fn reject_secret(root: &Path, resolved: &Path) -> Result<(), String> {
+pub(crate) fn reject_secret(root: &Path, resolved: &Path) -> Result<(), String> {
     let rel = rel_display(root, resolved);
     if is_secret_path(&rel) {
         Err(format!("refusing to expose secret-looking path `{rel}`"))
@@ -71,7 +71,7 @@ pub(crate) fn resolve_rooted(root: &Path, user: &str) -> Result<PathBuf, String>
     let escape = || {
         format!(
             "path `{user}` escapes the workspace root — every path must stay inside {}",
-            root.display()
+            skarn_fs::display_path(root)
         )
     };
 
@@ -189,14 +189,7 @@ pub(super) fn same_path(a: &Path, b: &Path) -> bool {
 /// can be shown to a user, compared lexically, or handed to a child
 /// process that may not understand verbatim paths.
 pub(crate) fn de_verbatim(path: &Path) -> PathBuf {
-    let s = path.as_os_str().to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
+    skarn_fs::strip_verbatim_path(path)
 }
 
 /// Workspace-relative display form of an already-rooted path

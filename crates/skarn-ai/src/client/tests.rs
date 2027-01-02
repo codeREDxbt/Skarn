@@ -2345,4 +2345,22 @@ mod cases {
         assert_eq!(calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
         assert_eq!(text, "<think>checking file</think>\n\nReading now.");
     }
+
+    #[test]
+    fn adapt_on_rejection_ignores_auth_401_and_redact_trims_key() {
+        let mut req = ChatRequest::new("o3", vec![ChatMessage::user("hi")]);
+        req.reasoning_effort = Some("high".to_owned());
+        let mut adapt = crate::client::adaptation::PayloadAdaptation::for_request(
+            "https://api.openai.com/v1",
+            &req,
+        );
+        let auth_err =
+            "key invalid or not authorized at https://api.openai.com/v1 (HTTP 401 Unauthorized)";
+        assert!(!adapt.adapt_on_rejection(auth_err));
+
+        let client = SkarnClient::new("https://api.openai.com/v1", "  sk-test-trim-key-123  ");
+        assert!(client
+            .redact("echoed sk-test-trim-key-123")
+            .contains("[REDACTED]"));
+    }
 }

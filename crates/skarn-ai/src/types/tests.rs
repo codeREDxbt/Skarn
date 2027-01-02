@@ -220,4 +220,35 @@ mod cases {
         let oversized = "A".repeat(7_000_000); // > 5 MB decoded
         assert!(validate_image_attachment("image/png", &oversized, None, None, None).is_err());
     }
+
+    #[test]
+    fn image_scrub_handles_mixed_case_and_line_wraps_and_strict_base64_header() {
+        let raw = "DATA:IMAGE/PNG;BASE64,iVBOR\nw0KGgo= trailing";
+        let scrubbed = scrub_image_data_urls(raw);
+        assert!(!scrubbed.contains("iVBOR"));
+        assert!(!scrubbed.contains("w0KGgo="));
+        assert!(scrubbed.ends_with(" trailing"));
+
+        assert!(validate_image_attachment(
+            "image/png",
+            "data:image/png;base64evil,iVBORw0KGgo=",
+            None,
+            None,
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn model_deserialize_rejects_non_finite_prices_and_defaults_display_name() {
+        let m: Model = serde_json::from_value(serde_json::json!({
+            "id": "glm-5.3",
+            "price_per_1k_input": "NaN",
+            "price_per_1k_output": "inf"
+        }))
+        .expect("deserialize model");
+        assert_eq!(m.price_per_1k_input, 0.0);
+        assert_eq!(m.price_per_1k_output, 0.0);
+        assert_eq!(m.display_name, "glm-5.3");
+    }
 }

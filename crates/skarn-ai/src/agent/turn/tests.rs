@@ -2383,11 +2383,11 @@ mod cases {
     async fn destructive_approval_never_auto_continues_and_rejects_persistent_high_risk_grant() {
         let root = unique_temp_root("high-risk-ceiling");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("secret.txt"), "data").unwrap();
+        std::fs::write(root.join("important.txt"), "data").unwrap();
 
         let (chat, _) = ScriptedChat::new(vec![
             tool_round(
-                &[("del-1", "delete_file", r#"{"path":"secret.txt"}"#)],
+                &[("del-1", "delete_file", r#"{"path":"important.txt"}"#)],
                 "",
                 0.0,
             ),
@@ -2431,7 +2431,7 @@ mod cases {
             .expect("turn joins");
         assert_eq!(report.end, TurnEnd::Completed);
         assert!(
-            root.join("secret.txt").exists(),
+            root.join("important.txt").exists(),
             "High-risk AllowProject must be rejected and never delete the file"
         );
         assert!(report

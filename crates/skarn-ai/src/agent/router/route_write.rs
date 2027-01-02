@@ -99,9 +99,7 @@ pub(super) fn route_write_file(
                         snapshot,
                         precondition: Some(pre),
                         action_id: "write_file".to_owned(),
-                        action_class: ActionClass::FileEdit,
                         risk: RiskLevel::Medium,
-                        target: rel.clone(),
                         target_paths: vec![rel.clone()],
                         explanation,
                     },
@@ -214,9 +212,7 @@ pub(super) fn route_edit_file(
                         snapshot,
                         precondition: Some(pre),
                         action_id: "edit_file".to_owned(),
-                        action_class: ActionClass::FileEdit,
                         risk: RiskLevel::Medium,
-                        target: rel.clone(),
                         target_paths: vec![rel.clone()],
                         explanation,
                     },
@@ -246,6 +242,11 @@ pub(super) fn route_delete_file(
     let path = req_str(args, &call.name, "path")?;
     match fs::resolve_rooted(&ctx.root, &path) {
         Ok(resolved) => {
+            if let Err(message) = fs::reject_secret(&ctx.root, &resolved) {
+                return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
+                    &call.id, message,
+                )));
+            }
             let rel = fs::rel_display(&ctx.root, &resolved);
             let meta = std::fs::symlink_metadata(&resolved);
             match meta {
@@ -335,9 +336,7 @@ pub(super) fn route_delete_file(
                                 snapshot,
                                 precondition: Some(pre),
                                 action_id: "delete_file".to_owned(),
-                                action_class: ActionClass::FileDelete,
                                 risk: RiskLevel::High,
-                                target: rel.clone(),
                                 target_paths: vec![rel.clone()],
                                 explanation,
                             },

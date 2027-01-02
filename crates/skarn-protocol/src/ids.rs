@@ -190,10 +190,6 @@ pub fn validate_workspace_relative_path(value: &str) -> Result<(), ProtocolValid
     if value.is_empty()
         || value.chars().any(char::is_control)
         || value.starts_with(['/', '\\'])
-        || value.starts_with("//")
-        || value.starts_with("\\\\")
-        || value.starts_with("\\\\?\\")
-        || value.starts_with("\\\\.\\")
         || value.as_bytes().get(1).is_some_and(|byte| *byte == b':')
     {
         return Err(ProtocolValidationError::InvalidWorkspacePath);

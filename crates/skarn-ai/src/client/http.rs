@@ -22,7 +22,7 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for an error body before giving up on it.
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How much of a gateway error body to surface in the error message.
-const MAX_ERROR_BODY_CHARS: usize = 512;
+pub(super) const MAX_ERROR_BODY_CHARS: usize = 512;
 
 impl SkarnClient {
     fn resolved_endpoint_url(&self, suffix: &str) -> String {
@@ -64,13 +64,8 @@ impl SkarnClient {
     ) -> reqwest::RequestBuilder {
         let trimmed_key = self.api_key.trim();
         if !trimmed_key.is_empty() {
-            req = req.bearer_auth(&self.api_key);
-            if self
-                .base_url
-                .trim()
-                .to_ascii_lowercase()
-                .contains("api.anthropic.com")
-            {
+            req = req.bearer_auth(trimmed_key);
+            if host_matches_domain(&self.base_url, "api.anthropic.com") {
                 req = req
                     .header("x-api-key", trimmed_key)
                     .header("anthropic-version", "2023-06-01");
@@ -82,8 +77,7 @@ impl SkarnClient {
     }
 
     fn is_ollama_endpoint(&self) -> bool {
-        let lower = self.base_url.trim().to_ascii_lowercase();
-        lower.contains("11434") || lower.contains("ollama")
+        url_is_ollama(&self.base_url)
     }
 
     async fn enrich_ollama_models(&self, models: &mut [Model]) {
@@ -381,42 +375,80 @@ impl SkarnClient {
         }
     }
 
-    /// Read a response body as text under the error-body deadline.
+    /// Read a response body as bytes capped at `max_bytes` under the error-body deadline.
+    async fn read_body_bounded(
+        mut response: reqwest::Response,
+        max_bytes: usize,
+        what: &str,
+    ) -> Result<Vec<u8>, SkarnError> {
+        let fut = async {
+            let mut buf = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|err| SkarnError::Ai(format!("invalid {what} response: {err}")))?
+            {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(SkarnError::Ai(format!(
+                        "{what} response exceeded {max_bytes} byte limit"
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(buf)
+        };
+        match tokio::time::timeout(ERROR_BODY_TIMEOUT, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(timeout_error(what, ERROR_BODY_TIMEOUT)),
+        }
+    }
+
+    /// Read a response body as text under the error-body deadline (capped at 16 MiB).
     async fn read_text(
         &self,
         response: reqwest::Response,
         what: &str,
     ) -> Result<String, SkarnError> {
-        match tokio::time::timeout(ERROR_BODY_TIMEOUT, response.text()).await {
-            Ok(Ok(text)) => Ok(text),
-            Ok(Err(err)) => Err(SkarnError::Ai(format!("invalid {what} response: {err}"))),
-            Err(_) => Err(timeout_error(what, ERROR_BODY_TIMEOUT)),
-        }
+        const MAX_TEXT_BODY_BYTES: usize = 16 * 1024 * 1024;
+        let bytes = Self::read_body_bounded(response, MAX_TEXT_BODY_BYTES, what).await?;
+        String::from_utf8(bytes)
+            .map_err(|err| SkarnError::Ai(format!("invalid {what} response UTF-8: {err}")))
     }
 
-    /// Parse a JSON response body under the error-body deadline.
+    /// Parse a JSON response body under the error-body deadline (capped at 16 MiB).
     pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
         &self,
         response: reqwest::Response,
         what: &str,
     ) -> Result<T, SkarnError> {
-        match tokio::time::timeout(ERROR_BODY_TIMEOUT, response.json::<T>()).await {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(err)) => Err(SkarnError::Ai(format!("invalid {what} response: {err}"))),
-            Err(_) => Err(timeout_error(what, ERROR_BODY_TIMEOUT)),
-        }
+        let text = self.read_text(response, what).await?;
+        serde_json::from_str(&text)
+            .map_err(|err| SkarnError::Ai(format!("invalid {what} response: {err}")))
     }
 
     /// Read a (bounded, redacted) error body for inclusion in an error
     /// message. The gateway's own words are surfaced, never paraphrased
     /// (RISKS.md §8) — but the API key is scrubbed if a proxy echoes it back.
-    async fn error_body(&self, response: reqwest::Response) -> String {
-        let text = match tokio::time::timeout(ERROR_BODY_TIMEOUT, response.text()).await {
-            Ok(Ok(text)) => text,
+    async fn error_body(&self, mut response: reqwest::Response) -> String {
+        const MAX_RAW_ERROR_BYTES: usize = 64 * 1024;
+        let raw = tokio::time::timeout(ERROR_BODY_TIMEOUT, async {
+            let mut buf = Vec::new();
+            while let Ok(Some(chunk)) = response.chunk().await {
+                if buf.len() >= MAX_RAW_ERROR_BYTES {
+                    break;
+                }
+                let room = MAX_RAW_ERROR_BYTES - buf.len();
+                buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            buf
+        })
+        .await;
+        let Ok(bytes) = raw else {
             // A slow or unreadable error body must not turn a clear failure
             // into a hang; the status code still identifies it.
-            Ok(Err(_)) | Err(_) => return String::new(),
+            return String::new();
         };
+        let text = String::from_utf8_lossy(&bytes);
         let text = text.trim();
         if text.is_empty() {
             return String::new();
@@ -429,10 +461,60 @@ impl SkarnClient {
     /// strip raw base64 image payloads.
     pub(super) fn redact(&self, text: &str) -> String {
         let scrubbed_images = scrub_image_data_urls(text);
-        if self.api_key.is_empty() {
+        let key = self.api_key.trim();
+        if key.is_empty() {
             scrubbed_images
         } else {
-            scrubbed_images.replace(&self.api_key, "[REDACTED]")
+            scrubbed_images.replace(key, "[REDACTED]")
         }
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let norm = host.trim_matches(|c| c == '[' || c == ']');
+    norm.eq_ignore_ascii_case("localhost") || norm == "127.0.0.1" || norm == "::1"
+}
+
+fn host_matches_domain(base_url: &str, domain: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == domain || lower.ends_with(&format!(".{domain}")) {
+        return true;
+    }
+    if is_loopback_host(&lower) {
+        if let Some(first_seg) = url.path().trim_start_matches('/').split('/').next() {
+            let seg = first_seg.to_ascii_lowercase();
+            return seg == domain || seg.ends_with(&format!(".{domain}"));
+        }
+    }
+    false
+}
+
+fn url_is_ollama(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if url.port() == Some(11434) {
+        return true;
+    }
+    url.host_str().is_some_and(|host| {
+        let lower = host.trim_end_matches('.').to_ascii_lowercase();
+        if lower == "ollama"
+            || lower.starts_with("ollama.")
+            || lower.ends_with(".ollama.com")
+            || lower == "ollama.com"
+        {
+            return true;
+        }
+        if is_loopback_host(&lower) {
+            let path = url.path().to_ascii_lowercase();
+            return path == "/ollama" || path.starts_with("/ollama/");
+        }
+        false
+    })
 }

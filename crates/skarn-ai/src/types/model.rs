@@ -95,8 +95,15 @@ where
 {
     let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
     match opt {
-        Some(serde_json::Value::Number(n)) => Ok(n.as_f64().unwrap_or(0.0)),
-        Some(serde_json::Value::String(s)) => Ok(s.parse::<f64>().unwrap_or(0.0)),
+        Some(serde_json::Value::Number(n)) => {
+            Ok(n.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0))
+        }
+        Some(serde_json::Value::String(s)) => Ok(s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)),
         _ => Ok(0.0),
     }
 }
@@ -296,9 +303,15 @@ impl<'de> Deserialize<'de> for Model {
             .or_else(|| extract_explicit_vision_support(&full_value))
             .unwrap_or_else(|| infer_vision_support(&raw.id));
 
+        let display_name = if raw.display_name.trim().is_empty() {
+            raw.id.clone()
+        } else {
+            raw.display_name
+        };
+
         Ok(Model {
             id: raw.id,
-            display_name: raw.display_name,
+            display_name,
             context_window: raw.context_window,
             price_per_1k_input: raw.price_per_1k_input,
             price_per_1k_output: raw.price_per_1k_output,

@@ -51,8 +51,7 @@ impl fmt::Debug for ImageAttachment {
 }
 
 /// Compute decoded byte count for a base64 string, returning `Err` if invalid.
-pub fn decoded_base64_len(raw: &str) -> Result<usize, String> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+fn decoded_base64_len(cleaned: &str) -> Result<usize, String> {
     if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
         return Err("image base64 payload has invalid length".to_owned());
     }
@@ -98,7 +97,11 @@ pub fn validate_image_attachment(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        if header_mime != normalized_mime || !header.to_ascii_lowercase().contains(";base64") {
+        let is_base64 = header
+            .split(';')
+            .skip(1)
+            .any(|param| param.trim().eq_ignore_ascii_case("base64"));
+        if header_mime != normalized_mime || !is_base64 {
             return Err(
                 "image data URL header does not match declared base64 MIME type".to_owned(),
             );
@@ -131,26 +134,46 @@ pub fn validate_image_attachment(
 pub fn scrub_image_data_urls(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(idx) = rest.find("data:image/") {
+    let lower = input.to_ascii_lowercase();
+    let mut lower_rest = lower.as_str();
+    while let Some(idx) = lower_rest.find("data:image/") {
         out.push_str(&rest[..idx]);
         let after_prefix = &rest[idx + "data:".len()..];
-        if let Some(semi_idx) = after_prefix.find(";base64,") {
+        let lower_after = &lower_rest[idx + "data:".len()..];
+        if let Some(semi_idx) = lower_after.find(";base64,") {
             let mime = &after_prefix[..semi_idx];
             if mime.len() <= 32 && !mime.chars().any(char::is_whitespace) {
                 let b64_start = semi_idx + ";base64,".len();
                 let b64_tail = &after_prefix[b64_start..];
-                let b64_len = b64_tail
+                let lower_tail = &lower_after[b64_start..];
+                let b64_span = b64_tail
                     .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                    .take_while(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n')
+                    })
                     .count();
-                let approx_bytes = (b64_len * 3) / 4;
+                let non_ws_len = b64_tail[..b64_span]
+                    .bytes()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .count();
+                // Preserve any trailing whitespace right after the base64 run.
+                let trim_ws = b64_tail[..b64_span]
+                    .bytes()
+                    .rev()
+                    .take_while(u8::is_ascii_whitespace)
+                    .count();
+                let consume = b64_span - trim_ws;
+                let approx_bytes = (non_ws_len * 3) / 4;
                 out.push_str(&format!("[image: {mime}, {approx_bytes}B]"));
-                rest = &b64_tail[b64_len..];
+                rest = &b64_tail[consume..];
+                lower_rest = &lower_tail[consume..];
                 continue;
             }
         }
-        out.push_str("data:image/");
-        rest = &rest[idx + "data:image/".len()..];
+        let skip = idx + "data:image/".len();
+        out.push_str(&rest[idx..skip]);
+        rest = &rest[skip..];
+        lower_rest = &lower_rest[skip..];
     }
     out.push_str(rest);
     out

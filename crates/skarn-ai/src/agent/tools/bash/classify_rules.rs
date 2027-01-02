@@ -142,10 +142,11 @@ pub(super) fn classify_segment_tokens(tokens: &[String]) -> BashClassification {
     }
 
     if cmd == "sed" || cmd == "perl" {
-        if args
-            .iter()
-            .any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("--in-place"))
-        {
+        if args.iter().any(|a| {
+            a == "-i"
+                || a.starts_with("--in-place")
+                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i'))
+        }) {
             return BashClassification::high("inplace_file_mutation", "Modifies files in place");
         }
         return BashClassification::standard("standard_command");
@@ -362,7 +363,7 @@ fn is_readonly_git_branch(rest: &[String]) -> bool {
         }
         let a = arg.as_str();
         if a == "--" {
-            return true;
+            return expect_pattern;
         }
         if matches!(
             a,

@@ -366,24 +366,28 @@ pub struct AgentSessionLiveDto {
     pub launch_state: Option<PlaneLaunchStateDto>,
 }
 
+fn resolve_effective_workspace_root<'a>(
+    isolation: WorkspaceIsolation,
+    worktree_path: Option<&'a str>,
+    project_path: Option<&'a str>,
+) -> Option<&'a str> {
+    if isolation == WorkspaceIsolation::Worktree {
+        if let Some(wt) = worktree_path.map(str::trim).filter(|p| !p.is_empty()) {
+            return Some(wt);
+        }
+    }
+    project_path.map(str::trim).filter(|p| !p.is_empty())
+}
+
 impl AgentSessionLiveDto {
     /// Canonical effective workspace root for this session: returns the linked
     /// worktree path when isolated, or `project_path` when running directly.
     pub fn effective_workspace_root(&self) -> Option<&str> {
-        if self.workspace_isolation == WorkspaceIsolation::Worktree {
-            if let Some(wt) = self
-                .worktree_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                return Some(wt);
-            }
-        }
-        self.project_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
+        resolve_effective_workspace_root(
+            self.workspace_isolation,
+            self.worktree_path.as_deref(),
+            self.project_path.as_deref(),
+        )
     }
 }
 
@@ -517,20 +521,11 @@ pub struct AgentSessionSummaryDto {
 impl AgentSessionSummaryDto {
     /// Canonical effective workspace root for this session summary.
     pub fn effective_workspace_root(&self) -> Option<&str> {
-        if self.workspace_isolation == WorkspaceIsolation::Worktree {
-            if let Some(wt) = self
-                .worktree_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                return Some(wt);
-            }
-        }
-        self.project_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
+        resolve_effective_workspace_root(
+            self.workspace_isolation,
+            self.worktree_path.as_deref(),
+            self.project_path.as_deref(),
+        )
     }
 }
 

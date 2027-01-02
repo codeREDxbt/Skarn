@@ -448,6 +448,12 @@ pub fn apply_catalog_resolution(base_url: &str, model: &mut Model) {
     }
 
     let resolved = resolve_catalog_capability(base_url, &model.id, model.tool_capability, None);
+    // Preserve non-chat categories discovered earlier from raw provider metadata.
+    if model.model_category != ModelCategory::Chat {
+        model.tool_support_status = ToolSupportStatus::Unsupported;
+        model.tool_capability = ToolCapability::Unsupported;
+        return;
+    }
     model.model_category = resolved.model_category;
     model.tool_support_status = resolved.tool_support_status;
     model.tool_capability = match resolved.tool_support_status {
@@ -640,5 +646,19 @@ mod tests {
             classify_model_category("custom-vec:latest", Some(&ollama_embed)),
             ModelCategory::Embedding
         );
+    }
+
+    #[test]
+    fn apply_catalog_resolution_preserves_non_chat_category_from_metadata() {
+        let mut model: Model = serde_json::from_value(serde_json::json!({
+            "id": "custom/obscure-vec",
+            "architecture": { "output_modalities": ["embeddings"] }
+        }))
+        .expect("deserialize model");
+        assert_eq!(model.model_category, ModelCategory::Embedding);
+        apply_catalog_resolution("https://openrouter.ai/api/v1", &mut model);
+        assert_eq!(model.model_category, ModelCategory::Embedding);
+        assert_eq!(model.tool_support_status, ToolSupportStatus::Unsupported);
+        assert_eq!(model.tool_capability, ToolCapability::Unsupported);
     }
 }

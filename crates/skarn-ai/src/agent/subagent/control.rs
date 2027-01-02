@@ -113,6 +113,22 @@ impl SubagentRuntime {
             .remove(child_id);
     }
 
+    /// Atomically drain one queued steering message or remove the child's steer
+    /// channel under the same lock so `send_message` never accepts a message
+    /// that is silently dropped as the child exits.
+    pub(crate) fn try_recv_or_forget_steering(
+        &self,
+        child_id: &str,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Option<String> {
+        let mut steering = self.inner.steering.lock().expect("subagent steering lock");
+        if let Ok(text) = rx.try_recv() {
+            return Some(text);
+        }
+        steering.remove(child_id);
+        None
+    }
+
     /// Emit the one `ApprovalNeeded` event for a child card.
     pub fn emit_child_card(&self, card: SubagentCard) {
         self.emit(SubagentEvent::ApprovalNeeded(card));

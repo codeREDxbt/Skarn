@@ -52,6 +52,11 @@ pub fn parse_sse_event(buf: &[u8]) -> Result<Option<(SseEvent, usize)>, SkarnErr
         0
     };
     let buf = &buf[bom..];
+    // Bound total buffered event size (including comments, `event:`, `id:`, etc.)
+    // so an endless stream with no blank line cannot grow memory unboundedly.
+    if buf.len() > MAX_DATA_FIELD_BYTES + LINE_GROWTH_SLACK {
+        return Err(oversized_chunk());
+    }
 
     let mut cursor = 0usize;
     let mut data: Option<Vec<u8>> = None;
@@ -229,11 +234,6 @@ impl ThinkTagStreamSplitter {
             }
             if !self.in_think_tag {
                 let lower = self.pending.to_ascii_lowercase();
-                if lower.len() != self.pending.len() {
-                    let s = std::mem::take(&mut self.pending);
-                    self.record_visible(&s, &mut out);
-                    break;
-                }
                 if let Some((pos, open_len, close_tag)) = find_earliest_open_tag(&lower) {
                     if pos > 0 {
                         let before = self.pending[..pos].to_owned();
@@ -688,5 +688,12 @@ mod tests {
             "Round 2 final answer."
         );
         assert!(format!("{}{}", out.reasoning, tail.reasoning).is_empty());
+    }
+
+    #[test]
+    fn parse_sse_event_rejects_unbounded_comment_stream() {
+        let oversized = ": keepalive\n".repeat((MAX_DATA_FIELD_BYTES / 12) + 5000);
+        let err = parse_sse_event(oversized.as_bytes()).expect_err("must cap total buffer");
+        assert!(err.to_string().contains("oversized"));
     }
 }

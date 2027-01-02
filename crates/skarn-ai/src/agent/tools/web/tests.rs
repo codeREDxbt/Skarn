@@ -307,4 +307,34 @@ mod cases {
         assert!(out.len() < multi.len() + 200);
         assert!(out.contains("truncated at the 256 KiB cap"));
     }
+
+    #[test]
+    fn guard_rejects_userinfo_trailing_dot_and_embedded_ipv6_ranges() {
+        let blocked = [
+            "http://user:secret@example.com/",
+            "http://localhost./",
+            "http://app.localhost./",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[2002:7f00:0001::]/",
+            "http://[2001::]/",
+            "http://[100::1]/",
+            "http://[2001:2::1]/",
+        ];
+        for raw in blocked {
+            let url = reqwest::Url::parse(raw).expect("valid url syntax");
+            assert!(is_url_allowed(&url).is_err(), "expected blocked: {raw}");
+        }
+    }
+
+    #[test]
+    fn ddg_internal_host_check_is_case_insensitive() {
+        assert!(crate::agent::tools::web::search::url_is_ddg_internal(
+            "https://Lite.DuckDuckGo.COM/lite/"
+        ));
+        assert!(!crate::agent::tools::web::search::url_is_ddg_internal(
+            "https://notduckduckgo.com/"
+        ));
+    }
 }

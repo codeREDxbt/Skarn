@@ -105,4 +105,31 @@ mod cases {
         assert!(!unknown_custom.supports_custom_passthrough);
         assert!(resolve_effort_for_capability(Some("xhigh"), &unknown_custom).is_none());
     }
+
+    #[test]
+    fn provider_detect_uses_host_matching_not_substrings() {
+        assert_eq!(
+            ProviderKind::detect("https://baz.ai/v1", "custom-model"),
+            ProviderKind::Custom
+        );
+        assert_eq!(
+            ProviderKind::detect(
+                "https://evil.example/?ref=api.anthropic.com",
+                "custom-model"
+            ),
+            ProviderKind::Custom
+        );
+        assert_eq!(
+            ProviderKind::detect("http://localhost:11434/api/chat", "llama3"),
+            ProviderKind::Ollama
+        );
+        assert_eq!(
+            ollama_root_url("http://localhost:11434/api/chat"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            ollama_root_url("http://localhost:11434/v1/chat/completions"),
+            "http://localhost:11434"
+        );
+    }
 }

@@ -5,15 +5,29 @@ use reqwest::Url;
 use crate::chat_types::ToolResult;
 
 use super::guard::{next_hop, resolve_and_check};
-use super::{make_client, ok_result, read_body_capped, MAX_REDIRECTS, MAX_TEXT_BYTES};
+use super::{
+    ok_result, read_body_capped, CONNECT_TIMEOUT, FETCH_TIMEOUT, MAX_REDIRECTS, MAX_TEXT_BYTES,
+};
+
+fn make_pinned_client(url: &Url, addrs: &[std::net::SocketAddr]) -> Option<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(FETCH_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .user_agent(concat!("Skarn/", env!("CARGO_PKG_VERSION")));
+    if let Some(host) = url.host_str() {
+        let host = host.trim_matches(|c| c == '[' || c == ']');
+        if host.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+    }
+    builder.build().ok()
+}
 
 /// `web_fetch(url)` — GET the URL (SSRF-guarded, redirects re-checked
 /// per hop), strip HTML to readable text, cap at 256 KiB (truncation
 /// notice appended), and record the source URL in the result.
 pub async fn web_fetch(url: &str) -> ToolResult {
-    let Some(client) = make_client() else {
-        return ToolResult::error("", "web_fetch: could not build the HTTP client");
-    };
     let trimmed = url.trim();
     let mut current = match Url::parse(trimmed) {
         Ok(u) => u,
@@ -24,10 +38,16 @@ pub async fn web_fetch(url: &str) -> ToolResult {
     // Redirects are followed manually (policy: none) so that EVERY hop
     // goes back through resolve_and_check — a public page that bounces
     // to 169.254.169.254 is refused at the hop, never fetched.
+    // The resolved addresses are pinned onto the per-hop client to close
+    // DNS rebinding between check and connect.
     for _ in 0..=MAX_REDIRECTS {
-        if let Err(reason) = resolve_and_check(&current).await {
-            return ToolResult::error("", format!("web_fetch: {reason}"));
-        }
+        let addrs = match resolve_and_check(&current).await {
+            Ok(addrs) => addrs,
+            Err(reason) => return ToolResult::error("", format!("web_fetch: {reason}")),
+        };
+        let Some(client) = make_pinned_client(&current, &addrs) else {
+            return ToolResult::error("", "web_fetch: could not build the HTTP client");
+        };
         let resp = match client.get(current.clone()).send().await {
             Ok(r) => r,
             Err(e) => return ToolResult::error("", format!("web_fetch: request failed: {e}")),

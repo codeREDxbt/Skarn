@@ -170,7 +170,7 @@ pub fn bound_summary_to(summary: &str, max_chars: usize) -> String {
 
 /// Prefix marking a synthetic compaction-summary system message so subsequent
 /// compactions replace it in place instead of stacking summaries across turns.
-const COMPACTION_SUMMARY_PREFIX: &str =
+pub(super) const COMPACTION_SUMMARY_PREFIX: &str =
     "You are continuing a compacted Skarn coding-agent session. The full history is on \
      disk; this is the carried-forward state.\n\n";
 
@@ -312,7 +312,7 @@ pub async fn compact_conversation<C: ChatStream>(
     let (tx, mut rx) = mpsc::unbounded_channel::<ChatEvent>();
     let receipt = chat.stream_round(request, tx).await;
     let mut text = String::new();
-    while let Some(event) = rx.recv().await {
+    while let Ok(event) = rx.try_recv() {
         if let ChatEvent::Delta(delta) = event {
             text.push_str(&delta);
         }

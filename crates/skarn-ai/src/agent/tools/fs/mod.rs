@@ -27,12 +27,12 @@ mod write;
 mod tests;
 
 pub(crate) use paths::{
-    cap_output, de_verbatim, is_policy_path_rejection, rel_display, resolve_rooted,
+    cap_output, de_verbatim, is_policy_path_rejection, reject_secret, rel_display, resolve_rooted,
 };
 pub(crate) use read::{fuzzy_find, list_dir, read_file, search_files};
 #[cfg(test)]
 pub(crate) use write::{apply_delete, apply_edit, apply_write};
 pub(crate) use write::{
     apply_delete_cas, apply_edit_cas, apply_write_cas, capture_file_precondition, plan_edit,
-    plan_write, ExpectedFilePrecondition,
+    plan_write, EditRequest, ExpectedFilePrecondition,
 };

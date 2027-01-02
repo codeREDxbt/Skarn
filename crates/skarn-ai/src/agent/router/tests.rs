@@ -1366,4 +1366,28 @@ mod cases {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn force_bash_approval_gates_allowlisted_commands() {
+        let dir = std::env::temp_dir().join(format!("skarn-force-bash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let settings = AgentToolSettings {
+            workspace_trusted: true,
+            auto_approve_commands: vec!["git status".to_owned(), "cargo test".to_owned()],
+            ..AgentToolSettings::default()
+        };
+        let mut ctx = ToolContext::new(&dir, settings);
+        ctx.force_bash_approval = true;
+        let call = ToolCall {
+            id: "b-allow-1".to_owned(),
+            name: "bash".to_owned(),
+            arguments: r#"{"command":"git status"}"#.to_owned(),
+        };
+        let outcome = execute_tool(&ctx, call).await;
+        assert!(matches!(
+            outcome,
+            ToolOutcome::NeedsApproval(ApprovalCard::Command { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

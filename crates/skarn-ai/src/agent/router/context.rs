@@ -18,11 +18,7 @@ pub(super) struct PendingExecutionState {
     pub(super) snapshot: WorkspaceSnapshot,
     pub(super) precondition: Option<fs::ExpectedFilePrecondition>,
     pub(super) action_id: String,
-    #[allow(dead_code)]
-    pub(super) action_class: ActionClass,
     pub(super) risk: RiskLevel,
-    #[allow(dead_code)]
-    pub(super) target: String,
     pub(super) target_paths: Vec<String>,
     pub(super) explanation: RoutingExplanation,
 }

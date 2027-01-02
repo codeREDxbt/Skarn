@@ -357,20 +357,20 @@ pub fn spawn_child_turn(
                 };
                 return outcome.with_telemetry(steps_used, max_steps, elapsed_ms);
             }
-            match steer_rx.try_recv() {
-                Ok(text) => conversation.push(ChatMessage::user(text)),
-                Err(_) => {
-                    runtime_for_task.forget_steering(&child_id);
-                    let raw_final = conversation
-                        .iter()
-                        .rev()
-                        .find(|message| message.role == crate::types::Role::Assistant)
-                        .map(|message| message.content.clone())
-                        .unwrap_or_default();
-                    let cleaned_final = strip_think_blocks(&raw_final);
-                    return ChildOutcome::success(cleaned_final)
-                        .with_telemetry(steps_used, max_steps, elapsed_ms);
-                }
+            if let Some(text) =
+                runtime_for_task.try_recv_or_forget_steering(&child_id, &mut steer_rx)
+            {
+                conversation.push(ChatMessage::user(text));
+            } else {
+                let raw_final = conversation
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == crate::types::Role::Assistant)
+                    .map(|message| message.content.clone())
+                    .unwrap_or_default();
+                let cleaned_final = strip_think_blocks(&raw_final);
+                return ChildOutcome::success(cleaned_final)
+                    .with_telemetry(steps_used, max_steps, elapsed_ms);
             }
         }
     })

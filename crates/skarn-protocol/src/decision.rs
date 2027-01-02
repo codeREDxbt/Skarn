@@ -356,12 +356,11 @@ pub struct DecisionEvalReportDto {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)]
 pub enum DecisionCommandReplyDto {
-    ProviderStatus(DecisionProviderStatusDto),
+    ProviderStatus(Box<DecisionProviderStatusDto>),
     ProviderTest(DecisionProviderTestResultDto),
     LayaHardware(LayaHardwareProbeDto),
-    LayaStatus(LayaStatusDto),
+    LayaStatus(Box<LayaStatusDto>),
     LayaSelfTest(LayaSelfTestReportDto),
     Telemetry(Vec<DecisionTelemetryEntryDto>),
     EvalReport(DecisionEvalReportDto),

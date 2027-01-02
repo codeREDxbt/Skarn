@@ -1,6 +1,5 @@
 //! Shell resolution, environment stripping, timeout clamping, and process execution (§17.5).
 
-#[cfg(unix)]
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
@@ -71,26 +70,17 @@ pub(super) fn unix_is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the resolved shell needs PowerShell flags. On Windows the shell
-/// contract stays PowerShell-first; on Unix only an explicitly configured
-/// `pwsh`/`powershell` executable gets PowerShell flags — every other shell
-/// is POSIX (`-c`).
+/// Whether the resolved shell needs PowerShell flags. Only `pwsh`/`powershell`
+/// executables receive PowerShell flags; POSIX shells (including Git Bash on
+/// Windows) receive `-c`.
 pub(super) fn shell_uses_powershell_flags(shell: &str) -> bool {
-    #[cfg(not(unix))]
-    {
-        let _ = shell;
-        true
-    }
-    #[cfg(unix)]
-    {
-        let name = Path::new(shell)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(shell);
-        let lower = name.to_ascii_lowercase();
-        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-        stem == "pwsh" || stem == "powershell"
-    }
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(shell);
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    stem == "pwsh" || stem == "powershell"
 }
 
 /// §17.5 environment: build the child's env from the fixed
@@ -165,6 +155,10 @@ pub(crate) async fn run_bash(
         None => ctx.root.clone(),
     };
 
+    if ctx.abort.is_killed() {
+        return ToolResult::error(id, "command stopped by the user");
+    }
+
     let shell = resolve_shell(&ctx.settings.shell);
     let mut cmd = Command::new(&shell);
     if shell_uses_powershell_flags(&shell) {
@@ -179,7 +173,8 @@ pub(crate) async fn run_bash(
         .current_dir(de_verbatim(&cwd))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     skarn_core::apply_no_window_group(cmd.as_std_mut());
 
     let mut child = match cmd.spawn() {
@@ -300,9 +295,14 @@ fn spawn_read(
 
 /// After a kill, give the pipe tasks a moment to observe EOF and finish
 /// (they normally complete immediately — the OS closes the handles).
-async fn drain(task: tokio::task::JoinHandle<Vec<u8>>) -> Result<Vec<u8>, tokio::task::JoinError> {
-    match tokio::time::timeout(Duration::from_secs(2), task).await {
+async fn drain(
+    mut task: tokio::task::JoinHandle<Vec<u8>>,
+) -> Result<Vec<u8>, tokio::task::JoinError> {
+    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
         Ok(result) => result,
-        Err(_) => Ok(Vec::new()),
+        Err(_) => {
+            task.abort();
+            Ok(Vec::new())
+        }
     }
 }
