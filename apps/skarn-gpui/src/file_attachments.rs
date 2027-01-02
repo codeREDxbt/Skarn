@@ -22,6 +22,7 @@ pub struct PendingFileAttachment {
     pub id: String,
     pub path: PathBuf,
     pub display_path: String,
+    workspace_path: Option<WorkspacePath>,
     pub name: String,
     pub ext: String,
     pub byte_size: u64,
@@ -43,8 +44,9 @@ impl PendingFileAttachment {
             return Err(format!("'{}' is not a regular file.", path.display()));
         }
 
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let resolved_clean = clean_path(&resolved);
+        let resolved = std::fs::canonicalize(path)
+            .map_err(|err| format!("Could not resolve '{}': {err}", path.display()))?;
+        let resolved_clean = skarn_fs::strip_verbatim_path(&resolved);
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -58,13 +60,19 @@ impl PendingFileAttachment {
             .map(|e| e.to_ascii_uppercase())
             .unwrap_or_else(|| "FILE".to_string());
 
-        let display_path = compute_display_path(&resolved_clean, workspace_root);
+        let relative =
+            workspace_root.and_then(|root| workspace_relative_path(&resolved_clean, root));
+        let workspace_path = relative
+            .as_ref()
+            .and_then(|rel| WorkspacePath::new(rel.clone()).ok());
+        let display_path = relative.unwrap_or_else(|| normalize_slashes(&resolved_clean));
         let byte_size = meta.len();
 
         Ok(Self {
             id: format!("file-{}", Uuid::new_v4()),
             path: resolved_clean,
             display_path,
+            workspace_path,
             name,
             ext,
             byte_size,
@@ -76,75 +84,50 @@ impl PendingFileAttachment {
         format_byte_size(self.byte_size.min(usize::MAX as u64) as usize)
     }
 
-    /// Convert into wire `AttachmentDto` with `AttachmentKindDto::File`.
-    ///
-    /// Uses `WorkspacePath::new` when `display_path` is a valid workspace-relative path.
-    /// For files outside the workspace, leaves `path: None` (preserving `WorkspacePath`
-    /// security invariants) and includes the normalized path + byte size in `label`.
+    /// Use the validated path captured at attachment time, independent of the display label.
     pub fn to_attachment_dto(&self) -> AttachmentDto {
         let size_label = self.formatted_size();
-        match WorkspacePath::new(self.display_path.clone()) {
-            Ok(ws_path) => AttachmentDto {
-                path: Some(ws_path),
-                kind: AttachmentKindDto::File,
-                selection: None,
-                label: Some(format!("{} ({size_label})", self.name)),
-                mime_type: None,
-                data_base64: None,
-                name: Some(self.name.clone()),
-                width: None,
-                height: None,
-            },
-            Err(_) => AttachmentDto {
-                path: None,
-                kind: AttachmentKindDto::File,
-                selection: None,
-                label: Some(format!("{} ({size_label})", self.display_path)),
-                mime_type: None,
-                data_base64: None,
-                name: Some(self.name.clone()),
-                width: None,
-                height: None,
-            },
+        let label = if self.workspace_path.is_some() {
+            &self.name
+        } else {
+            &self.display_path
+        };
+        AttachmentDto {
+            path: self.workspace_path.clone(),
+            kind: AttachmentKindDto::File,
+            selection: None,
+            label: Some(format!("{label} ({size_label})")),
+            mime_type: None,
+            data_base64: None,
+            name: Some(self.name.clone()),
+            width: None,
+            height: None,
         }
     }
-}
-
-fn clean_path(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    let stripped = skarn_fs::strip_verbatim_prefix(&raw);
-    PathBuf::from(stripped.into_owned())
 }
 
 fn normalize_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn compute_display_path(resolved_file: &Path, workspace_root: Option<&Path>) -> String {
-    if let Some(root) = workspace_root {
-        let root_resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let root_clean = clean_path(&root_resolved);
-        if let Ok(rel) = resolved_file.strip_prefix(&root_clean) {
-            let rel_norm = normalize_slashes(rel);
-            if !rel_norm.is_empty() {
-                return rel_norm;
-            }
-        }
-        #[cfg(windows)]
-        {
-            let file_norm = normalize_slashes(resolved_file);
-            let root_norm = normalize_slashes(&root_clean);
-            let root_trimmed = root_norm.trim_end_matches('/');
-            if let Some(rest) = strip_prefix_ascii_case_insensitive(&file_norm, root_trimmed) {
-                if let Some(rel) = rest.strip_prefix('/') {
-                    if !rel.is_empty() {
-                        return rel.to_string();
-                    }
-                }
-            }
-        }
+fn workspace_relative_path(resolved_file: &Path, root: &Path) -> Option<String> {
+    let root_resolved = std::fs::canonicalize(root).ok()?;
+    let root_clean = skarn_fs::strip_verbatim_path(&root_resolved);
+    if let Ok(rel) = resolved_file.strip_prefix(&root_clean) {
+        let rel = normalize_slashes(rel);
+        return (!rel.is_empty()).then_some(rel);
     }
-    normalize_slashes(resolved_file)
+    #[cfg(windows)]
+    {
+        let file_norm = normalize_slashes(resolved_file);
+        let root_norm = normalize_slashes(&root_clean);
+        let rest =
+            strip_prefix_ascii_case_insensitive(&file_norm, root_norm.trim_end_matches('/'))?;
+        let rel = rest.strip_prefix('/')?;
+        (!rel.is_empty()).then(|| rel.to_string())
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 #[cfg(windows)]
@@ -239,7 +222,7 @@ mod tests {
         assert!(inside_dto.data_base64.is_none());
 
         let outside = write_sample(outside_dir.path(), "notes.md", b"# External note");
-        let outside_att = PendingFileAttachment::from_path(&outside, Some(ws.path()))
+        let mut outside_att = PendingFileAttachment::from_path(&outside, Some(ws.path()))
             .expect("outside attachment");
         assert!(outside_att.display_path.ends_with("/notes.md"));
         assert!(!outside_att.display_path.contains('\\'));
@@ -257,5 +240,8 @@ mod tests {
             outside_label.ends_with("(15 B)"),
             "label should end with byte size: {outside_label}"
         );
+
+        outside_att.display_path = "docs/spec.pdf".to_string();
+        assert!(outside_att.to_attachment_dto().path.is_none());
     }
 }

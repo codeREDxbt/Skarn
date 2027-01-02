@@ -534,7 +534,18 @@ mod cases {
             .expect("read editor");
         assert!(!has_host_at_boot);
 
-        // Ctrl+J toggles bottom dock in EditorWindow; Ctrl+` toggles right-sidebar Terminal in AgentsWindow.
+        // Both shortcuts must see a session before focus can request a real OS PTY.
+        bridge.update(cx, |b, _| {
+            let id = "headless-terminal".to_string();
+            b.terminals.push(runtime_bridge::TerminalSessionBuffer::new(
+                id.clone(),
+                "test-shell".into(),
+                String::new(),
+                80,
+                24,
+            ));
+            b.active_terminal_id = Some(id);
+        });
         let _ = cx.update_window(editor_h.into(), |view, window, cx| {
             let ed = view.downcast::<EditorWindow>().expect("EditorWindow");
             let fh = ed.read(cx).focus_handle.clone();
@@ -549,7 +560,10 @@ mod cases {
         });
         assert!(cx.update(|cx| {
             let b = bridge.read(cx);
-            b.inspector_open && b.inspector_tab == runtime_bridge::InspectorTab::Terminal
+            b.inspector_open
+                && b.inspector_tab == runtime_bridge::InspectorTab::Terminal
+                && b.terminals.len() == 1
+                && b.active_terminal_id.as_deref() == Some("headless-terminal")
         }));
 
         // Switch AgentsWindow left rail to Automations and back to Sessions.
@@ -1297,6 +1311,18 @@ mod cases {
                 ThemeVariant::AlabasterDaylight
             );
             assert!(!shared_bridge.read(cx).command_palette_open);
+
+            let editor_target = window
+                .focused(cx)
+                .expect("editor focus after palette action");
+            editor_focus.dispatch_action(&editor_window::EditorOpenCommandPalette, window, cx);
+            assert!(!editor_target.is_focused(window));
+            editor_focus.dispatch_action(&editor_window::EditorOpenCommandPalette, window, cx);
+            assert!(!shared_bridge.read(cx).command_palette_open);
+            assert!(
+                editor_target.is_focused(window),
+                "toggle-close must return editor focus"
+            );
 
             shared_bridge.update(cx, |b, cx| {
                 b.open_turn_file_diff("src/main.rs", true, cx);
@@ -2231,8 +2257,7 @@ mod cases {
 
         // 3. Close back, then reopen via Ctrl+Shift+I (`ToggleInspector`) onto a non-PTY tab
         //    so the deterministic `TestScheduler` never spawns a live OS PTY reader thread
-        //    (folderless `ToggleInspectorTerminal` state is asserted without drawing in the
-        //    dual-window test above).
+        //    (the dual-window test seeds an in-memory terminal before dispatch).
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| b.toggle_inspector(cx));
         });

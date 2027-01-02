@@ -13,8 +13,8 @@ mod cases {
     };
     use super::super::render_blocks::render_block_slice;
     use super::super::spans::{
-        apply_selection_highlight, apply_tail_alpha_fade_utf8, build_inline_spans_runs,
-        build_inline_spans_runs_with_pills, inline_code_pill_colors,
+        apply_selection_highlight, apply_tail_alpha_fade_utf8, build_inline_spans_runs_with_pills,
+        inline_code_pill_colors,
     };
     use super::super::table::{TABLE_MIN_COL_PX, TABLE_PROSE_MIN_COL_PX};
     use super::super::*;
@@ -201,8 +201,8 @@ Hello **bold** *italic* ~~old~~ `code`!
         let MdBlock::Paragraph(spans) = &blocks[0] else {
             panic!("expected paragraph");
         };
-        let (full_text, _runs) =
-            build_inline_spans_runs(spans, theme, FontWeight::NORMAL, theme.ink_primary);
+        let (full_text, _, _) =
+            build_inline_spans_runs_with_pills(spans, theme, FontWeight::NORMAL, theme.ink_primary);
         assert!(
             full_text.contains("\u{00A0}apps/skarn-gpui/src/transcript.rs\u{00A0}"),
             "inline code pill padding must use non-breaking spaces"
@@ -333,8 +333,12 @@ Hello **bold** *italic* ~~old~~ `code`!
                 ..Default::default()
             },
         ];
-        let (full, runs) =
-            build_inline_spans_runs(&spans, theme, FontWeight::NORMAL, theme.ink_primary);
+        let (full, runs, _) = build_inline_spans_runs_with_pills(
+            &spans,
+            theme,
+            FontWeight::NORMAL,
+            theme.ink_primary,
+        );
         let sel_bg: Hsla = theme.editor_selection.into();
 
         // Select starting mid-bold ("ld") through mid-code ("\u{00A0}fn")

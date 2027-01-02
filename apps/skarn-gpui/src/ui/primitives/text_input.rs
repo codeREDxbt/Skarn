@@ -158,7 +158,6 @@ impl StudioTextInput {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
     }

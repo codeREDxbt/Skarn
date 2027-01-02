@@ -38,7 +38,7 @@ impl BrowserViewport {
     }
 
     /// Constrained preview width in logical pixels (`None` fills available container).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub const fn max_width_px(self) -> Option<f32> {
         match self {
             Self::Desktop => None,
@@ -48,7 +48,7 @@ impl BrowserViewport {
     }
 
     /// Compute the effective child preview rectangle inside a host slot.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub fn compute_rect(self, slot_w: f32, slot_h: f32) -> (f32, f32, f32, f32) {
         let clamped_h = slot_h.max(60.0);
         match self.max_width_px() {
@@ -108,6 +108,9 @@ pub fn validate_preview_url(raw: &str) -> Result<ValidatedPreviewUrl, String> {
         return Err(format!(
             "Blocked scheme `{scheme}:`. Live Browser allows only http:// or https:// on localhost."
         ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Live Browser URLs cannot include credentials.".to_string());
     }
     let host = parsed
         .host_str()

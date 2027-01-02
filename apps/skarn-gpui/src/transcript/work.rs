@@ -1,6 +1,16 @@
 use super::tools::{classify_completed_tool, ToolActivityCategory};
 use super::*;
 
+struct WorkStepFilter {
+    reasoning: bool,
+    interim: bool,
+    tools: bool,
+}
+
+fn is_live_thinking(work: &TurnWorkSummaryData) -> bool {
+    work.is_streaming && !work.has_visible_prose && !work.thought.trim().is_empty()
+}
+
 pub(super) fn should_show_tool_outside_collapsed_drawer(
     tool: &ToolWorkItem,
     _work: &TurnWorkSummaryData,
@@ -10,7 +20,7 @@ pub(super) fn should_show_tool_outside_collapsed_drawer(
 
 impl TranscriptView {
     pub(super) fn toggle_turn_expanded(&mut self, turn_id: String, cx: &mut Context<Self>) {
-        let is_live_thinking = self.cached_items.iter().any(|it| {
+        let live_thinking = self.cached_items.iter().any(|it| {
             matches!(
                 it,
                 TranscriptItem::AssistantWork {
@@ -18,12 +28,10 @@ impl TranscriptView {
                     work,
                     ..
                 } if tid == &turn_id
-                    && work.is_streaming
-                    && !work.has_visible_prose
-                    && !work.thought.trim().is_empty()
+                    && is_live_thinking(work)
             )
         });
-        if is_live_thinking {
+        if live_thinking {
             let current = self
                 .live_thinking_modes
                 .get(&turn_id)
@@ -53,15 +61,11 @@ impl TranscriptView {
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_chronological_work_steps(
         &mut self,
         turn_id: &str,
         steps: &[WorkStep],
-        include_reasoning: bool,
-        include_interim: bool,
-        include_tools: bool,
-        is_streaming: bool,
+        filter: WorkStepFilter,
         selection: Option<&SelectionContext>,
         t: StudioTheme,
         cx: &mut Context<Self>,
@@ -76,19 +80,10 @@ impl TranscriptView {
         let flush_reasoning = |this: &mut Self,
                                batch: &mut Vec<String>,
                                b_ix: &mut usize,
-                               out: &mut Vec<AnyElement>,
-                               cx: &mut Context<Self>| {
+                               out: &mut Vec<AnyElement>| {
             if !batch.is_empty() {
-                if include_reasoning {
-                    out.push(this.render_reasoning_steps(
-                        turn_id,
-                        *b_ix,
-                        batch,
-                        is_streaming,
-                        selection,
-                        t,
-                        cx,
-                    ));
+                if filter.reasoning {
+                    out.push(this.render_reasoning_steps(turn_id, *b_ix, batch, selection, t));
                     *b_ix += 1;
                 }
                 batch.clear();
@@ -135,14 +130,14 @@ impl TranscriptView {
                         &mut out,
                         cx,
                     );
-                    flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out, cx);
-                    if include_interim {
+                    flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out);
+                    if filter.interim {
                         out.push(self.render_interim_narration(text, t));
                     }
                 }
                 WorkStep::Tool(tool) => {
-                    flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out, cx);
-                    if !include_tools {
+                    flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out);
+                    if !filter.tools {
                         continue;
                     }
                     match classify_completed_tool(tool) {
@@ -199,7 +194,7 @@ impl TranscriptView {
             &mut out,
             cx,
         );
-        flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out, cx);
+        flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out);
         out
     }
 
@@ -212,15 +207,12 @@ impl TranscriptView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_expanded = self.expanded_turns.contains(&work.turn_id);
         let turn_id = work.turn_id.clone();
-        let is_live_thinking =
-            work.is_streaming && !work.has_visible_prose && !work.thought.trim().is_empty();
 
         // Live thinking before visible prose toggles strictly between 2 states:
         // Collapsed (default 1-line header) <-> Expanded (single bounded matte card
         // with sticky header + internal scrollable prose well).
-        if is_live_thinking {
+        if is_live_thinking(work) {
             let live_mode = self
                 .live_thinking_modes
                 .get(&turn_id)
@@ -228,12 +220,9 @@ impl TranscriptView {
                 .unwrap_or_default();
             return match live_mode {
                 LiveThinkingMode::Collapsed => self.render_disclosure_drawer(
-                    &turn_id,
                     &work.collapsed_label(),
                     work,
                     false,
-                    false,
-                    true,
                     selection,
                     t,
                     cx,
@@ -248,10 +237,11 @@ impl TranscriptView {
             let children = self.render_chronological_work_steps(
                 &turn_id,
                 &work.timeline_steps,
-                !flatten_reasoning,
-                true,
-                true,
-                work.is_streaming,
+                WorkStepFilter {
+                    reasoning: !flatten_reasoning,
+                    interim: true,
+                    tools: true,
+                },
                 selection,
                 t,
                 cx,
@@ -271,10 +261,11 @@ impl TranscriptView {
             let thought_and_interim = self.render_chronological_work_steps(
                 &turn_id,
                 &work.timeline_steps,
-                !flatten_reasoning,
-                true,
-                false,
-                work.is_streaming,
+                WorkStepFilter {
+                    reasoning: !flatten_reasoning,
+                    interim: true,
+                    tools: false,
+                },
                 selection,
                 t,
                 cx,
@@ -302,17 +293,7 @@ impl TranscriptView {
                             }
                         )
                     };
-                    el.child(self.render_disclosure_drawer(
-                        &turn_id,
-                        &label,
-                        work,
-                        is_expanded,
-                        false,
-                        false,
-                        selection,
-                        t,
-                        cx,
-                    ))
+                    el.child(self.render_disclosure_drawer(&label, work, false, selection, t, cx))
                 })
                 .into_any_element();
         }
@@ -366,12 +347,9 @@ impl TranscriptView {
                     )
                 })
                 .child(self.render_disclosure_drawer(
-                    &turn_id,
                     &work.summary_toggle_label(),
                     work,
-                    is_expanded,
                     !flatten_reasoning,
-                    false,
                     selection,
                     t,
                     cx,
@@ -380,31 +358,27 @@ impl TranscriptView {
         }
 
         self.render_disclosure_drawer(
-            &turn_id,
             &work.collapsed_label(),
             work,
-            is_expanded,
             !flatten_reasoning,
-            false,
             selection,
             t,
             cx,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_disclosure_drawer(
         &mut self,
-        turn_id: &str,
         label: &str,
         work: &TurnWorkSummaryData,
-        is_expanded: bool,
         include_reasoning: bool,
-        hide_body: bool,
         selection: Option<&SelectionContext>,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let hide_body = is_live_thinking(work);
+        let is_expanded = !hide_body && self.expanded_turns.contains(&work.turn_id);
+        let turn_id = work.turn_id.as_str();
         let toggle_id = turn_id.to_string();
         let selector_id = turn_id.to_string();
 
@@ -534,14 +508,15 @@ impl TranscriptView {
                     )
                 }
             })
-            .when(is_expanded && !hide_body, |el| {
+            .when(is_expanded, |el| {
                 let body_items = self.render_chronological_work_steps(
                     turn_id,
                     &work.timeline_steps,
-                    include_reasoning,
-                    include_reasoning,
-                    true,
-                    work.is_streaming,
+                    WorkStepFilter {
+                        reasoning: include_reasoning,
+                        interim: include_reasoning,
+                        tools: true,
+                    },
                     selection,
                     t,
                     cx,

@@ -46,7 +46,6 @@ pub struct MarkdownRenderOptions<'a> {
 
 /// Render parsed Markdown blocks into a vertical GPUI element tree.
 /// `on_copy_code` receives `(block_key, code_string)` when a user clicks a fenced code block's Copy button.
-#[allow(dead_code)]
 pub fn render_markdown_blocks(
     msg_id: &str,
     blocks: &[MdBlock],
@@ -112,7 +111,6 @@ pub fn render_single_cached_markdown_block(
 }
 
 /// Render block-memoized Markdown blocks reusing pre-highlighted `StyledText` runs per cached block.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_cached_markdown_blocks(
     msg_id: &str,
     cached_blocks: &[Arc<CachedMdBlock>],
@@ -160,8 +158,7 @@ pub(super) fn render_inline_paragraph(
             .child(SelectableText::styled_faded_with_pills(
                 SharedString::from(format!("{scope_id}-sel")),
                 full,
-                runs,
-                pills,
+                (runs, pills),
                 opts.selection,
                 opts.tail_fade.as_ref(),
                 Some(base_color),
@@ -340,8 +337,7 @@ pub(super) fn render_inline_paragraph(
             .child(SelectableText::styled_faded_with_pills(
                 SharedString::from(format!("{scope_id}-sel")),
                 full,
-                runs,
-                pills,
+                (runs, pills),
                 opts.selection,
                 opts.tail_fade.as_ref(),
                 Some(base_color),
@@ -359,8 +355,7 @@ pub(super) fn render_inline_paragraph(
             SelectableText::styled_faded_with_pills(
                 interactive_id,
                 full,
-                runs,
-                pills,
+                (runs, pills),
                 opts.selection,
                 opts.tail_fade.as_ref(),
                 Some(base_color),
@@ -379,29 +374,35 @@ pub(super) fn render_block_slice(
     code_counter: &mut usize,
     opts: &MarkdownRenderOptions<'_>,
 ) -> AnyElement {
+    let mut state = CodeRenderState {
+        prehighlighted,
+        hl_cursor,
+        code_counter,
+    };
     render_block_slice_with_color_and_depth(
         scope_id,
         blocks,
         theme,
         theme.prose_ink,
         0,
-        prehighlighted,
-        hl_cursor,
-        code_counter,
+        &mut state,
         opts,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CodeRenderState<'a> {
+    prehighlighted: Option<&'a [Vec<TextRun>]>,
+    hl_cursor: &'a mut usize,
+    code_counter: &'a mut usize,
+}
+
 fn render_block_slice_with_color_and_depth(
     scope_id: &str,
     blocks: &[MdBlock],
     theme: StudioTheme,
     prose_color: gpui::Rgba,
     list_depth: usize,
-    prehighlighted: Option<&[Vec<TextRun>]>,
-    hl_cursor: &mut usize,
-    code_counter: &mut usize,
+    state: &mut CodeRenderState<'_>,
     opts: &MarkdownRenderOptions<'_>,
 ) -> AnyElement {
     let mut container = div().w_full().flex().flex_col();
@@ -466,8 +467,7 @@ fn render_block_slice_with_color_and_depth(
                         .child(SelectableText::styled_faded_with_pills(
                             SharedString::from(format!("{scope_id}-h-{bi}")),
                             full,
-                            runs,
-                            pills,
+                            (runs, pills),
                             opts.selection,
                             opts.tail_fade.as_ref(),
                             Some(theme.prose_strong),
@@ -506,9 +506,7 @@ fn render_block_slice_with_color_and_depth(
                     theme,
                     theme.prose_muted,
                     list_depth,
-                    prehighlighted,
-                    hl_cursor,
-                    code_counter,
+                    state,
                     opts,
                 );
                 container = container.child(
@@ -530,13 +528,14 @@ fn render_block_slice_with_color_and_depth(
                 code,
                 unclosed,
             } => {
-                let block_key = format!("{scope_id}-code-{}", *code_counter);
-                *code_counter += 1;
-                let code_runs = prehighlighted
-                    .and_then(|arr| arr.get(*hl_cursor))
+                let block_key = format!("{scope_id}-code-{}", *state.code_counter);
+                *state.code_counter += 1;
+                let code_runs = state
+                    .prehighlighted
+                    .and_then(|arr| arr.get(*state.hl_cursor))
                     .cloned()
                     .unwrap_or_else(|| compute_highlighted_code_runs(code, lang.as_deref(), theme));
-                *hl_cursor += 1;
+                *state.hl_cursor += 1;
                 container = container.child(
                     render_code_block(
                         block_key,
@@ -626,9 +625,7 @@ fn render_block_slice_with_color_and_depth(
                         theme,
                         prose_color,
                         list_depth + 1,
-                        prehighlighted,
-                        hl_cursor,
-                        code_counter,
+                        state,
                         opts,
                     );
 

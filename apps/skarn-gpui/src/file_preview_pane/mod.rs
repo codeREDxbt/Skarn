@@ -57,7 +57,7 @@ pub struct FilePreviewPaneView {
     image_cache: BoundedMediaImageCache<DecodedMediaImage>,
     image_cache_scope: (Option<String>, Option<String>),
     image_loading: bool,
-    image_load_gen: u64,
+    load_gen: u64,
     pdf_meta: Option<BinaryPreviewMeta>,
     pdf_host: Option<PdfWebViewHost>,
     last_pdf_rect: Option<(f32, f32, f32, f32)>,
@@ -65,7 +65,7 @@ pub struct FilePreviewPaneView {
     load_error: Option<String>,
     added_lines: HashSet<u32>,
     copied_key: Option<String>,
-    _image_load_task: Task<()>,
+    _load_task: Task<()>,
     _copy_reset_task: Task<()>,
     last_observer_key: u64,
 }
@@ -106,7 +106,7 @@ impl FilePreviewPaneView {
             image_cache: BoundedMediaImageCache::new(PREVIEW_IMAGE_CACHE_CAPACITY),
             image_cache_scope: (None, None),
             image_loading: false,
-            image_load_gen: 0,
+            load_gen: 0,
             pdf_meta: None,
             pdf_host: None,
             last_pdf_rect: None,
@@ -114,7 +114,7 @@ impl FilePreviewPaneView {
             load_error: None,
             added_lines: HashSet::new(),
             copied_key: None,
-            _image_load_task: Task::ready(()),
+            _load_task: Task::ready(()),
             _copy_reset_task: Task::ready(()),
             last_observer_key: initial_key,
         };
@@ -157,13 +157,6 @@ impl FilePreviewPaneView {
                 self.pdf_init_error = Some(err);
             }
         }
-    }
-
-    /// Force-reload the currently previewed file from disk and refresh added-line markers.
-    #[allow(dead_code)]
-    pub fn refresh_from_disk(&mut self, cx: &mut Context<Self>) {
-        self.sync_from_bridge(true, cx);
-        cx.notify();
     }
 
     fn copy_with_feedback(

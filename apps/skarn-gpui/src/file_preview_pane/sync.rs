@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use gpui::{Context, Task};
 
 use crate::diff_view::{flatten_file_diff, parse_unified_diff};
@@ -42,6 +40,7 @@ impl FilePreviewPaneView {
 
         let next_scope = (ws_root.clone(), session_id);
         if self.image_cache_scope != next_scope {
+            self.loaded_key = None;
             self.image_cache_scope = next_scope;
             self.clear_image_cache(cx);
         }
@@ -55,8 +54,7 @@ impl FilePreviewPaneView {
             self.binary_meta = None;
             self.clear_image_cache(cx);
             self.image_loading = false;
-            self.image_load_gen = self.image_load_gen.wrapping_add(1);
-            self._image_load_task = Task::ready(());
+            self.cancel_load();
             self.pdf_meta = None;
             self.pdf_host = None;
             self.last_pdf_rect = None;
@@ -85,6 +83,7 @@ impl FilePreviewPaneView {
         }
 
         if let Some(inline) = fp.inline_content {
+            self.cancel_load();
             if force || key_changed || rev_changed {
                 let is_md = is_markdown_path(&fp.rel_path, fp.inline_lang.as_deref());
                 let lang = language_for_path(&fp.rel_path, fp.inline_lang.as_deref());
@@ -114,6 +113,10 @@ impl FilePreviewPaneView {
         }
 
         let Some(root) = ws_root else {
+            self.cancel_load();
+            self.content.clear();
+            self.lines.clear();
+            self.md_blocks.clear();
             self.binary_meta = None;
             self.clear_image_cache(cx);
             self.image_loading = false;
@@ -146,6 +149,7 @@ impl FilePreviewPaneView {
         self.loaded_key = Some(next_key);
         self.loaded_revision = rev;
         self.loaded_tree_revision = Some(tree_rev);
+        self.cancel_load();
 
         // Handle PDFs and raster images directly without the 2 MB text-preview cap.
         if is_pdf_path(&fp.rel_path) {
@@ -155,8 +159,6 @@ impl FilePreviewPaneView {
             self.binary_meta = None;
             self.clear_image_cache(cx);
             self.image_loading = false;
-            self.image_load_gen = self.image_load_gen.wrapping_add(1);
-            self._image_load_task = Task::ready(());
             self.pdf_host = None;
             self.last_pdf_rect = None;
             self.pdf_init_error = None;
@@ -224,17 +226,16 @@ impl FilePreviewPaneView {
                     }
                     self.image_loading = true;
                     self.drop_active_image(cx);
-                    self.image_load_gen = self.image_load_gen.wrapping_add(1);
-                    let gen = self.image_load_gen;
+                    let gen = self.load_gen;
                     let seed = format!("preview-img-{cache_key}");
                     let path_for_task = abs_path.clone();
                     let task = cx.background_executor().spawn(async move {
                         load_decoded_image_from_path(&path_for_task, &seed, PREVIEW_MAX_EDGE_PX)
                     });
-                    self._image_load_task = cx.spawn(async move |this, cx| {
+                    self._load_task = cx.spawn(async move |this, cx| {
                         let outcome = task.await;
                         let _ = this.update(cx, |view, cx| {
-                            if view.image_load_gen != gen {
+                            if view.load_gen != gen {
                                 if let Ok(stale) = outcome {
                                     drop_render_image(stale.render_image, cx);
                                 }
@@ -273,56 +274,77 @@ impl FilePreviewPaneView {
 
         self.clear_image_cache(cx);
         self.image_loading = false;
-        self.image_load_gen = self.image_load_gen.wrapping_add(1);
-        self._image_load_task = Task::ready(());
         self.pdf_meta = None;
         self.pdf_host = None;
         self.last_pdf_rect = None;
         self.pdf_init_error = None;
-
-        match read_workspace_file_safe(&root, &fp.rel_path) {
-            Ok((_path, content, mtime, len)) => {
-                let is_md = is_markdown_path(&fp.rel_path, None);
-                let lang = language_for_path(&fp.rel_path, None);
-                self.is_markdown = is_md;
-                self.language = lang;
-                self.md_blocks = if is_md {
-                    parse_markdown(&content)
-                } else {
-                    Vec::new()
-                };
-                self.lines = content.split('\n').map(|s| s.to_string()).collect();
-                self.content = content;
-                self.last_mtime = mtime;
-                self.last_len = len;
-                self.binary_meta = None;
-                self.load_error = None;
-            }
-            Err(err) => {
-                self.content.clear();
-                self.lines.clear();
-                self.md_blocks.clear();
-                self.last_mtime = None;
-                self.last_len = 0;
-                if err == "Binary file cannot be previewed as text."
-                    || err == "File is not valid UTF-8 text."
-                {
-                    let abs_path = std::fs::canonicalize(Path::new(&root).join(&fp.rel_path))
-                        .unwrap_or_else(|_| Path::new(&root).join(&fp.rel_path));
-                    let size_bytes = std::fs::metadata(&abs_path).map(|m| m.len()).unwrap_or(0);
-                    let (leaf, _) = split_leaf_and_dir(&fp.rel_path);
-                    self.binary_meta = Some(BinaryPreviewMeta {
-                        file_name: leaf.to_string(),
-                        file_type: binary_file_type_label(&fp.rel_path).to_string(),
-                        size_bytes,
-                        abs_path,
-                    });
-                    self.load_error = None;
-                } else {
-                    self.binary_meta = None;
-                    self.load_error = Some(err);
-                }
-            }
+        if key_changed {
+            self.content.clear();
+            self.lines.clear();
+            self.md_blocks.clear();
+            self.binary_meta = None;
+            self.load_error = None;
         }
+
+        let gen = self.load_gen;
+        let rel = fp.rel_path;
+        let is_md = is_markdown_path(&rel, None);
+        let lang = language_for_path(&rel, None);
+        let task = cx.background_executor().spawn(async move {
+            let (path, text, mtime, len) = read_workspace_file_safe(&root, &rel)?;
+            let mut binary = None;
+            let content = text.unwrap_or_else(|| {
+                binary = Some(BinaryPreviewMeta {
+                    file_name: split_leaf_and_dir(&rel).0.to_string(),
+                    file_type: binary_file_type_label(&rel).to_string(),
+                    size_bytes: len,
+                    abs_path: path,
+                });
+                String::new()
+            });
+            let blocks = if is_md {
+                parse_markdown(&content)
+            } else {
+                Vec::new()
+            };
+            let lines = content.split('\n').map(str::to_owned).collect();
+            Ok::<_, String>((content, lines, blocks, binary, mtime, len))
+        });
+        self._load_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if gen != view.load_gen {
+                    return;
+                }
+                view.is_markdown = is_md;
+                view.language = lang;
+                match result {
+                    Ok((content, lines, blocks, binary, mtime, len)) => {
+                        view.content = content;
+                        view.lines = lines;
+                        view.md_blocks = blocks;
+                        view.binary_meta = binary;
+                        view.last_mtime = mtime;
+                        view.last_len = len;
+                        view.load_error = None;
+                    }
+                    Err(err) => {
+                        view.content.clear();
+                        view.lines.clear();
+                        view.md_blocks.clear();
+                        view.binary_meta = None;
+                        view.last_mtime = None;
+                        view.last_len = 0;
+                        view.load_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn cancel_load(&mut self) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        self._load_task = Task::ready(());
     }
 }

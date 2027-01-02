@@ -18,7 +18,6 @@ use super::tests::cases::{alloc_row_probe, record_row_probe};
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
 pub enum ButtonVariant {
     Ghost,
     Hairline,
@@ -28,11 +27,10 @@ pub enum ButtonVariant {
 
 /// Tactile Studio v3 button builder returning a `Stateful<Div>` so callers can
 /// attach `.on_click(...)`, tooltips, or extra layout modifiers directly.
-#[allow(dead_code)]
 pub struct StudioButton;
 
 impl StudioButton {
-    #[allow(clippy::too_many_arguments, clippy::new_ret_no_self)]
+    #[allow(clippy::new_ret_no_self)]
     pub fn new(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -211,7 +209,6 @@ impl StudioKeycap {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
 pub enum CalloutTone {
     Accent,
     Info,
@@ -390,7 +387,6 @@ impl StudioCallout {
 pub struct StudioToggleRow;
 
 impl StudioToggleRow {
-    #[allow(clippy::too_many_arguments)]
     pub fn render(
         theme: StudioTheme,
         icon_kind: StudioIcon,

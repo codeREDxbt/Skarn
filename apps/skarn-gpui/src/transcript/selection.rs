@@ -1,7 +1,7 @@
 use super::*;
 
 impl TranscriptView {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn selection(&self) -> Option<TranscriptSelection> {
         self.selection
     }

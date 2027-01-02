@@ -170,10 +170,10 @@ impl RuntimeBridge {
         use_stored_key: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.is_provider_connecting {
+        if self.provider_operation.is_some() {
             return;
         }
-        self.is_provider_connecting = true;
+        self.provider_operation = Some(ProviderOperation::Connect);
         self.provider_feedback = None;
         cx.notify();
 
@@ -199,7 +199,7 @@ impl RuntimeBridge {
                 }),
             };
             let _ = this.update(cx, |bridge, cx| {
-                bridge.is_provider_connecting = false;
+                bridge.provider_operation = None;
                 match result {
                     Ok(res) => {
                         bridge.provider_feedback = Some(Ok(format!(
@@ -220,17 +220,32 @@ impl RuntimeBridge {
     }
 
     pub fn disconnect_provider(&mut self, cx: &mut Context<Self>) {
-        match self.runtime.disconnect_api_key() {
-            Ok(()) => {
-                self.provider_feedback = Some(Ok("Provider key removed from keyring.".to_string()));
-                self.last_error = None;
-            }
-            Err(err) => {
-                self.provider_feedback = Some(Err(err.message));
-            }
+        if self.provider_operation.is_some() {
+            return;
         }
-        self.resync_from_runtime();
-        self.refresh_api_key_status_async(cx);
+        self.provider_operation = Some(ProviderOperation::Disconnect);
+        self.provider_feedback = None;
+        let runtime = Arc::clone(&self.runtime);
+        self._connect_task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { runtime.disconnect_api_key() })
+                .await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.provider_operation = None;
+                if result.is_ok() {
+                    bridge.last_error = None;
+                }
+                bridge.provider_feedback = Some(
+                    result
+                        .map(|()| "Provider key removed from keyring.".to_string())
+                        .map_err(|err| err.message),
+                );
+                bridge.resync_from_runtime();
+                bridge.refresh_api_key_status_async(cx);
+                cx.notify();
+            });
+        });
         cx.notify();
     }
 

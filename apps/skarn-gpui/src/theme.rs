@@ -14,7 +14,6 @@ pub const FONT_UI: &str = "Schibsted Grotesk";
 pub const FONT_MONO: &str = "CommitMono";
 
 /// 4px spacing & geometry ladder (micro-gap `SPACE_HALF = 2.0` reserved for hairlines/tight chips).
-#[allow(dead_code)]
 pub const SPACE_HALF: f32 = 2.0;
 pub const SPACE_1: f32 = 4.0;
 pub const SPACE_2: f32 = 8.0;
@@ -65,9 +64,9 @@ pub fn lh_prose(size_px: f32) -> Pixels {
     lh_px(size_px, LH_PROSE)
 }
 
+#[cfg(test)]
+const RADIUS_0: f32 = 0.0;
 /// Concentric radius scale (Craft Constitution v2, T3 Option B).
-#[allow(dead_code)]
-pub const RADIUS_0: f32 = 0.0;
 pub const RADIUS_1: f32 = 2.0;
 pub const RADIUS_2: f32 = 4.0;
 pub const RADIUS_SM: f32 = 6.0;

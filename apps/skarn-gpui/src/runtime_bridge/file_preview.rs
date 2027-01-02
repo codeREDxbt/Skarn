@@ -112,29 +112,6 @@ impl RuntimeBridge {
         }
     }
 
-    /// Refresh diff cache and bump preview revision so `FilePreviewPaneView` reloads from disk.
-    #[allow(dead_code)]
-    pub fn bump_file_preview_revision(&mut self, cx: &mut Context<Self>) {
-        if let Some((path, staged)) = self
-            .file_preview
-            .as_ref()
-            .filter(|fp| fp.inline_content.is_none())
-            .map(|fp| (fp.rel_path.clone(), fp.staged))
-        {
-            if let Ok(ws_path) = WorkspacePath::new(path.clone()) {
-                self.load_git_diff_into_cache(&ws_path, staged);
-            }
-            if let Some((a, d)) = self.compute_preview_diff_counts(&path, staged) {
-                if let Some(ref mut fp) = self.file_preview {
-                    fp.additions = a;
-                    fp.deletions = d;
-                }
-            }
-            self.file_preview_revision = self.file_preview_revision.wrapping_add(1);
-            cx.notify();
-        }
-    }
-
     fn compute_preview_diff_counts(&self, rel_path: &str, staged: bool) -> Option<(usize, usize)> {
         let diff = self.diff_for(rel_path, staged)?;
         let rows = if !diff.file_diff.is_empty() || diff.file_diff.truncated {

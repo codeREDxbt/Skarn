@@ -448,7 +448,6 @@ impl TranscriptView {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_tool_group_row(
         &self,
         turn_id: &str,

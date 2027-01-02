@@ -22,17 +22,6 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
-    #[allow(dead_code)]
-    pub const ALL: [Self; 7] = [
-        Self::Agents,
-        Self::Tasks,
-        Self::Changes,
-        Self::Files,
-        Self::Terminal,
-        Self::Decisions,
-        Self::Workflows,
-    ];
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Agents => "Agents",

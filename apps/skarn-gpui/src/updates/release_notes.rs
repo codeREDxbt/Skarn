@@ -158,7 +158,6 @@ pub struct UpdateCheckResult {
 
 /// UI state machine surfaced in Settings -> Updates.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[allow(clippy::large_enum_variant)]
 pub enum UpdateStatus {
     #[default]
     Idle,
@@ -166,7 +165,7 @@ pub enum UpdateStatus {
     UpToDate {
         checked_version: String,
     },
-    UpdateAvailable(UpdateCheckResult),
+    UpdateAvailable(Box<UpdateCheckResult>),
     Downloading {
         downloaded: u64,
         total: u64,

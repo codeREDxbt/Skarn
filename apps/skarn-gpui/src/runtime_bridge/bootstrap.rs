@@ -245,7 +245,7 @@ impl RuntimeBridge {
                     if let Ok(Ok(info)) = res {
                         if info.newer {
                             let tag = info.latest_tag.clone();
-                            bridge.update_status = UpdateStatus::UpdateAvailable(info);
+                            bridge.update_status = UpdateStatus::UpdateAvailable(Box::new(info));
                             bridge.push_toast(
                                 ToastTone::Info,
                                 format!("Update available: {tag}"),
@@ -346,7 +346,7 @@ impl RuntimeBridge {
             settings_open: false,
             settings_tab: SettingsTab::Providers,
             settings_focused_plane: None,
-            is_provider_connecting: false,
+            provider_operation: None,
             provider_feedback: None,
             selected_model_id,
             draft_plane_id: None,

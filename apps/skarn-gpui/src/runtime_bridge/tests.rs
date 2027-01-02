@@ -694,6 +694,30 @@ mod cases {
         assert!(!q.all_hovered());
     }
 
+    #[gpui::test]
+    async fn provider_disconnect_defers_keyring_work_and_serializes_mutations(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+        let dir = tempfile::tempdir().unwrap();
+        // This constructor uses the in-memory key source.
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bridge = cx.update(|cx| cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx)));
+        bridge.update(cx, |b, cx| {
+            b.disconnect_provider(cx);
+            b.connect_provider(String::new(), String::new(), false, cx);
+            assert!(b.provider_operation == Some(ProviderOperation::Disconnect));
+            assert!(b.provider_feedback.is_none());
+        });
+        cx.run_until_parked();
+        bridge.read_with(cx, |b, _| {
+            assert!(b.provider_operation.is_none());
+            assert!(matches!(b.provider_feedback, Some(Ok(_))));
+        });
+    }
+
     #[test]
     fn keyring_status_and_update_install_stay_off_ui_thread() {
         let src = include_str!("mod.rs");

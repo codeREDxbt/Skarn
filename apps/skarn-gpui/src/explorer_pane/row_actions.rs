@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use gpui::{prelude::*, ClipboardItem, Context, Window};
+use skarn_fs::tree;
 
 use crate::runtime_bridge::FilePreviewMode;
 use crate::toasts::ToastTone;
@@ -11,35 +12,22 @@ use crate::ui::{
 
 use super::{ExplorerInlineOp, ExplorerPaneView, FlatTreeRow};
 
-impl ExplorerPaneView {
-    pub(super) fn safe_resolve_in_workspace(
-        &self,
-        rel: &str,
-        cx: &gpui::App,
-    ) -> Option<(PathBuf, PathBuf)> {
-        let root_str = self.bridge.read(cx).workspace_root()?.to_string();
-        let root_canon = std::fs::canonicalize(root_str).ok()?;
-        let candidate = if rel.is_empty() {
-            root_canon.clone()
-        } else {
-            root_canon.join(rel)
-        };
-        if let Ok(canon) = std::fs::canonicalize(&candidate) {
-            if canon.starts_with(&root_canon) {
-                return Some((root_canon, canon));
-            }
-            return None;
-        }
-        // For new paths that don't exist yet, verify parent stays inside workspace root.
-        let parent = candidate.parent()?;
-        let parent_canon = std::fs::canonicalize(parent).ok()?;
-        if !parent_canon.starts_with(&root_canon) {
-            return None;
-        }
-        let name = candidate.file_name()?;
-        Some((root_canon, parent_canon.join(name)))
+/// Resolve the parent only, so a symlink leaf is operated on as a directory entry.
+pub(super) fn resolve_workspace_entry(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = Path::new(rel);
+    if rel
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return None;
     }
+    let name = rel.file_name()?;
+    let root = root.canonicalize().ok()?;
+    let parent = root.join(rel.parent()?).canonicalize().ok()?;
+    parent.starts_with(&root).then(|| parent.join(name))
+}
 
+impl ExplorerPaneView {
     pub(super) fn begin_inline_op(
         &mut self,
         op: ExplorerInlineOp,
@@ -65,115 +53,103 @@ impl ExplorerPaneView {
             cx.notify();
             return;
         }
-        let res: Result<String, String> = match op {
-            ExplorerInlineOp::NewFile { parent_rel } => {
-                let rel = if parent_rel.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{parent_rel}/{name}")
-                };
-                match self.safe_resolve_in_workspace(&rel, cx) {
-                    Some((_, abs)) => {
-                        if let Some(parent) = abs.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if abs.exists() {
-                            Err(format!("{rel} already exists"))
-                        } else {
-                            std::fs::write(&abs, "")
-                                .map(|_| format!("Created {rel}"))
-                                .map_err(|e| e.to_string())
-                        }
-                    }
-                    None => Err("Path escapes workspace root.".into()),
+        let name = name.to_owned();
+        self.run_mutation(ToastTone::Ok, "Explorer action failed", cx, move |root| {
+            let (parent, folder) = match op {
+                ExplorerInlineOp::NewFile { parent_rel } => (parent_rel, false),
+                ExplorerInlineOp::NewFolder { parent_rel } => (parent_rel, true),
+                ExplorerInlineOp::Rename { target_rel } => {
+                    let source = resolve_workspace_entry(root, &target_rel)
+                        .ok_or("Rename path escapes workspace root.")?;
+                    tree::rename(&source, &name).map_err(|err| err.to_string())?;
+                    let next_rel = match target_rel.rsplit_once('/') {
+                        Some((parent, _)) => format!("{parent}/{name}"),
+                        None => name,
+                    };
+                    return Ok((format!("Renamed to {next_rel}"), None));
                 }
+            };
+            let rel = if parent.is_empty() {
+                name.clone()
+            } else {
+                format!("{parent}/{name}")
+            };
+            let entry =
+                resolve_workspace_entry(root, &rel).ok_or("Path escapes workspace root.")?;
+            let directory = entry.parent().ok_or("Path escapes workspace root.")?;
+            if folder {
+                tree::create_dir(directory, &name).map_err(|err| err.to_string())?;
+                Ok((
+                    format!("Created folder {rel}"),
+                    (!parent.is_empty()).then_some(parent),
+                ))
+            } else {
+                tree::create_file(directory, &name).map_err(|err| err.to_string())?;
+                Ok((format!("Created {rel}"), None))
             }
-            ExplorerInlineOp::NewFolder { parent_rel } => {
-                let rel = if parent_rel.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{parent_rel}/{name}")
-                };
-                match self.safe_resolve_in_workspace(&rel, cx) {
-                    Some((_, abs)) => std::fs::create_dir_all(&abs)
-                        .map(|_| {
-                            if !parent_rel.is_empty() {
-                                self.expanded.insert(parent_rel);
-                            }
-                            format!("Created folder {rel}")
-                        })
-                        .map_err(|e| e.to_string()),
-                    None => Err("Path escapes workspace root.".into()),
-                }
-            }
-            ExplorerInlineOp::Rename { target_rel } => {
-                let parent = target_rel
-                    .rsplit_once('/')
-                    .map(|(p, _)| p.to_string())
-                    .unwrap_or_default();
-                let next_rel = if parent.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{parent}/{name}")
-                };
-                match (
-                    self.safe_resolve_in_workspace(&target_rel, cx),
-                    self.safe_resolve_in_workspace(&next_rel, cx),
-                ) {
-                    (Some((_, old_abs)), Some((_, new_abs))) => std::fs::rename(&old_abs, &new_abs)
-                        .map(|_| format!("Renamed to {next_rel}"))
-                        .map_err(|e| e.to_string()),
-                    _ => Err("Rename path escapes workspace root.".into()),
-                }
-            }
-        };
-        match res {
-            Ok(msg) => {
-                self.bridge.update(cx, |b, cx| {
-                    b.refresh_tree(cx);
-                    b.push_toast(ToastTone::Ok, msg, None, None, cx);
-                });
-            }
-            Err(err) => {
-                self.bridge.update(cx, |b, cx| {
-                    b.push_toast(
-                        ToastTone::Error,
-                        "Explorer action failed",
-                        Some(err),
-                        None,
-                        cx,
-                    );
-                });
-            }
-        }
-        cx.notify();
+        });
     }
 
     pub(super) fn execute_delete(&mut self, rel: &str, cx: &mut Context<Self>) {
         self.confirm_delete_rel = None;
-        let res = match self.safe_resolve_in_workspace(rel, cx) {
-            Some((root, abs)) if abs != root => if abs.is_dir() {
-                std::fs::remove_dir_all(&abs)
-            } else {
-                std::fs::remove_file(&abs)
-            }
-            .map_err(|e| e.to_string()),
-            _ => Err("Cannot delete path outside workspace root.".into()),
-        };
-        match res {
-            Ok(()) => {
-                self.bridge.update(cx, |b, cx| {
-                    b.refresh_tree(cx);
-                    b.push_toast(ToastTone::Info, format!("Deleted {rel}"), None, None, cx);
-                });
-            }
-            Err(err) => {
-                self.bridge.update(cx, |b, cx| {
-                    b.push_toast(ToastTone::Error, "Delete failed", Some(err), None, cx);
-                });
-            }
-        }
+        let rel = rel.to_owned();
+        self.run_mutation(ToastTone::Info, "Delete failed", cx, move |root| {
+            let entry = resolve_workspace_entry(root, &rel)
+                .ok_or("Cannot delete path outside workspace root.")?;
+            tree::delete_path(&entry).map_err(|err| err.to_string())?;
+            Ok((format!("Deleted {rel}"), None))
+        });
+    }
+
+    fn run_mutation(
+        &self,
+        tone: ToastTone,
+        failure: &'static str,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&Path) -> Result<(String, Option<String>), String> + Send + 'static,
+    ) {
         cx.notify();
+        let Some(root) = self.bridge.read(cx).workspace_root().map(PathBuf::from) else {
+            self.bridge.update(cx, |b, cx| {
+                b.push_toast(
+                    ToastTone::Error,
+                    failure,
+                    Some("No workspace open.".into()),
+                    None,
+                    cx,
+                );
+            });
+            return;
+        };
+        let workspace = root.clone();
+        let task = cx.background_executor().spawn(async move { action(&root) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.bridge.read(cx).workspace_root().map(Path::new) != Some(workspace.as_path())
+                {
+                    return;
+                }
+                match result {
+                    Ok((message, expand)) => {
+                        if let Some(parent) = expand {
+                            view.expanded.insert(parent);
+                        }
+                        view.bridge.update(cx, |b, cx| {
+                            b.refresh_tree(cx);
+                            b.push_toast(tone, message, None, None, cx);
+                        });
+                    }
+                    Err(err) => {
+                        view.bridge.update(cx, |b, cx| {
+                            b.push_toast(ToastTone::Error, failure, Some(err), None, cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_row_context_menu(

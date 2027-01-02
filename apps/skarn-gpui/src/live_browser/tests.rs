@@ -32,6 +32,7 @@ mod cases {
         assert!(validate_preview_url("file:///C:/Windows/win.ini").is_err());
         assert!(validate_preview_url("javascript:alert(1)").is_err());
         assert!(validate_preview_url("   ").is_err());
+        assert!(validate_preview_url("http://user@localhost:8080/").is_err());
     }
 
     #[test]
@@ -84,7 +85,7 @@ mod cases {
 
         // Lazy invariant: zero WebView2 controller created and no cold auto-navigation.
         assert!(!view.read_with(&vcx, |v, _| v.has_live_host()));
-        assert!(!view.read_with(&vcx, |v, _| v.has_navigated));
+        assert_eq!(view.read_with(&vcx, |v, _| v.active_port), None);
         assert!(view.read_with(&vcx, |v, _| v.current_url.is_empty()));
         assert_eq!(
             view.read_with(&vcx, |v, _| v.viewport()),
@@ -115,6 +116,14 @@ mod cases {
             });
         });
         assert!(view.read_with(&vcx, |v, _| v.blocked_reason().is_none()));
+        assert_eq!(view.read_with(&vcx, |v, _| v.active_port), Some(4173));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_to("https://example.invalid".into(), window, cx);
+                assert!(v.blocked_reason().is_some());
+                assert_eq!(v.active_port, None);
+            });
+        });
     }
 
     #[test]

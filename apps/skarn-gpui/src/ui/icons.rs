@@ -11,7 +11,6 @@ use gpui::{
 };
 
 /// I1 5-step monochrome icon optical scale.
-#[allow(dead_code)]
 pub const ICON_XS: f32 = 10.0;
 pub const ICON_SM: f32 = 12.0;
 pub const ICON_MD: f32 = 14.0;

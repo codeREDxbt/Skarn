@@ -54,6 +54,27 @@ mod cases {
         );
     }
 
+    #[test]
+    fn binary_preview_preserves_validated_path_and_rejects_oversize_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let root = dir.path().to_string_lossy();
+        for bytes in [[0, 1], [0xff, 1]] {
+            std::fs::write(&path, bytes).unwrap();
+            let (actual, text, _, len) = read_workspace_file_safe(&root, "data.bin").unwrap();
+            assert_eq!(actual, path.canonicalize().unwrap());
+            assert!(text.is_none());
+            assert_eq!(len, 2);
+        }
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(2 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(read_workspace_file_safe(&root, "data.bin")
+            .unwrap_err()
+            .contains("too large"));
+    }
+
     #[gpui::test]
     async fn preview_pane_switches_between_markdown_code_and_diff_and_refreshes_live(
         cx: &mut gpui::TestAppContext,
@@ -97,18 +118,22 @@ mod cases {
         let pane = window.root(&mut vcx).expect("preview root");
         let bridge = pane.read_with(&vcx, |p, _| p.bridge.clone());
 
+        vcx.run_until_parked();
         vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
         pane.read_with(&vcx, |p, _| {
             assert!(p.loaded_is_markdown());
             assert!(p.loaded_content().contains("Hello Skarn"));
         });
 
+        // A pending reload must never overwrite the next file's contents.
+        pane.update(&mut vcx, |p, cx| p.sync_from_bridge(true, cx));
         // Switch to source code file and toggle Preview -> Diff -> Preview.
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| {
                 b.open_file_preview("src/lib.rs", false, FilePreviewMode::Preview, cx);
             });
         });
+        vcx.run_until_parked();
         vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
         pane.read_with(&vcx, |p, _| {
             assert!(!p.loaded_is_markdown());
@@ -120,6 +145,7 @@ mod cases {
                 b.set_file_preview_mode(FilePreviewMode::Diff, cx);
             });
         });
+        vcx.run_until_parked();
         vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.file_preview.as_ref().map(|fp| fp.mode)),
@@ -129,8 +155,9 @@ mod cases {
         // Live refresh when file changes on disk.
         std::fs::write(ws.join("src/lib.rs"), "pub fn greet() -> i32 { 99 }\n").expect("update rs");
         vcx.update(|_, cx| {
-            pane.update(cx, |p, cx| p.refresh_from_disk(cx));
+            pane.update(cx, |p, cx| p.sync_from_bridge(true, cx));
         });
+        vcx.run_until_parked();
         pane.read_with(&vcx, |p, _| {
             assert!(p.loaded_content().contains("99"));
         });

@@ -169,14 +169,6 @@ pub fn filter_palette_items(items: Vec<PaletteItem>, query: &str) -> Vec<Palette
     scored.into_iter().take(60).map(|(_, item)| item).collect()
 }
 
-/// Collect the complete set of palette items from `RuntimeBridge`.
-#[allow(dead_code)]
-pub fn collect_palette_items(bridge: &RuntimeBridge, in_editor: bool) -> Vec<PaletteItem> {
-    let mut items = collect_palette_items_without_files(bridge, in_editor);
-    items.extend(collect_workspace_file_palette_items(bridge));
-    items
-}
-
 pub(super) fn collect_workspace_file_palette_items(bridge: &RuntimeBridge) -> Vec<PaletteItem> {
     let mut items = Vec::new();
     // 7. Workspace Files (prioritize source/config/markdown above binary assets)

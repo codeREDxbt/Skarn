@@ -277,6 +277,12 @@ pub struct TurnWorkSummaryData {
     pub file_changes: Vec<TurnFileChange>,
 }
 
+pub(super) enum TurnOutcome {
+    Streaming,
+    Resolved,
+    Finished { has_terminal_error: bool },
+}
+
 impl TurnWorkSummaryData {
     #[cfg(test)]
     pub fn from_parts(
@@ -293,23 +299,24 @@ impl TurnWorkSummaryData {
             Vec::new(),
             tools,
             duration_seconds,
-            is_streaming,
-            false,
-            false,
+            if is_streaming {
+                TurnOutcome::Streaming
+            } else {
+                TurnOutcome::Finished {
+                    has_terminal_error: false,
+                }
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_detailed_parts(
+    pub(super) fn from_detailed_parts(
         turn_id: impl Into<String>,
         thought: String,
         interim_narrations: Vec<String>,
         mut timeline_steps: Vec<WorkStep>,
         tools: Vec<ToolWorkItem>,
         duration_seconds: f64,
-        is_streaming: bool,
-        resolved_cleanly: bool,
-        has_terminal_error: bool,
+        outcome: TurnOutcome,
     ) -> Option<Self> {
         let trimmed_thought = thought.trim().to_string();
         let interim_narrations: Vec<String> = interim_narrations
@@ -336,12 +343,13 @@ impl TurnWorkSummaryData {
             .iter()
             .filter(|t| t.is_err || t.policy_blocked)
             .count();
-        let (unresolved_issues, recovered_issues) = if resolved_cleanly {
-            (0, error_tools)
-        } else if is_streaming {
-            (0, 0)
-        } else {
-            (error_tools.max(usize::from(has_terminal_error)), 0)
+        let is_streaming = matches!(outcome, TurnOutcome::Streaming);
+        let (unresolved_issues, recovered_issues) = match outcome {
+            TurnOutcome::Resolved => (0, error_tools),
+            TurnOutcome::Streaming => (0, 0),
+            TurnOutcome::Finished { has_terminal_error } => {
+                (error_tools.max(usize::from(has_terminal_error)), 0)
+            }
         };
         let active_tool_label = if is_streaming {
             tools

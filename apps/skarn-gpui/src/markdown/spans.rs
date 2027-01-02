@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    px, Font, FontStyle, FontWeight, Hsla, Pixels, Point, StrikethroughStyle, StyledText, TextRun,
+    px, Font, FontStyle, FontWeight, Hsla, Pixels, Point, StrikethroughStyle, TextRun,
     UnderlineStyle,
 };
 
@@ -146,107 +146,6 @@ pub fn build_inline_spans_runs_with_pills(
     }
 
     (full, runs, pills)
-}
-
-/// Build `(full_text, runs)` for rich inline spans (bold, italic, strike, inline `CommitMono` pill, links).
-/// Inline-code padding uses non-breaking spaces (`\u{00A0}`) so GPUI never wraps between the leading
-/// pad space and the code token.
-pub fn build_inline_spans_runs(
-    spans: &[MdSpan],
-    theme: StudioTheme,
-    base_weight: FontWeight,
-    base_color: gpui::Rgba,
-) -> (String, Vec<TextRun>) {
-    let mut full = String::new();
-    let mut runs = Vec::new();
-
-    for span in spans {
-        if span.text.is_empty() {
-            continue;
-        }
-        let text = if span.code {
-            format!("\u{00A0}{}\u{00A0}", span.text)
-        } else {
-            span.text.clone()
-        };
-        let len = text.len();
-        full.push_str(&text);
-
-        let font = if span.code {
-            Font {
-                family: FONT_MONO.into(),
-                weight: if theme.variant.is_light() {
-                    FontWeight(450.0)
-                } else {
-                    FontWeight::NORMAL
-                },
-                style: FontStyle::Normal,
-                ..Default::default()
-            }
-        } else {
-            Font {
-                family: FONT_UI.into(),
-                weight: if span.bold {
-                    FontWeight::SEMIBOLD
-                } else {
-                    base_weight
-                },
-                style: if span.italic {
-                    FontStyle::Italic
-                } else {
-                    FontStyle::Normal
-                },
-                ..Default::default()
-            }
-        };
-
-        let is_safe_link = span.link
-            && span
-                .link_dest
-                .as_deref()
-                .is_some_and(crate::ui::context_menu::is_safe_http_url);
-        let color = if span.code {
-            theme.code_inline_ink
-        } else if is_safe_link {
-            theme.info
-        } else if span.bold {
-            prose_bold_color(theme, base_color)
-        } else if span.italic {
-            prose_italic_color(theme, base_color)
-        } else {
-            base_color
-        };
-
-        runs.push(TextRun {
-            len,
-            font,
-            color: color.into(),
-            background_color: span.code.then_some(theme.code_inline_bg.into()),
-            underline: is_safe_link.then_some(UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(theme.info.alpha(0.65).into()),
-                wavy: false,
-            }),
-            strikethrough: span.strikethrough.then_some(StrikethroughStyle {
-                thickness: px(1.0),
-                color: Some(theme.prose_muted.into()),
-            }),
-        });
-    }
-
-    (full, runs)
-}
-
-/// Build a GPUI `StyledText` for rich inline spans (bold, italic, strike, inline `CommitMono` pill, links).
-#[allow(dead_code)]
-pub fn render_inline_spans(
-    spans: &[MdSpan],
-    theme: StudioTheme,
-    base_weight: FontWeight,
-    base_color: gpui::Rgba,
-) -> StyledText {
-    let (full, runs) = build_inline_spans_runs(spans, theme, base_weight, base_color);
-    StyledText::new(full).with_runs(runs)
 }
 
 /// Maximum Euclidean pointer travel (in pixels) treated as a stationary click rather than a drag.

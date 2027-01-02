@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use gpui::{Font, FontStyle, FontWeight, StyledText, TextRun};
+use gpui::{Font, FontStyle, FontWeight, TextRun};
 
 use crate::theme::{StudioTheme, FONT_MONO};
 
@@ -476,10 +476,4 @@ pub fn compute_highlighted_code_runs(
     }
 
     runs
-}
-
-/// Build a GPUI `StyledText` for highlighted code with `CommitMono`.
-#[allow(dead_code)]
-pub fn render_highlighted_code(code: &str, lang: Option<&str>, theme: StudioTheme) -> StyledText {
-    StyledText::new(code.to_string()).with_runs(compute_highlighted_code_runs(code, lang, theme))
 }

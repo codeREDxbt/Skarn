@@ -65,7 +65,6 @@ pub fn studio_tooltip(
 pub struct StudioModal;
 
 impl StudioModal {
-    #[allow(clippy::too_many_arguments)]
     pub fn render(
         id: impl Into<SharedString>,
         theme: StudioTheme,
