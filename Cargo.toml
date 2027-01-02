@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/codeREDxbt/Skarn"
@@ -37,7 +37,7 @@ futures-util = "0.3"
 # verified against the pinned Ed25519 Minisign release key before any
 # downloaded artifact's SHA-256 is trusted. Both crates are pure Rust with
 # zero native crypto dependencies.
-sha2 = "0.10"
+sha2 = "0.11"
 ed25519-dalek = "3"
 minisign-verify = "0.3.2"
 # LSP client types (skarn-lsp): PLAN.md §4.5 — thin client, no tower-lsp.

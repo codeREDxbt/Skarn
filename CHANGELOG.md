@@ -5,6 +5,42 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-02
+
+Pure repository hygiene, structural refactoring, and production audit release
+(no new end-user features).
+[Compare v0.2.2 with v0.2.3](https://github.com/codeREDxbt/Skarn/compare/v0.2.2...v0.2.3) · [Published downloads](https://github.com/codeREDxbt/Skarn/releases/latest)
+
+### Changed
+
+- **Phase 1–2 Spec Pack & Mechanical CI Gates (`#72`, `#73`)**: Added the
+  `v0.2.3` repository spec pack and mechanical release/file-size CI gates
+  (`scripts/check-file-sizes.mjs`, `scripts/check-release-metadata.ps1`).
+- **Phase 3A Monolith Splits (`#74`–`#76`, `#79`–`#82`, `#84`, `#88`–`#90`, `#92`–`#94`, `#96`–`#98`)**:
+  Split oversized modules across `apps/skarn-gpui` and workspace crates
+  (composer, `settings_modal`, `markdown`, `transcript`, `runtime_bridge`,
+  `state`, `sessions`, `skarn-protocol`, `skarn-ai`, and medium modules) to
+  clear all file-size ratchet overrides (`0` remaining).
+- **Phase 4 Naming & ID Unification (`#106`)**: Unified GPUI element IDs and
+  copy (`178 -> 0` retired hits) and hard-gated `--check-v023-naming` in CI.
+- **Phase 5 Dependency Cleanup**: Removed unused `OFL-1.1` / `Ubuntu-font-1.0`
+  license allowances and stale `egui`/`ab_glyph`/`epaint_default_fonts`
+  comments from `deny.toml`, and unified `sha2` to workspace `0.11` (switching
+  `crates/skarn-workflow/Cargo.toml` to `sha2.workspace = true` to remove the
+  duplicate `sha2 0.10.9` entry from `Cargo.lock`).
+
+### Fixed
+
+- **Phase 3B Deep Audits & Hygiene Factory (`#77`, `#84`–`#86`, `#99`, `#100`, `#102`–`#105`)**:
+  Added `scripts/check-rust-hygiene.mjs` (enforcing `include!` bans,
+  zero-`gpui`-in-`crates/*`, and the `#[allow]` ratchet burned down from
+  `113 -> 18`), eliminated the Codex usage refresh self-deadlock (`#77`), and
+  landed concurrency, ConPTY, terminal generation-guard, handoff lock-order,
+  durability logging, SSRF, per-event SSE buffering, UI-thread offloading, and
+  G5 stabilization fixes.
+- **Transitive Security Updates (`#87`)**: Updated `zbus` and `zgvariant` in
+  `Cargo.lock` to resolve `RUSTSEC-2026-0751` and `RUSTSEC-2026-0752`.
+
 ## [0.2.2] - 2026-12-31
 
 This patch adds general file attachments to the composer and delivers media/file

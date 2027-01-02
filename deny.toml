@@ -7,9 +7,10 @@
 [advisories]
 version = 2
 yanked = "deny"
-# Unmaintained-crate advisories disabled: ttf-parser (transitive via egui's
-# ab_glyph) is unmaintained but not vulnerable, and we can't swap egui's
-# text stack. Vulnerability + yanked advisories still deny.
+# Unmaintained-crate advisories disabled: ttf-parser (transitive via gpui,
+# gpui_renderer_wgpu, and cosmic-text -> fontdb) is unmaintained but not
+# vulnerable, and we don't control gpui's text stack. Vulnerability + yanked
+# advisories still deny.
 unmaintained = "none"
 ignore = []
 
@@ -35,10 +36,6 @@ allow = [
     # file-level copyleft — its terms apply only to nucleo's own files and
     # do not infect our MIT code. Fine as a dependency.
     "MPL-2.0",
-    # epaint_default_fonts: egui's bundled default font data (we register our
-    # own fonts but the defaults are still compiled in). Font-data licenses.
-    "OFL-1.1",
-    "Ubuntu-font-1.0",
     # webpki-roots (via rustls): the Mozilla CA certificate bundle, a
     # permissive data license.
     "CDLA-Permissive-2.0",
