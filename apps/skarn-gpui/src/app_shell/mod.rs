@@ -20,8 +20,9 @@ mod tests;
 pub use agents_window::AgentsWindow;
 pub(crate) use window_shell::{apply_window_icon, ensure_registry};
 pub use window_shell::{
-    clear_agents_window_handle, clear_editor_window_handle, open_or_focus_agents_window,
-    open_or_focus_editor_window, remove_preview_window_handle, WindowRegistry,
+    clear_agents_window_handle, clear_editor_window_handle, open_agents_window_for_startup,
+    open_editor_window_for_startup, open_or_focus_agents_window, open_or_focus_editor_window,
+    remove_preview_window_handle, WindowRegistry,
 };
 
 use window_shell::{init_app_globals, AppServices};
@@ -58,16 +59,17 @@ pub(crate) fn run() {
             }
             init_app_globals(runtime, true, cx);
 
+
             let bridge = cx.global::<AppServices>().bridge.clone();
             if let Some(ws_path) = cli_workspace {
                 bridge.update(cx, |b, cx| b.open_folder_at(ws_path, cx));
             }
             let target = cli_surface.unwrap_or_else(|| bridge.read(cx).preferred_startup_surface());
             match target {
-                StartupSurface::Agents => open_or_focus_agents_window(bridge, cx),
-                StartupSurface::Editor => open_or_focus_editor_window(bridge, cx),
+                StartupSurface::Agents => open_agents_window_for_startup(bridge, cx),
+                StartupSurface::Editor => open_editor_window_for_startup(bridge, cx),
                 StartupSurface::Both => {
-                    open_or_focus_agents_window(bridge.clone(), cx);
+                    open_agents_window_for_startup(bridge.clone(), cx);
                     open_or_focus_editor_window(bridge, cx);
                 }
             }

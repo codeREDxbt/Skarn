@@ -47,11 +47,21 @@ pub struct AgentsWindow {
     inspector_spring_initialized: bool,
     last_inspector_inner_w: f32,
     shell_motion_clock: FrameTickClock,
+    startup_intro_active: bool,
+    startup_intro_started_at: Option<std::time::Instant>,
     pub(super) focus_handle: FocusHandle,
 }
 
 impl AgentsWindow {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        Self::new_with_startup_intro(bridge, false, cx)
+    }
+
+    pub fn new_with_startup_intro(
+        bridge: Entity<RuntimeBridge>,
+        show_intro: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         bridge.read(cx).record_surface_focus(AppSurface::Agents);
         let titlebar = cx.new(|cx| crate::titlebar::TitlebarView::new(bridge.clone(), cx));
         let sidebar = cx.new(|cx| SidebarView::new(bridge.clone(), cx));
@@ -112,7 +122,7 @@ impl AgentsWindow {
         })
         .detach();
 
-        Self {
+        let view = Self {
             bridge,
             titlebar,
             sidebar,
@@ -145,8 +155,16 @@ impl AgentsWindow {
             inspector_spring_initialized: false,
             last_inspector_inner_w: initial_inspector_w.max(runtime_bridge::INSPECTOR_MIN_WIDTH_PX),
             shell_motion_clock: FrameTickClock::new(),
+            startup_intro_active: show_intro && !cx.reduce_motion(),
+            startup_intro_started_at: if show_intro && !cx.reduce_motion() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            },
             focus_handle: cx.focus_handle(),
-        }
+        };
+
+        view
     }
 
     fn on_new_session(&mut self, _: &NewSession, _window: &mut Window, cx: &mut Context<Self>) {
@@ -609,5 +627,22 @@ impl Render for AgentsWindow {
             })
             .when_some(toast_layer, |root, el| root.child(el))
             .when_some(frame_hud_el, |root, el| root.child(el))
+            .when(self.startup_intro_active, |root| {
+                let elapsed = self
+                    .startup_intro_started_at
+                    .map(|started| started.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+
+                if elapsed >= 6.2 {
+                    self.startup_intro_active = false;
+                    self.startup_intro_started_at = None;
+                    root
+                } else {
+                    root.child(crate::ui::startup_intro::StartupIntro::render(
+                        elapsed / 6.2,
+                        false,
+                    ))
+                }
+            })
     }
 }
