@@ -1,7 +1,8 @@
 use skarn_protocol::{
     ApprovalId, CoreInstanceId, EventEnvelope, FrontendEvent, SessionId, PROTOCOL_VERSION,
 };
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use tokio::sync::broadcast;
 
 use crate::events::RuntimeEvent;
 use crate::sessions::SessionEngine;
@@ -26,9 +27,8 @@ pub struct EventLog {
     /// Serializes sequence assignment with emission. The sequence is assigned
     /// while this guard is held and the event is broadcast before it is
     /// released, so two producers can never deliver n+1 before n.
-    emit_lock: Mutex<()>,
+    broadcaster: Mutex<Option<broadcast::Sender<RuntimeEvent>>>,
     agents: Mutex<crate::events::AgentsProjection>,
-    broadcaster: tokio::sync::broadcast::Sender<RuntimeEvent>,
     /// Test-only capture of emission order (the monotonic-delivery test).
     #[cfg(test)]
     emitted: Mutex<Vec<u64>>,
@@ -36,25 +36,38 @@ pub struct EventLog {
 
 impl EventLog {
     pub fn new(core_instance_id: CoreInstanceId) -> Self {
-        let (broadcaster, _) = tokio::sync::broadcast::channel(4096);
+        let (broadcaster, _) = broadcast::channel(4096);
         Self {
             core_instance_id,
             sequence: Mutex::new(0),
             events: Mutex::new(Vec::new()),
-            emit_lock: Mutex::new(()),
+            broadcaster: Mutex::new(Some(broadcaster)),
             agents: Mutex::new(crate::events::AgentsProjection::default()),
-            broadcaster,
             #[cfg(test)]
             emitted: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<RuntimeEvent> {
-        self.broadcaster.subscribe()
+    fn broadcaster(&self) -> MutexGuard<'_, Option<broadcast::Sender<RuntimeEvent>>> {
+        self.broadcaster.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn close(&self) {
+        let mut sender = self.broadcaster();
+        drop(sender.take());
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
+        match self.broadcaster().as_ref() {
+            Some(sender) => sender.subscribe(),
+            None => broadcast::channel(1).1,
+        }
     }
 
     pub fn emit_runtime_event(&self, event: RuntimeEvent) {
-        let _ = self.broadcaster.send(event);
+        if let Some(sender) = self.broadcaster().as_ref() {
+            let _ = sender.send(event);
+        }
     }
 
     pub fn core_instance_id(&self) -> CoreInstanceId {
@@ -66,7 +79,7 @@ impl EventLog {
         engine: &SessionEngine,
         workspace_id: String,
     ) -> skarn_protocol::AgentsSnapshotDto {
-        let _order = self.emit_lock.lock().expect("emit lock");
+        let _order = self.broadcaster();
         let mut sessions = engine.live_sessions();
         self.agents
             .lock()
@@ -84,14 +97,14 @@ impl EventLog {
     }
 
     pub fn consume_agent_approval(&self, approval_id: &ApprovalId) {
-        let _order = self.emit_lock.lock().expect("emit lock");
+        let _order = self.broadcaster();
         let mut guard = self.agents.lock().expect("agents projection lock");
         guard.consume_approval(approval_id);
         guard.consume_question(approval_id);
     }
 
     pub fn consume_user_question(&self, question_id: &ApprovalId) {
-        let _order = self.emit_lock.lock().expect("emit lock");
+        let _order = self.broadcaster();
         self.agents
             .lock()
             .expect("agents projection lock")
@@ -99,7 +112,7 @@ impl EventLog {
     }
 
     pub fn remove_agent_session(&self, session_id: &SessionId) {
-        let _order = self.emit_lock.lock().expect("emit lock");
+        let _order = self.broadcaster();
         self.agents
             .lock()
             .expect("agents projection lock")
@@ -136,14 +149,17 @@ impl EventLog {
         request_id: Option<skarn_protocol::RequestId>,
         session_id: Option<SessionId>,
     ) {
-        let _order = self.emit_lock.lock().expect("emit lock");
+        let order = self.broadcaster();
+        let Some(sender) = order.as_ref() else {
+            return;
+        };
         let event = self.prepare(payload, request_id, session_id);
         #[cfg(test)]
         self.emitted
             .lock()
             .expect("emitted lock")
             .push(event.sequence);
-        let _ = self.broadcaster.send(RuntimeEvent::from_envelope(event));
+        let _ = sender.send(RuntimeEvent::from_envelope(event));
     }
 
     /// Record without emitting Ã¢â‚¬â€  the Ã‚Â§4.4 boot toast is recorded during
@@ -154,11 +170,12 @@ impl EventLog {
         payload: FrontendEvent,
         request_id: Option<skarn_protocol::RequestId>,
         session_id: Option<SessionId>,
-    ) -> EventEnvelope<FrontendEvent> {
+    ) -> Option<EventEnvelope<FrontendEvent>> {
         // A no-emit record still takes the order guard, so it cannot take a
         // sequence that an in-flight emission is about to deliver.
-        let _order = self.emit_lock.lock().expect("emit lock");
-        self.prepare(payload, request_id, session_id)
+        let order = self.broadcaster();
+        order.as_ref()?;
+        Some(self.prepare(payload, request_id, session_id))
     }
 
     fn prepare(
@@ -230,12 +247,65 @@ impl SkarnRuntime {
         &self,
         payload: FrontendEvent,
         request_id: Option<skarn_protocol::RequestId>,
-    ) -> EventEnvelope<FrontendEvent> {
-        self.log.push(payload, request_id, None)
+    ) {
+        self.log.push(payload, request_id, None);
     }
 
     /// `get_events_after` replay backing store.
     pub fn events_after(&self, sequence: u64) -> Vec<EventEnvelope<FrontendEvent>> {
         self.log.events_after(sequence)
     }
+}
+
+#[test]
+fn runtime_drop_closes_broadcast_before_worker_releases_log() {
+    use broadcast::error::TryRecvError;
+    use skarn_protocol::{ToastDto, ToastSeverity};
+    use std::future::Future;
+    use std::sync::{mpsc, Arc};
+    use std::task::{Context, Wake, Waker};
+    use std::thread;
+
+    struct WakeThread(mpsc::Sender<thread::ThreadId>);
+    impl Wake for WakeThread {
+        fn wake(self: Arc<Self>) {
+            self.0.send(thread::current().id()).expect("wake observer");
+        }
+    }
+
+    let runtime = SkarnRuntime::with_settings(Default::default());
+    let log = Arc::clone(&runtime.log);
+    let mut receiver = log.subscribe();
+    let (wake, observed) = mpsc::channel();
+    let waker = Waker::from(Arc::new(WakeThread(wake)));
+    let (release, wait) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        wait.recv().expect("runtime dropped");
+        let sequence = log.snapshot_sequence();
+        let toast = FrontendEvent::Toast(ToastDto {
+            severity: ToastSeverity::Info,
+            message: "late event".into(),
+        });
+        log.record(toast.clone(), None);
+        assert!(log.push(toast, None, None).is_none());
+        assert_eq!(log.snapshot_sequence(), sequence);
+        assert!(matches!(
+            log.subscribe().try_recv(),
+            Err(TryRecvError::Closed)
+        ));
+    });
+
+    {
+        let mut pending = std::pin::pin!(receiver.recv());
+        assert!(pending
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(runtime);
+        assert_eq!(observed.try_recv(), Ok(thread::current().id()));
+    }
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Closed)));
+    release.send(()).expect("release worker");
+    worker.join().expect("worker exits cleanly");
+    assert!(observed.try_recv().is_err());
 }

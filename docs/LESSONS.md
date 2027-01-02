@@ -31,3 +31,6 @@ Keep the [Inno Setup](../installer/skarn.iss) `AppId` GUID `{7A3E9C41-5D2B-4E8F-
 ## Temporary-Lifetime `std::sync::Mutex` Self-Deadlock
 
 Never chain `mutex.lock()...and_then(|k| mutex.lock().remove(&k))`. Rust keeps the first temporary `MutexGuard` alive until the terminating `;`. With a non-empty map, the closure tries to acquire the same lock and permanently blocks the UI thread. [PR #77](https://github.com/codeREDxbt/Skarn/pull/77) fixed Codex usage refresh with `BTreeMap::pop_first()` under one guard.
+
+## Runtime broadcast teardown
+A worker can upgrade a weak log reference just before runtime teardown and wake GPUI on the wrong thread when it releases the last sender. Close the sender synchronously in `SkarnRuntime::drop` while workers can still hold the log.

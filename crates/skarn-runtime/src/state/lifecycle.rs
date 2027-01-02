@@ -27,6 +27,13 @@ use super::settings_helpers::{lsp_server_paths, settings_view_with_decisions};
 use super::workflow_stream::{production_workflow_host, WorkflowHostFactory};
 use super::{AppSurface, HostPlatformServices, NoopHostPlatformServices, SkarnRuntime};
 
+impl Drop for SkarnRuntime {
+    fn drop(&mut self) {
+        // A worker may still hold an upgraded weak log when the runtime goes away.
+        self.log.close();
+    }
+}
+
 impl SkarnRuntime {
     /// The production constructor: `%APPDATA%\skarn\settings.json` (or
     /// the `SKARN_SETTINGS_DIR` / legacy override).
@@ -572,8 +579,7 @@ impl SkarnRuntime {
         let store = Arc::clone(&self.layout_store);
         let io_lock = Arc::clone(&self.settings_io_lock);
         let latest = Arc::clone(&self.last_active_surface);
-        // Hold a weak reference so detached focus persistence cannot drop the
-        // final EventLog Arc on a tokio worker thread and trip TestScheduler.
+        // Only retain the log while recording a warning.
         let focus_log = Arc::downgrade(&self.log);
         let focus_warned = Arc::clone(&self.settings_save_warned);
         crate::async_rt::spawn_blocking(move || {
