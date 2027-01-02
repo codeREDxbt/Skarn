@@ -363,13 +363,13 @@ impl StreamPacer {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn revealed_byte_len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn revealed_byte_len(&self) -> usize {
         self.revealed_byte_len
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn target_byte_len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn target_byte_len(&self) -> usize {
         self.target_byte_len
     }
 
@@ -381,8 +381,8 @@ impl StreamPacer {
     }
 
     /// EMA-smoothed reveal velocity (chars/sec) currently pacing the stream.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn smoothed_cps(&self) -> f32 {
+    #[cfg(test)]
+    pub(crate) fn smoothed_cps(&self) -> f32 {
         self.smoothed_cps
     }
 
@@ -555,8 +555,8 @@ impl StreamPacer {
     }
 
     /// Active fade spans in raw markdown byte coordinates (for unit tests and plain streams).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn active_fade_alphas(&self) -> Vec<(Range<usize>, f32)> {
+    #[cfg(test)]
+    pub(crate) fn active_fade_alphas(&self) -> Vec<(Range<usize>, f32)> {
         self.fade_spans
             .iter()
             .filter(|s| !s.is_complete() && s.byte_range.start < s.byte_range.end)

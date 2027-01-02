@@ -67,10 +67,7 @@ pub fn verify_sha256_bytes(
 }
 
 /// Verify an on-disk installer file against its expected SHA-256 checksum text.
-pub fn verify_sha256_file(
-    path: &Path,
-    expected_checksum_text: &str,
-) -> Result<String, UpdateError> {
+fn verify_sha256_file(path: &Path, expected_checksum_text: &str) -> Result<String, UpdateError> {
     let bytes = std::fs::read(path)
         .map_err(|e| UpdateError::Failed(format!("Could not read downloaded installer: {e}")))?;
     verify_sha256_bytes(&bytes, expected_checksum_text)
@@ -254,14 +251,6 @@ pub fn verify_authenticode(setup: &Path) -> Result<(), UpdateError> {
     }
 }
 
-#[cfg(not(windows))]
-#[allow(dead_code)]
-pub fn verify_authenticode(_: &Path) -> Result<(), UpdateError> {
-    Err(UpdateError::Failed(
-        "Authenticode verification is supported on Windows only.".into(),
-    ))
-}
-
 /// Apply a verified update artifact on the running platform.
 pub fn install_verified_update(
     setup: &Path,
@@ -357,8 +346,7 @@ pub(super) fn finish_deb_install_output(
 }
 
 /// Apply a verified Linux `.tar.gz` or `.deb` artifact.
-#[cfg(any(target_os = "linux", test))]
-#[allow(dead_code)]
+#[cfg(target_os = "linux")]
 fn install_linux_update(
     artifact: &Path,
     current_exe: &Path,

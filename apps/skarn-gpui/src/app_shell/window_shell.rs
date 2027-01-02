@@ -15,8 +15,6 @@ use crate::runtime_bridge::RuntimeBridge;
 /// Neither `AgentsWindow` nor `EditorWindow` owns the other or calls `cx.quit()`.
 #[derive(Clone)]
 pub struct AppServices {
-    #[allow(dead_code)]
-    pub runtime: Arc<SkarnRuntime>,
     pub bridge: Entity<RuntimeBridge>,
 }
 
@@ -35,9 +33,8 @@ pub struct WindowRegistry {
 impl Global for WindowRegistry {}
 
 pub fn init_app_globals(runtime: Arc<SkarnRuntime>, run_boot_probe: bool, cx: &mut App) {
-    let rt_for_bridge = Arc::clone(&runtime);
-    let bridge = cx.new(|cx| RuntimeBridge::with_runtime(rt_for_bridge, run_boot_probe, cx));
-    cx.set_global(AppServices { runtime, bridge });
+    let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, run_boot_probe, cx));
+    cx.set_global(AppServices { bridge });
     cx.set_global(WindowRegistry::default());
 }
 

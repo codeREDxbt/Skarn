@@ -301,6 +301,8 @@ impl EditorWindow {
         if self.bridge.read(cx).command_palette_open {
             self.command_palette
                 .update(cx, |p, cx| p.focus_input(window, cx));
+        } else {
+            self.code_editor.update(cx, |ed, cx| ed.focus(window, cx));
         }
     }
 

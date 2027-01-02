@@ -284,12 +284,14 @@ impl TranscriptView {
                 };
                 let action_strip = if !*is_streaming {
                     self.render_assistant_action_strip(
-                        id,
-                        turn_id,
-                        copy_md,
-                        trigger_prompt,
-                        is_latest,
-                        group_name.clone(),
+                        super::actions::AssistantActions {
+                            id,
+                            turn_id,
+                            full_markdown: copy_md,
+                            trigger_prompt,
+                            is_latest,
+                            group_name: group_name.clone(),
+                        },
                         t,
                         cx,
                     )
@@ -387,12 +389,14 @@ impl TranscriptView {
                 let is_turn_running_for_turn = self.bridge.read(cx).is_active_turn_running();
                 let action_strip = if !*is_streaming {
                     self.render_assistant_action_strip(
-                        id,
-                        turn_id,
-                        full_prose,
-                        trigger_prompt,
-                        is_latest,
-                        group_name.clone(),
+                        super::actions::AssistantActions {
+                            id,
+                            turn_id,
+                            full_markdown: full_prose,
+                            trigger_prompt,
+                            is_latest,
+                            group_name: group_name.clone(),
+                        },
                         t,
                         cx,
                     )

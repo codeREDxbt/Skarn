@@ -69,6 +69,22 @@ mod cases {
         assert_eq!(skarn_fs::fuzzy::display_path(&hits[0].path), "src/main.rs");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn mutations_resolve_the_parent_but_never_follow_a_symlink_leaf() {
+        use super::super::row_actions::resolve_workspace_entry;
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        symlink(dir.path(), root.join("link")).unwrap();
+        assert_eq!(
+            resolve_workspace_entry(&root, "link").unwrap(),
+            root.canonicalize().unwrap().join("link")
+        );
+        assert!(resolve_workspace_entry(&root, "link/outside").is_none());
+    }
+
     #[gpui::test]
     async fn explorer_context_menu_dispatches_preview_and_chat_actions(
         cx: &mut gpui::TestAppContext,
@@ -121,9 +137,10 @@ mod cases {
         };
 
         // Path traversal must be rejected.
-        explorer.read_with(&vcx, |e, cx| {
-            assert!(e.safe_resolve_in_workspace("../outside.txt", cx).is_none());
-        });
+        use super::super::row_actions::resolve_workspace_entry;
+        assert!(resolve_workspace_entry(&ws, "../outside.txt").is_none());
+        assert!(resolve_workspace_entry(&ws, ".").is_none());
+        assert!(resolve_workspace_entry(&ws, "src/main.rs").is_some());
 
         // Right-click opens menu and dispatches Open in Preview.
         let menu = vcx.update(|window, cx| {

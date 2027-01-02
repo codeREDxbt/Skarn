@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+#[cfg(test)]
 use std::time::Instant;
 
 /// Minimum integration timestep (seconds) to keep analytical decay well-conditioned.
@@ -73,17 +74,6 @@ impl SpringConfig {
         vel_eps: 12.0,
     };
 
-    /// Return a copy tuned for pixel-scale or normalized tolerances while keeping the same feel.
-    #[allow(dead_code)]
-    pub const fn with_eps(self, pos_eps: f32, vel_eps: f32) -> Self {
-        Self {
-            stiffness: self.stiffness,
-            damping: self.damping,
-            pos_eps,
-            vel_eps,
-        }
-    }
-
     /// Natural angular frequency `omega` in radians/sec.
     #[inline]
     pub fn omega(self) -> f32 {
@@ -98,6 +88,7 @@ pub struct SpringValue {
     pub target: f32,
     pub velocity: f32,
     pub config: SpringConfig,
+    #[cfg(test)]
     last_tick: Option<Instant>,
 }
 
@@ -109,6 +100,7 @@ impl SpringValue {
             target: initial,
             velocity: 0.0,
             config,
+            #[cfg(test)]
             last_tick: None,
         }
     }
@@ -118,7 +110,10 @@ impl SpringValue {
         self.value = value;
         self.target = value;
         self.velocity = 0.0;
-        self.last_tick = None;
+        #[cfg(test)]
+        {
+            self.last_tick = None;
+        }
     }
 
     /// Update the target while preserving current velocity for smooth mid-flight retargeting.
@@ -135,7 +130,10 @@ impl SpringValue {
             return;
         }
         self.target = target;
-        // Preserve `self.velocity` and `self.last_tick` across mid-flight retargets.
+        // A sub-pixel retarget may settle before the first frame has a delta.
+        if self.is_settled() {
+            self.snap_to(target);
+        }
     }
 
     /// Returns `true` when position and velocity are both within epsilon of rest.
@@ -147,7 +145,7 @@ impl SpringValue {
 
     /// Advance the spring using a monotonic [`Instant`] timestamp.
     /// Returns `true` strictly while the spring remains unsettled.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn step(&mut self, now: Instant) -> bool {
         if self.is_settled() {
             self.snap_to(self.target);
@@ -393,6 +391,16 @@ impl FrameTickClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_retarget_snaps_before_the_first_frame() {
+        let mut spring = SpringValue::new(320.0, SpringConfig::PANEL);
+        spring.velocity = 0.5;
+        spring.set_target(320.125, false);
+        assert_eq!(spring.value, spring.target);
+        assert_eq!(spring.velocity, 0.0);
+        assert!(!spring.step_dt(0.0));
+    }
 
     #[test]
     fn spring_settles_without_overshoot_preserves_velocity_and_snaps_on_reduce_motion() {

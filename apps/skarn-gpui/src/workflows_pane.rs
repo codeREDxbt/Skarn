@@ -23,11 +23,11 @@ use crate::ui::{
 };
 
 /// Discover workflow JS scripts inside `.skarn/workflows/` or `*.workflow.js` at workspace root.
-pub fn discover_workspace_workflows(root: Option<&str>) -> Vec<WorkflowSpecDto> {
-    let Some(root_str) = root.filter(|s| !s.trim().is_empty()) else {
+fn discover_workspace_workflows(root: &str) -> Vec<WorkflowSpecDto> {
+    if root.trim().is_empty() {
         return Vec::new();
-    };
-    let root_path = Path::new(root_str);
+    }
+    let root_path = Path::new(root);
     let mut specs = Vec::new();
     let candidates = [
         root_path.join(".skarn/workflows"),
@@ -116,7 +116,8 @@ pub struct WorkflowsPaneView {
     embedded: bool,
     selected_spec_name: Option<String>,
     cached_ws_root: Option<String>,
-    cached_tree_rev: Option<u64>,
+    cached_tree_rev: u64,
+    discovery: gpui::Task<()>,
     cached_specs: Vec<WorkflowSpecDto>,
     last_observer_key: u64,
 }
@@ -130,7 +131,6 @@ impl WorkflowsPaneView {
                 b.workflows_observer_key(),
             )
         });
-        let cached_specs = discover_workspace_workflows(ws_root.as_deref());
         cx.observe(&bridge, |this, b, cx| {
             let (key, ws_root, tree_rev) = b.read_with(cx, |br, _| {
                 (
@@ -143,24 +143,47 @@ impl WorkflowsPaneView {
                 return;
             }
             this.last_observer_key = key;
-            if ws_root != this.cached_ws_root || Some(tree_rev) != this.cached_tree_rev {
-                this.cached_specs = discover_workspace_workflows(ws_root.as_deref());
-                this.cached_ws_root = ws_root;
-                this.cached_tree_rev = Some(tree_rev);
+            if ws_root != this.cached_ws_root || tree_rev != this.cached_tree_rev {
+                this.refresh_specs(ws_root, tree_rev, cx);
             }
             cx.notify();
         })
         .detach();
-        Self {
+        let mut view = Self {
             bridge,
             compact,
             embedded: compact,
             selected_spec_name: None,
-            cached_ws_root: ws_root,
-            cached_tree_rev: Some(tree_rev),
-            cached_specs,
+            cached_ws_root: None,
+            cached_tree_rev: tree_rev,
+            cached_specs: Vec::new(),
+            discovery: gpui::Task::ready(()),
             last_observer_key: initial_key,
-        }
+        };
+        view.refresh_specs(ws_root, tree_rev, cx);
+        view
+    }
+
+    fn refresh_specs(&mut self, root: Option<String>, rev: u64, cx: &mut Context<Self>) {
+        self.cached_specs.clear();
+        self.cached_tree_rev = rev;
+        self.cached_ws_root = root.clone();
+        // Replacing the task cancels delivery from a previous workspace or revision.
+        self.discovery = match root {
+            None => gpui::Task::ready(()),
+            Some(root) => {
+                let scan = cx
+                    .background_executor()
+                    .spawn(async move { discover_workspace_workflows(&root) });
+                cx.spawn(async move |this, cx| {
+                    let specs = scan.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.cached_specs = specs;
+                        cx.notify();
+                    });
+                })
+            }
+        };
     }
 
     pub fn with_embedded(mut self, embedded: bool) -> Self {
@@ -741,7 +764,7 @@ mod tests {
         )
         .expect("write workflow");
 
-        let specs = discover_workspace_workflows(Some(&dir.path().to_string_lossy()));
+        let specs = discover_workspace_workflows(&dir.path().to_string_lossy());
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].name, "lint");
         assert_eq!(specs[0].commands, vec!["cargo clippy".to_string()]);

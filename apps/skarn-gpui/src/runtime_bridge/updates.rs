@@ -46,7 +46,7 @@ impl RuntimeBridge {
                     Ok(Ok(info)) => {
                         if info.newer {
                             let tag = info.latest_tag.clone();
-                            bridge.update_status = UpdateStatus::UpdateAvailable(info);
+                            bridge.update_status = UpdateStatus::UpdateAvailable(Box::new(info));
                             bridge.push_toast(
                                 ToastTone::Info,
                                 format!("Update available: {tag}"),
@@ -117,7 +117,7 @@ impl RuntimeBridge {
         }
         let release: UpdateCheckResult = match &self.update_status {
             UpdateStatus::UpdateAvailable(info) if info.newer && info.installer_available => {
-                info.clone()
+                info.as_ref().clone()
             }
             _ => return,
         };

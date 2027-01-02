@@ -19,7 +19,9 @@ use gpui::{
 };
 use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader};
 
-use crate::image_attachments::{format_byte_size, gpui_format_for_mime, MAX_DISK_READ_BYTES};
+use crate::image_attachments::{
+    format_byte_size, gpui_format_for_mime, read_bounded_image, MAX_DISK_READ_BYTES,
+};
 use crate::image_preview_window::PreviewImageData;
 use crate::runtime_bridge::format_file_size_bytes;
 use crate::theme::{
@@ -55,10 +57,10 @@ pub struct DecodedMediaImage {
     /// Original oriented image height reported in UI labels.
     pub height: u32,
     /// Downscaled decoded buffer width stored in `render_image`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub decoded_width: u32,
     /// Downscaled decoded buffer height stored in `render_image`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub decoded_height: u32,
     /// Original on-disk file size in bytes.
     pub byte_size: usize,
@@ -115,12 +117,12 @@ impl<V> BoundedMediaImageCache<V> {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -273,9 +275,8 @@ pub fn load_decoded_image_from_path(
             format_file_size_bytes(meta.len())
         ));
     }
-    let byte_size = meta.len() as usize;
-    let bytes = std::fs::read(abs_path)
-        .map_err(|err| format!("Could not read '{}': {err}", abs_path.display()))?;
+    let bytes = read_bounded_image(abs_path)?;
+    let byte_size = bytes.len();
     if bytes.is_empty() {
         return Err("Image file is empty.".to_string());
     }
@@ -331,7 +332,9 @@ pub fn load_decoded_image_from_path(
     };
 
     let mut rgba = resized.into_rgba8();
+    #[cfg(test)]
     let decoded_width = rgba.width();
+    #[cfg(test)]
     let decoded_height = rgba.height();
     for pixel in rgba.pixels_mut() {
         pixel.0.swap(0, 2);
@@ -350,7 +353,9 @@ pub fn load_decoded_image_from_path(
         mime_type,
         width,
         height,
+        #[cfg(test)]
         decoded_width,
+        #[cfg(test)]
         decoded_height,
         byte_size,
         abs_path: abs_path.to_path_buf(),
@@ -359,7 +364,7 @@ pub fn load_decoded_image_from_path(
 }
 
 /// Convert a canonical PDF path into a strict normalized `file:///` URL (fragment stripped).
-#[cfg_attr(not(all(windows, not(test))), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn canonical_pdf_url(abs_pdf_path: &Path) -> Result<String, String> {
     let clean = skarn_fs::strip_verbatim_path(abs_pdf_path);
     let mut url = url::Url::from_file_path(&clean)
@@ -370,7 +375,7 @@ pub fn canonical_pdf_url(abs_pdf_path: &Path) -> Result<String, String> {
 
 /// Check whether a WebView2 navigation target still refers strictly to `allowed_url`
 /// (ignoring `#page=...` / `#zoom=...` PDF viewer fragments).
-#[cfg_attr(not(all(windows, not(test))), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn is_same_pdf_navigation(target: &str, allowed_url: &str) -> bool {
     let Ok(mut parsed) = url::Url::parse(target) else {
         return false;
@@ -434,7 +439,6 @@ impl PdfWebViewHost {
 
 #[cfg(not(all(windows, not(test))))]
 pub struct PdfWebViewHost {
-    #[allow(dead_code)]
     pub abs_path: PathBuf,
 }
 
@@ -448,7 +452,6 @@ impl PdfWebViewHost {
         Err("Embedded PDF preview is available on Windows desktop builds.".to_string())
     }
 
-    #[allow(dead_code)]
     pub fn set_bounds(&self, _bounds_xywh: (f32, f32, f32, f32)) {}
 }
 

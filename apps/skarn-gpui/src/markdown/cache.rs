@@ -270,12 +270,12 @@ fn hash_block_key(raw: &str, unclosed: bool) -> u64 {
 
 /// Memoized parsed + syntax-highlighted top-level Markdown block.
 pub struct CachedMdBlock {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub hash: u64,
     pub blocks: Vec<MdBlock>,
     /// Pre-highlighted `TextRun` vectors indexed in DFS traversal order of `MdBlock::CodeBlock`.
     pub highlighted_runs: Vec<Vec<TextRun>>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub unclosed: bool,
 }
 
@@ -299,9 +299,9 @@ fn collect_highlighted_code(blocks: &[MdBlock], theme: StudioTheme, out: &mut Ve
 /// Result of an incremental block-memoized parse.
 pub struct IncrementalMarkdownResult {
     pub blocks: Vec<Arc<CachedMdBlock>>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub reused_prefix_count: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub parsed_tail_count: usize,
 }
 
@@ -346,9 +346,11 @@ impl MarkdownBlockCache {
         let mut highlighted_runs = Vec::new();
         collect_highlighted_code(&parsed_blocks, theme, &mut highlighted_runs);
         let entry = Arc::new(CachedMdBlock {
+            #[cfg(test)]
             hash,
             blocks: parsed_blocks,
             highlighted_runs,
+            #[cfg(test)]
             unclosed,
         });
         if self.entries.len() >= MAX_MARKDOWN_CACHE_ENTRIES {
@@ -372,14 +374,19 @@ impl MarkdownBlockCache {
         if markdown.trim().is_empty() {
             return IncrementalMarkdownResult {
                 blocks: Vec::new(),
+                #[cfg(test)]
                 reused_prefix_count: 0,
+                #[cfg(test)]
                 parsed_tail_count: 0,
             };
         }
         let raw_blocks = split_top_level_blocks(markdown);
         let mut out = Vec::with_capacity(raw_blocks.len());
+        #[cfg(test)]
         let mut reused_prefix_count = 0usize;
+        #[cfg(test)]
         let mut parsed_tail_count = 0usize;
+        #[cfg(test)]
         let mut still_in_prefix = true;
         let last_idx = raw_blocks.len().saturating_sub(1);
 
@@ -394,6 +401,7 @@ impl MarkdownBlockCache {
             let key = (hash, theme.variant);
 
             if let Some(cached) = self.entries.get(&key) {
+                #[cfg(test)]
                 if still_in_prefix {
                     reused_prefix_count += 1;
                 }
@@ -401,8 +409,11 @@ impl MarkdownBlockCache {
                 continue;
             }
 
-            still_in_prefix = false;
-            parsed_tail_count += 1;
+            #[cfg(test)]
+            {
+                still_in_prefix = false;
+                parsed_tail_count += 1;
+            }
 
             // Close unclosed streaming fence cleanly before parsing so code blocks render
             // immediately without raw backtick flicker mid-generation.
@@ -422,9 +433,11 @@ impl MarkdownBlockCache {
             collect_highlighted_code(&parsed_blocks, theme, &mut highlighted_runs);
 
             let entry = Arc::new(CachedMdBlock {
+                #[cfg(test)]
                 hash,
                 blocks: parsed_blocks,
                 highlighted_runs,
+                #[cfg(test)]
                 unclosed,
             });
             if self.entries.len() >= MAX_MARKDOWN_CACHE_ENTRIES {
@@ -441,7 +454,9 @@ impl MarkdownBlockCache {
 
         IncrementalMarkdownResult {
             blocks: out,
+            #[cfg(test)]
             reused_prefix_count,
+            #[cfg(test)]
             parsed_tail_count,
         }
     }

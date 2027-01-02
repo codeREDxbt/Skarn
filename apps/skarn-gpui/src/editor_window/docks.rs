@@ -44,9 +44,6 @@ impl EditorWindow {
                     .items_center()
                     .gap(px(SPACE_1))
                     .child(self.left_tab_btn(
-                        "left-tab-files",
-                        "Files",
-                        StudioIcon::Files,
                         None,
                         tab == EditorLeftTab::Files,
                         EditorLeftTab::Files,
@@ -54,9 +51,6 @@ impl EditorWindow {
                         cx,
                     ))
                     .child(self.left_tab_btn(
-                        "left-tab-changes",
-                        "Changes",
-                        StudioIcon::Diff,
                         (changed_count > 0).then_some(changed_count),
                         tab == EditorLeftTab::Changes,
                         EditorLeftTab::Changes,
@@ -70,18 +64,18 @@ impl EditorWindow {
             }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn left_tab_btn(
         &self,
-        id: &'static str,
-        label: &'static str,
-        icon_kind: StudioIcon,
         badge: Option<usize>,
         active: bool,
         target: EditorLeftTab,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (id, label, icon_kind) = match target {
+            EditorLeftTab::Files => ("left-tab-files", "Files", StudioIcon::Files),
+            EditorLeftTab::Changes => ("left-tab-changes", "Changes", StudioIcon::Diff),
+        };
         div()
             .id(id)
             .flex_1()

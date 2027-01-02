@@ -58,7 +58,7 @@ mod cases {
         // Verify UpdateAvailable state renders cleanly (including Download & Install CTA path).
         bridge.update(&mut vcx, |b, cx| {
             b.set_local_only(false, cx);
-            b.update_status = UpdateStatus::UpdateAvailable(UpdateCheckResult {
+            b.update_status = UpdateStatus::UpdateAvailable(Box::new(UpdateCheckResult {
                 current_version: "0.2.0".into(),
                 latest_tag: "v0.2.1".into(),
                 newer: true,
@@ -81,7 +81,7 @@ mod cases {
                     size: 256,
                 }),
                 release_notes: Some("• Faster thumbnails\n• Release notes in Settings".into()),
-            });
+            }));
             cx.notify();
         });
         vcx.run_until_parked();
@@ -333,7 +333,7 @@ mod cases {
 
         // 4. Updates tab (UpdateAvailable with both action buttons)
         bridge.update(&mut vcx, |b, cx| {
-            b.update_status = UpdateStatus::UpdateAvailable(UpdateCheckResult {
+            b.update_status = UpdateStatus::UpdateAvailable(Box::new(UpdateCheckResult {
                 current_version: "0.2.0".into(),
                 latest_tag: "v0.2.1".into(),
                 newer: true,
@@ -356,7 +356,7 @@ mod cases {
                     size: 256,
                 }),
                 release_notes: Some("• Faster thumbnails\n• Release notes in Settings".into()),
-            });
+            }));
             cx.notify();
         });
         crate::ui::primitives::begin_row_bounds_capture();

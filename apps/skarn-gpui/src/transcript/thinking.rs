@@ -185,16 +185,13 @@ impl TranscriptView {
     }
 
     /// Render reasoning steps as flat, borderless canvas rows with ZERO nested `overflow_y_scroll()`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_reasoning_steps(
         &mut self,
         turn_id: &str,
         batch_ix: usize,
         steps: &[String],
-        _is_streaming: bool,
         selection: Option<&SelectionContext>,
         t: StudioTheme,
-        _cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
             .id(SharedString::from(format!(

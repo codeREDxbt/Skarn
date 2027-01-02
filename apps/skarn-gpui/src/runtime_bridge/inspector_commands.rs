@@ -123,7 +123,7 @@ impl RuntimeBridge {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_inspector_width(&mut self, width_px: f32, cx: &mut Context<Self>) {
         self.inspector_expanded = false;
         self.inspector_width_px = width_px.clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX);

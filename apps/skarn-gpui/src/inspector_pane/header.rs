@@ -29,22 +29,33 @@ impl Render for PaneTooltip {
     }
 }
 
+pub(super) struct HeaderCounts {
+    pub(super) running_subagents: usize,
+    pub(super) changed_count: usize,
+    pub(super) todos_open_count: usize,
+    pub(super) running_terminals: usize,
+    pub(super) pending_decisions: usize,
+    pub(super) running_workflows: usize,
+}
+
 impl InspectorPaneView {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_header(
         &self,
         overview_mode: bool,
         active_tab: InspectorTab,
         is_expanded: bool,
-        running_subagents: usize,
-        changed_count: usize,
-        todos_open_count: usize,
-        running_terminals: usize,
-        pending_decisions: usize,
-        running_workflows: usize,
+        counts: HeaderCounts,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let HeaderCounts {
+            running_subagents,
+            changed_count,
+            todos_open_count,
+            running_terminals,
+            pending_decisions,
+            running_workflows,
+        } = counts;
         let right_controls = div()
             .flex()
             .items_center()

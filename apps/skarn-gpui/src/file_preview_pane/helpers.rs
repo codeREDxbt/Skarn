@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -79,40 +80,40 @@ pub fn language_for_path(path: &str, inline_lang: Option<&str>) -> Option<&'stat
     }
 }
 
-/// Safely resolve and read a workspace-relative file inside `ws_root`.
-/// Rejects path traversal and symlink escapes outside the canonicalized workspace root.
+type WorkspaceFilePreview = (PathBuf, Option<String>, Option<SystemTime>, u64);
+
+fn oversized_preview_error(len: u64) -> String {
+    format!(
+        "File is too large for inline preview ({:.1} MB). Open it in the Editor.",
+        len as f64 / (1024.0 * 1024.0)
+    )
+}
+
+/// Resolve and read a regular file inside the canonical workspace root.
+/// Binary and non-UTF-8 files retain their metadata without text content.
 pub fn read_workspace_file_safe(
     ws_root: &str,
     rel_path: &str,
-) -> Result<(PathBuf, String, Option<SystemTime>, u64), String> {
-    let root_canon =
-        std::fs::canonicalize(ws_root).map_err(|e| format!("Workspace root unavailable: {e}"))?;
-    let candidate = root_canon.join(rel_path);
-    let target_canon =
-        std::fs::canonicalize(&candidate).map_err(|e| format!("Could not open {rel_path}: {e}"))?;
-    if !target_canon.starts_with(&root_canon) {
-        return Err("Blocked path outside active workspace root.".to_string());
-    }
-    let meta = std::fs::metadata(&target_canon)
-        .map_err(|e| format!("Could not read metadata for {rel_path}: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("{rel_path} is not a regular file."));
-    }
-    let len = meta.len();
+) -> Result<WorkspaceFilePreview, String> {
+    let (target_canon, len, mtime) = resolve_workspace_media_path(ws_root, rel_path)?;
     if len > MAX_PREVIEW_BYTES {
-        return Err(format!(
-            "File is too large for inline preview ({:.1} MB). Open it in the Editor.",
-            len as f64 / (1024.0 * 1024.0)
-        ));
+        return Err(oversized_preview_error(len));
     }
-    let bytes =
-        std::fs::read(&target_canon).map_err(|e| format!("Failed reading {rel_path}: {e}"))?;
-    if bytes.iter().take(4096).any(|&b| b == 0) {
-        return Err("Binary file cannot be previewed as text.".to_string());
+    let file = std::fs::File::open(&target_canon)
+        .map_err(|e| format!("Failed reading {rel_path}: {e}"))?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_PREVIEW_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading {rel_path}: {e}"))?;
+    let len = bytes.len() as u64;
+    if len > MAX_PREVIEW_BYTES {
+        return Err(oversized_preview_error(len));
     }
-    let content =
-        String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8 text.".to_string())?;
-    let mtime = meta.modified().ok();
+    let content = if bytes.iter().take(4096).any(|&b| b == 0) {
+        None
+    } else {
+        String::from_utf8(bytes).ok()
+    };
     Ok((target_canon, content, mtime, len))
 }
 

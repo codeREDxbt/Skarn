@@ -1,5 +1,14 @@
 use super::*;
 
+pub(super) struct AssistantActions<'a> {
+    pub id: &'a str,
+    pub turn_id: &'a str,
+    pub full_markdown: String,
+    pub trigger_prompt: Option<String>,
+    pub is_latest: bool,
+    pub group_name: SharedString,
+}
+
 impl TranscriptView {
     /// Collect the full concatenated markdown prose for a turn across its flattened `AssistantBlock`s.
     pub(super) fn collect_turn_prose(&self, turn_id: &str) -> String {
@@ -58,18 +67,20 @@ impl TranscriptView {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_assistant_action_strip(
         &self,
-        id: &str,
-        turn_id: &str,
-        full_markdown: String,
-        trigger_prompt: Option<String>,
-        is_latest: bool,
-        group_name: SharedString,
+        actions: AssistantActions<'_>,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let AssistantActions {
+            id,
+            turn_id,
+            full_markdown,
+            trigger_prompt,
+            is_latest,
+            group_name,
+        } = actions;
         let has_text = !full_markdown.trim().is_empty();
         let has_retry = trigger_prompt.is_some();
         if !has_text && !has_retry {

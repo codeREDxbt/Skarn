@@ -5,7 +5,7 @@
 //! - Exact cursor coordinate clamping inside `window.viewport_size()`
 //! - Keyboard navigation (`Up` / `Down` / `Enter` / `Esc`)
 //! - Click-outside dismissal (`on_mouse_down_out`)
-//! - Separators, section headers, disabled states, danger tone, monochrome SVG icons
+//! - Separators, disabled states, danger tone, monochrome SVG icons
 //! - Right-aligned `CommitMono` shortcut hints
 
 use std::rc::Rc;
@@ -20,14 +20,13 @@ use crate::theme::{
     concentric_radius, StudioTheme, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_UI,
 };
 use crate::ui::icons::{icon, StudioIcon, ICON_SM};
-use crate::ui::primitives::{StudioEyebrow, StudioKeycap};
+use crate::ui::primitives::StudioKeycap;
 
 pub const CONTEXT_MENU_WIDTH_PX: f32 = 228.0;
 pub const CONTEXT_MENU_MARGIN_PX: f32 = 8.0;
 pub const CONTEXT_MENU_PADDING_PX: f32 = 4.0;
 pub const CONTEXT_MENU_ROW_HEIGHT_PX: f32 = 28.0;
 pub const CONTEXT_MENU_SEP_HEIGHT_PX: f32 = 9.0;
-pub const CONTEXT_MENU_HEADER_HEIGHT_PX: f32 = 22.0;
 
 actions!(
     studio_context_menu,
@@ -203,8 +202,6 @@ impl ContextMenuItem {
 pub enum ContextMenuEntry {
     Action(ContextMenuItem),
     Separator,
-    #[allow(dead_code)]
-    Header(SharedString),
 }
 
 impl ContextMenuEntry {
@@ -220,7 +217,6 @@ pub fn estimate_menu_size(entries: &[ContextMenuEntry], viewport: Size<Pixels>) 
         h += match entry {
             ContextMenuEntry::Action(_) => CONTEXT_MENU_ROW_HEIGHT_PX,
             ContextMenuEntry::Separator => CONTEXT_MENU_SEP_HEIGHT_PX,
-            ContextMenuEntry::Header(_) => CONTEXT_MENU_HEADER_HEIGHT_PX,
         };
     }
     let max_w = (f32::from(viewport.width) - CONTEXT_MENU_MARGIN_PX * 2.0).max(120.0);
@@ -475,21 +471,6 @@ impl Render for StudioContextMenu {
                                     .flex()
                                     .items_center()
                                     .child(div().w_full().h(px(1.0)).bg(t.grid_minor))
-                                    .into_any_element(),
-                                ContextMenuEntry::Header(label) => div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .h(px(CONTEXT_MENU_HEADER_HEIGHT_PX))
-                                    .px(px(SPACE_2))
-                                    .flex()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .child(
-                                        StudioEyebrow::render(t, label.as_ref())
-                                            .w_full()
-                                            .min_w_0()
-                                            .truncate(),
-                                    )
                                     .into_any_element(),
                                 ContextMenuEntry::Action(item) => {
                                     let is_selected = !item.disabled && selected == Some(idx);

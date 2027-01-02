@@ -1,3 +1,4 @@
+use super::turn_summary::TurnOutcome;
 use super::*;
 
 fn is_finalizing_or_non_mutating_tool(tool_name: &str) -> bool {
@@ -544,9 +545,15 @@ pub fn build_transcript_items_with_timings(
             timeline_steps,
             tools,
             duration_seconds,
-            is_streaming,
-            resolved_cleanly,
-            error.is_some(),
+            if is_streaming {
+                TurnOutcome::Streaming
+            } else if resolved_cleanly {
+                TurnOutcome::Resolved
+            } else {
+                TurnOutcome::Finished {
+                    has_terminal_error: error.is_some(),
+                }
+            },
         )
         .map(|mut w| {
             w.has_visible_prose = !final_prose.trim().is_empty();

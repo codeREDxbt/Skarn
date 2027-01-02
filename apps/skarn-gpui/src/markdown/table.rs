@@ -182,8 +182,7 @@ pub(super) fn render_table_block(
                     .child(SelectableText::styled_faded_with_pills(
                         SharedString::from(format!("{scope_id}-th-{bi}-{ci}")),
                         full,
-                        runs,
-                        pills,
+                        (runs, pills),
                         opts.selection,
                         opts.tail_fade.as_ref(),
                         Some(theme.prose_strong),

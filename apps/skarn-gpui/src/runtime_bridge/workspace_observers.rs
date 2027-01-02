@@ -19,7 +19,7 @@ impl RuntimeBridge {
             self.auto_open_task_list.hash(&mut h);
             self.check_updates_on_startup.hash(&mut h);
             self.startup_surface.key().hash(&mut h);
-            self.is_provider_connecting.hash(&mut h);
+            self.provider_operation.hash(&mut h);
             self.provider_feedback.hash(&mut h);
             self.cached_api_key_status.connected.hash(&mut h);
             self.cached_api_key_status.has_key.hash(&mut h);

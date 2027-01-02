@@ -9,7 +9,7 @@ use skarn_ai::updates::{ReleaseAsset, ReleaseInfo};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinuxInstallKind {
     Tarball,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(target_os = "linux", test))]
     Deb,
 }
 
@@ -76,7 +76,7 @@ pub(super) fn is_debian_family_text(os_release: &str) -> bool {
 
 /// Detect whether a Linux executable path belongs to a system `.deb` install
 /// (`/usr/...` or `/bin/...` on a dpkg/apt host) or a portable `.tar.gz` install.
-pub fn detect_linux_install_kind(exe_path: &Path) -> LinuxInstallKind {
+fn detect_linux_install_kind(exe_path: &Path) -> LinuxInstallKind {
     #[cfg(target_os = "linux")]
     {
         let system_path = exe_path.starts_with("/usr") || exe_path.starts_with("/bin");
@@ -118,6 +118,7 @@ pub fn select_artifact_for_platform(
         "windows" => info.installer.clone(),
         "linux" => match linux_kind {
             LinuxInstallKind::Tarball => info.linux_tarball.clone(),
+            #[cfg(any(target_os = "linux", test))]
             LinuxInstallKind::Deb => info.linux_deb.clone(),
         },
         _ => None,
@@ -135,6 +136,7 @@ pub(super) fn current_linux_install_kind() -> LinuxInstallKind {
 
 /// Outcome of applying a Minisign-verified update package.
 #[derive(Clone, Debug, Eq, PartialEq)]
+// The shared UI handles all outcomes, while each platform constructs only its own.
 #[allow(dead_code)]
 pub enum InstallOutcome {
     /// Installer was spawned (Windows); app should exit so it can complete and reopen.
@@ -155,7 +157,8 @@ pub enum UpdateError {
     /// Network, verification, or signature failure.
     Failed(String),
     /// Installer was verified, but the OS blocked launching it (e.g. Smart App Control).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // The shared UI handles launch failures even on Linux, where installers return Failed.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     LaunchBlocked {
         message: String,
         release_url: String,

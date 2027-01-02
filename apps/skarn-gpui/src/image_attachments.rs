@@ -7,7 +7,7 @@
 //! - One-time BGRA `RenderImage` conversion cached per attachment ID for 120 FPS transcript scrolling
 //! - Safe `PreviewImageData` conversion for both the in-app lightbox and frameless `ImagePreviewWindow`
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -435,6 +435,23 @@ pub fn from_clipboard_image(img: &GpuiImage) -> Result<PendingImageAttachment, S
     )
 }
 
+/// Limit reads even if the file grows after the metadata check.
+pub(crate) fn read_bounded_image(path: &Path) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("Could not read '{}': {err}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_DISK_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Could not read '{}': {err}", path.display()))?;
+    if bytes.len() as u64 > MAX_DISK_READ_BYTES {
+        return Err(format!(
+            "Image '{}' exceeds the 25 MB input limit.",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Load and normalize an image file from disk (rejecting unsupported extensions and huge files).
 pub fn from_file_path(path: &Path) -> Result<PendingImageAttachment, String> {
     if !is_supported_image_path(path) {
@@ -454,8 +471,7 @@ pub fn from_file_path(path: &Path) -> Result<PendingImageAttachment, String> {
             path.display()
         ));
     }
-    let bytes =
-        std::fs::read(path).map_err(|err| format!("Could not read '{}': {err}", path.display()))?;
+    let bytes = read_bounded_image(path)?;
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())

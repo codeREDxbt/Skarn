@@ -181,6 +181,12 @@ fn default_gpui_prefs_path(runtime: &SkarnRuntime) -> Option<PathBuf> {
         })
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(crate) enum ProviderOperation {
+    Connect,
+    Disconnect,
+}
+
 /// Live GPUI entity bridging `Arc<SkarnRuntime>` and the Standalone Agents UI.
 /// Aggregate working-tree + index diff stats for the composer micro-bar & Workspace HUD.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -219,7 +225,7 @@ pub struct RuntimeBridge {
     pub settings_tab: SettingsTab,
     /// Optional plane id to expand/focus when opening `SettingsTab::Providers`.
     pub settings_focused_plane: Option<skarn_protocol::PlaneId>,
-    pub is_provider_connecting: bool,
+    pub(crate) provider_operation: Option<ProviderOperation>,
     pub provider_feedback: Option<Result<String, String>>,
     pub selected_model_id: Option<String>,
     /// Draft execution plane selected while `active_session_id == None` (empty welcome screen).

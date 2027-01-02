@@ -52,7 +52,7 @@ pub const SKARN_RELEASE_MINISIGN_PUBKEY: &str = skarn_ai::updates::SKARN_RELEASE
 ///
 /// Remains `false` (log-only) while SignPath Foundation approval is pending;
 /// Minisign verification of `SHA256SUMS.txt.minisig` is mandatory regardless.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub const REQUIRE_AUTHENTICODE: bool = false;
 
 /// Running build version from the workspace manifest.

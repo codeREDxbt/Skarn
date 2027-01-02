@@ -15,14 +15,16 @@ use crate::theme::{light_accent, mix_rgba, StudioTheme, ThemeVariant};
 
 /// Visual lifecycle state for [`MonolithIndicator`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
 pub enum MonolithState {
     /// Active Cleavage Shear cycle (~1.8s loop; static closed hex under `reduce_motion`).
     Working,
+    #[cfg(test)]
     /// Locked closed hexagon with muted amber seam (zero motion).
     Paused,
+    #[cfg(test)]
     /// Locked closed hexagon with muted amber seam (zero motion).
     Stopped,
+    #[cfg(test)]
     /// Locked closed hexagon with muted amber seam (zero motion).
     Failed,
 }
@@ -120,6 +122,7 @@ pub(super) fn monolith_palette(theme: StudioTheme, state: MonolithState) -> Mono
             let peak = mix_rgba(base, highlight, 0.24).alpha(1.0);
             (rest, peak)
         }
+        #[cfg(test)]
         MonolithState::Paused | MonolithState::Stopped | MonolithState::Failed => {
             let base = if theme.variant.is_light() {
                 mix_rgba(theme.warn, theme.surface_3, 0.22)

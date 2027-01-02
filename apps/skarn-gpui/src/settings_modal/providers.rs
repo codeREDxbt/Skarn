@@ -40,17 +40,19 @@ impl SettingsModalView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (status, is_connecting, feedback, models, active_model_id) =
+        let (status, operation, feedback, models, active_model_id) =
             self.bridge.read_with(cx, |b, _| {
                 (
                     b.api_key_status(),
-                    b.is_provider_connecting,
+                    b.provider_operation,
                     b.provider_feedback.clone(),
                     b.available_models(),
                     b.effective_model_id(),
                 )
             });
 
+        use crate::runtime_bridge::ProviderOperation;
+        let is_connecting = operation == Some(ProviderOperation::Connect);
         let (badge_label, badge_bg, badge_fg) = if status.connected {
             ("Connected", t.ok_well, t.ok)
         } else if status.has_key {
@@ -138,11 +140,15 @@ impl SettingsModalView {
                 row.child(
                     StudioButton::new(
                         "settings-disconnect-btn",
-                        "Disconnect",
+                        if operation == Some(ProviderOperation::Disconnect) {
+                            "Disconnecting…"
+                        } else {
+                            "Disconnect"
+                        },
                         t,
                         ButtonVariant::Danger,
                         Some(StudioIcon::Trash),
-                        is_connecting,
+                        operation.is_some(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.bridge.update(cx, |b, cx| b.disconnect_provider(cx));
@@ -409,7 +415,7 @@ impl SettingsModalView {
                             t,
                             ButtonVariant::Accent,
                             icon_el,
-                            is_connecting,
+                            operation.is_some(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.connect_clicked(cx);

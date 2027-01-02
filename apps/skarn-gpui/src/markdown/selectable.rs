@@ -144,7 +144,7 @@ impl SelectableText {
         runs: Vec<TextRun>,
         selection: Option<&SelectionContext>,
     ) -> Self {
-        Self::styled_faded_with_pills(id, text, runs, Vec::new(), selection, None, None)
+        Self::styled_faded_with_pills(id, text, (runs, Vec::new()), selection, None, None)
     }
 
     /// Build a selectable text element applying optional per-run streaming tail alpha fades
@@ -160,8 +160,7 @@ impl SelectableText {
         Self::styled_faded_with_pills(
             id,
             text,
-            runs,
-            Vec::new(),
+            (runs, Vec::new()),
             selection,
             tail_fade,
             Some(fallback_color),
@@ -170,12 +169,10 @@ impl SelectableText {
 
     /// Build a selectable text element with rounded matte inline-code pill quads,
     /// UTF-8-safe streaming tail alpha fades, and selection highlight overlay.
-    #[allow(clippy::too_many_arguments)]
     pub fn styled_faded_with_pills(
         id: impl Into<ElementId>,
         text: impl Into<SharedString>,
-        runs: Vec<TextRun>,
-        mut code_pills: Vec<CodePillStyle>,
+        (runs, mut code_pills): (Vec<TextRun>, Vec<CodePillStyle>),
         selection: Option<&SelectionContext>,
         tail_fade: Option<&TailFadeContext<'_>>,
         fallback_color: Option<gpui::Rgba>,

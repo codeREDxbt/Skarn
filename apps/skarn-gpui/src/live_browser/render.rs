@@ -1,6 +1,6 @@
 //! GPUI rendering for `LiveBrowserView` (toolbar, guardrail callout, preview surface).
 
-use gpui::{canvas, div, prelude::*, px, Context, Render, SharedString, Window};
+use gpui::{div, prelude::*, px, Context, Render, SharedString, Window};
 
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3,
@@ -36,17 +36,19 @@ impl Render for LiveBrowserView {
             .active_port
             .map(|p| format!(":{p}"))
             .unwrap_or_else(|| "inactive".to_string());
+        #[cfg(all(windows, not(test)))]
         let weak_slot = cx.entity().downgrade();
 
-        let slot_probe = canvas(
-            move |bounds, window, cx| {
+        #[cfg(all(windows, not(test)))]
+        let slot_probe = gpui::canvas(
+            move |bounds, _, cx| {
                 let x = f32::from(bounds.origin.x);
                 let y = f32::from(bounds.origin.y);
                 let w = f32::from(bounds.size.width);
                 let h = f32::from(bounds.size.height);
                 if w > 40.0 && h > 40.0 {
                     let _ = weak_slot.update(cx, |this, _| {
-                        this.ensure_host_for_slot((x, y, w, h), window);
+                        this.resize_host((x, y, w, h));
                     });
                 }
             },
@@ -55,6 +57,9 @@ impl Render for LiveBrowserView {
         .absolute()
         .inset_0()
         .size_full();
+
+        #[cfg(all(windows, test))]
+        let slot_probe = gpui::Empty;
 
         div()
             .id("live-browser-root")
@@ -329,14 +334,13 @@ impl Render for LiveBrowserView {
                 }
                 #[cfg(not(windows))]
                 {
-                    let valid_target = (self.has_navigated && self.blocked_reason.is_none())
+                    let valid_target = (is_live && self.blocked_reason.is_none())
                         .then(|| validate_preview_url(&self.current_url).ok())
                         .flatten()
                         .map(|v| v.normalized);
                     let open_target = valid_target.clone();
                     let copy_target = valid_target.clone();
                     let has_valid = valid_target.is_some();
-                    let _ = slot_probe;
                     div()
                         .relative()
                         .flex_1()
