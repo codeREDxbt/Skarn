@@ -65,6 +65,7 @@ pub fn existing(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+#[cfg(windows)]
 pub fn absent(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
