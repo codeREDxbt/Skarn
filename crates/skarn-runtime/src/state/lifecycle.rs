@@ -333,7 +333,7 @@ impl SkarnRuntime {
                 Ok(mut current) => {
                     current.agent.scoped_grants = persisted;
                     if let Err(err) = grant_store.save_settings(&current) {
-                        record_settings_save_warning_to(&grant_log, &grant_warned, &err);
+                        record_settings_save_warning_to(Some(&grant_log), &grant_warned, &err);
                     } else {
                         grant_warned.store(false, Ordering::SeqCst);
                     }
@@ -367,7 +367,7 @@ impl SkarnRuntime {
         let plane_installer = Arc::new(crate::plane_installer::PlaneInstaller::new());
         let plane_login = Arc::new(crate::plane_installer::PlaneLoginGuard::new());
 
-        let hot_exit_writer = HotExitWriter::new(Arc::clone(&log));
+        let hot_exit_writer = HotExitWriter::new(Arc::downgrade(&log));
         Self {
             log,
             settings: Arc::new(Mutex::new(settings_view_with_decisions(
@@ -480,7 +480,7 @@ impl SkarnRuntime {
     }
 
     pub(super) fn record_settings_save_warning(&self, error: &impl std::fmt::Display) {
-        record_settings_save_warning_to(&self.log, &self.settings_save_warned, error);
+        record_settings_save_warning_to(Some(&self.log), &self.settings_save_warned, error);
     }
 
     pub(super) fn clear_settings_save_warning(&self) {
@@ -572,7 +572,9 @@ impl SkarnRuntime {
         let store = Arc::clone(&self.layout_store);
         let io_lock = Arc::clone(&self.settings_io_lock);
         let latest = Arc::clone(&self.last_active_surface);
-        let focus_log = Arc::clone(&self.log);
+        // Hold a weak reference so detached focus persistence cannot drop the
+        // final EventLog Arc on a tokio worker thread and trip TestScheduler.
+        let focus_log = Arc::downgrade(&self.log);
         let focus_warned = Arc::clone(&self.settings_save_warned);
         crate::async_rt::spawn_blocking(move || {
             let _io = io_lock
@@ -587,7 +589,12 @@ impl SkarnRuntime {
                     if settings.last_active_surface != desired {
                         settings.last_active_surface = desired;
                         if let Err(err) = store.save_settings(&settings) {
-                            record_settings_save_warning_to(&focus_log, &focus_warned, &err);
+                            let upgraded = focus_log.upgrade();
+                            record_settings_save_warning_to(
+                                upgraded.as_deref(),
+                                &focus_warned,
+                                &err,
+                            );
                         } else {
                             focus_warned.store(false, Ordering::SeqCst);
                         }
@@ -639,19 +646,21 @@ impl SkarnRuntime {
 /// Emit a single deduplicated warning toast and rotating log record when
 /// persisting `settings.json` fails. Cleared on the next successful save.
 fn record_settings_save_warning_to(
-    log: &EventLog,
+    log: Option<&EventLog>,
     warned: &AtomicBool,
     error: &impl std::fmt::Display,
 ) {
     crate::crash_log::record_warning("settings_save", &error.to_string());
-    if !warned.swap(true, Ordering::SeqCst) {
-        log.push(
-            FrontendEvent::Toast(ToastDto {
-                severity: ToastSeverity::Warning,
-                message: format!("Failed to save settings: {error}"),
-            }),
-            None,
-            None,
-        );
+    if let Some(log) = log {
+        if !warned.swap(true, Ordering::SeqCst) {
+            log.push(
+                FrontendEvent::Toast(ToastDto {
+                    severity: ToastSeverity::Warning,
+                    message: format!("Failed to save settings: {error}"),
+                }),
+                None,
+                None,
+            );
+        }
     }
 }

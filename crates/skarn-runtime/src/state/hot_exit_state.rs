@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -74,7 +74,7 @@ struct HotExitWriterState {
 pub(super) struct HotExitWriter {
     state: Arc<Mutex<HotExitWriterState>>,
     signal: Arc<Condvar>,
-    log: Arc<EventLog>,
+    log: Weak<EventLog>,
     save_warned: Arc<AtomicBool>,
     started: std::sync::OnceLock<()>,
 }
@@ -87,7 +87,7 @@ impl Drop for HotExitWriter {
 }
 
 impl HotExitWriter {
-    pub(super) fn new(log: Arc<EventLog>) -> Arc<Self> {
+    pub(super) fn new(log: Weak<EventLog>) -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(Mutex::new(HotExitWriterState {
                 pending: None,
@@ -102,7 +102,8 @@ impl HotExitWriter {
     }
 
     fn record_save_warning(&self, root: &std::path::Path, error: &impl std::fmt::Display) {
-        record_hot_exit_save_warning_to(&self.log, &self.save_warned, root, error);
+        let log = self.log.upgrade();
+        record_hot_exit_save_warning_to(log.as_deref(), &self.save_warned, root, error);
     }
 
     fn clear_save_warning(&self) {
@@ -126,7 +127,7 @@ impl HotExitWriter {
         self.started.get_or_init(|| {
             let state = Arc::clone(&self.state);
             let signal = Arc::clone(&self.signal);
-            let log = Arc::clone(&self.log);
+            let log = self.log.clone();
             let save_warned = Arc::clone(&self.save_warned);
             if let Err(err) = std::thread::Builder::new()
                 .name("skarn-hot-exit".into())
@@ -161,7 +162,7 @@ impl HotExitWriter {
     fn perform(
         job: HotExitJob,
         written: &mut HashMap<PathBuf, u64>,
-        log: &EventLog,
+        log: &Weak<EventLog>,
         save_warned: &AtomicBool,
     ) {
         match job {
@@ -184,7 +185,13 @@ impl HotExitWriter {
                         }
                     }
                     Err(error) => {
-                        record_hot_exit_save_warning_to(log, save_warned, &root, &error);
+                        let upgraded = log.upgrade();
+                        record_hot_exit_save_warning_to(
+                            upgraded.as_deref(),
+                            save_warned,
+                            &root,
+                            &error,
+                        );
                     }
                 }
             }
@@ -245,7 +252,7 @@ impl HotExitWriter {
 }
 
 fn record_hot_exit_save_warning_to(
-    log: &EventLog,
+    log: Option<&EventLog>,
     save_warned: &AtomicBool,
     root: &std::path::Path,
     error: &impl std::fmt::Display,
@@ -257,15 +264,17 @@ fn record_hot_exit_save_warning_to(
             skarn_fs::display_path(root)
         ),
     );
-    if !save_warned.swap(true, Ordering::SeqCst) {
-        log.push(
-            FrontendEvent::Toast(ToastDto {
-                severity: ToastSeverity::Warning,
-                message: format!("Unsaved-edit recovery backup could not be written: {error}"),
-            }),
-            None,
-            None,
-        );
+    if let Some(log) = log {
+        if !save_warned.swap(true, Ordering::SeqCst) {
+            log.push(
+                FrontendEvent::Toast(ToastDto {
+                    severity: ToastSeverity::Warning,
+                    message: format!("Unsaved-edit recovery backup could not be written: {error}"),
+                }),
+                None,
+                None,
+            );
+        }
     }
 }
 
@@ -701,7 +710,8 @@ impl SkarnRuntime {
 fn hot_exit_worker_releases_its_owner_and_observes_shutdown() {
     let core_id = skarn_protocol::CoreInstanceId::new(Uuid::new_v4().to_string()).unwrap();
     let log = Arc::new(EventLog::new(core_id));
-    let writer = HotExitWriter::new(log);
+    let weak_log = Arc::downgrade(&log);
+    let writer = HotExitWriter::new(Arc::downgrade(&log));
     let weak = Arc::downgrade(&writer);
     let state = Arc::clone(&writer.state);
     let dir = tempfile::tempdir().unwrap();
@@ -709,6 +719,10 @@ fn hot_exit_worker_releases_its_owner_and_observes_shutdown() {
         app_data_dir: dir.path().to_owned(),
     });
     writer.flush(Duration::from_secs(5));
+    // Worker must not keep EventLog alive (prevents foreign-thread broadcast
+    // channel closure from waking gpui TestScheduler during teardown).
+    drop(log);
+    assert!(weak_log.upgrade().is_none());
     drop(writer);
     assert!(weak.upgrade().is_none());
     let guard = state.lock().unwrap();
