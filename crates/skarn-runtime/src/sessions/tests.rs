@@ -7052,4 +7052,121 @@ mod cases {
             .clone();
         assert_eq!(pending_tool, None);
     }
+
+    #[test]
+    fn handoff_releases_session_locks_during_summary_io_and_rejects_stale_revision() {
+        let app_data_dir = temp_workspace("handoff-rev-race-appdata");
+        let settings_path = app_data_dir.join("settings.json");
+
+        let server = crate::async_rt::block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(503).set_delay(std::time::Duration::from_millis(300)),
+                )
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let settings = gateway_settings(format!("{}/v1", server.uri()));
+        write_settings_file(&settings_path, &settings);
+        let state = Arc::new(desktop_with_settings_path(settings_path));
+        let engine = state.sessions();
+        let mk_model = |id: &str| Model {
+            id: id.into(),
+            display_name: id.into(),
+            family: "test".into(),
+            context_window: Some(128_000),
+            price_per_1k_input: 0.0,
+            price_per_1k_output: 0.0,
+            supports_streaming: true,
+            tool_capability: ToolCapability::Supported,
+            tool_support_status: ToolSupportStatus::Verified,
+            model_category: ModelCategory::Chat,
+            reasoning_capability: skarn_ai::ReasoningCapability::default(),
+            supports_vision: false,
+            available: true,
+        };
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            inner.models = vec![mk_model("model-a"), mk_model("model-b")];
+            inner.active_model = Some("model-a".into());
+        }
+
+        let sid = SessionId::new("handoff-race-session").unwrap();
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            let mut session = ChatSession::new("Race test".into(), 1);
+            session.model = Some("model-a".into());
+            push_message(
+                &mut session,
+                fresh_message_id(),
+                MessageRole::User,
+                "Initial prompt".into(),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+            push_message(
+                &mut session,
+                fresh_message_id(),
+                MessageRole::Assistant,
+                "Initial reply".into(),
+                None,
+                Some("model-a".into()),
+                Vec::new(),
+                Vec::new(),
+            );
+            inner.sessions.insert(sid.clone(), session);
+            inner.active_session = Some(sid.clone());
+        }
+
+        let worker_engine = Arc::clone(&engine);
+        let worker_log = state.event_log();
+        let worker_sid = sid.clone();
+        let handle = std::thread::spawn(move || {
+            worker_engine.handoff_session_model(&worker_log, &worker_sid, "model-b", true, None)
+        });
+
+        // While the summary HTTP call sleeps for 300ms, the session lock must be
+        // free so another thread can mutate the session and advance `revision`.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mutated_while_unlocked = {
+            let mut inner = engine
+                .inner
+                .try_lock()
+                .expect("SessionEngine::inner must not be held during handoff summary I/O");
+            let session = inner.sessions.get_mut(&sid).unwrap();
+            push_message(
+                session,
+                fresh_message_id(),
+                MessageRole::User,
+                "Concurrent user message".into(),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+            session.model = Some("model-c".into());
+            true
+        };
+        assert!(mutated_while_unlocked);
+
+        let err = handle
+            .join()
+            .expect("handoff worker panicked")
+            .expect_err("stale handoff must return session_conflict");
+        assert_eq!(err.code, "session_conflict");
+        assert!(err.retryable);
+
+        // Newer session state must not have been clobbered.
+        let inner = engine.inner.lock().unwrap();
+        let session = inner.sessions.get(&sid).unwrap();
+        assert_eq!(session.model.as_deref(), Some("model-c"));
+        assert_eq!(session.messages.len(), 3);
+        assert!(session.handoff_events.is_empty());
+    }
 }

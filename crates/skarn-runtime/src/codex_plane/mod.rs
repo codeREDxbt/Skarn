@@ -44,11 +44,13 @@ mod tests;
 mod turn;
 mod usage;
 
-pub use self::protocol::{
+#[cfg(test)]
+pub(crate) use self::protocol::{
     codex_approval_decision_payload, codex_permission_params, parse_codex_approval_request,
     parse_codex_notification, CodexEvent,
 };
-pub use self::usage::parse_codex_rate_limits;
+#[cfg(test)]
+pub(crate) use self::usage::parse_codex_rate_limits;
 
 use self::protocol::{sanitize_codex_effort_arg, sanitize_codex_model_arg};
 use self::turn::run_codex_turn;

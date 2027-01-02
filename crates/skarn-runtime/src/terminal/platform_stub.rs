@@ -1,27 +1,43 @@
-use super::Emit;
+use super::{workspace_changed, Emit};
 use skarn_protocol::{ProtocolErrorDto, TerminalCreatedDto};
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 /// Placeholder on targets without ConPTY or Unix PTY support.
 #[derive(Clone, Default)]
-pub(crate) struct TerminalManager;
+pub(crate) struct TerminalManager {
+    workspace_generation: Arc<AtomicU64>,
+}
 
 impl TerminalManager {
     pub(crate) fn new() -> Self {
-        Self
+        Self::default()
     }
 
     pub(crate) fn with_limit(_max_sessions: usize) -> Self {
-        Self
+        Self::default()
     }
 
-    pub(crate) fn create(
+    pub(crate) fn workspace_generation(&self) -> u64 {
+        self.workspace_generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn create_for_generation(
         &self,
         _emit: &Emit,
         _root: &Path,
         _cols: u16,
         _rows: u16,
+        expected_generation: u64,
     ) -> Result<TerminalCreatedDto, ProtocolErrorDto> {
+        if self.workspace_generation() != expected_generation {
+            return Err(workspace_changed());
+        }
         Err(unsupported())
     }
 
@@ -43,6 +59,7 @@ impl TerminalManager {
     }
 
     pub(crate) fn close_all(&self) -> usize {
+        self.workspace_generation.fetch_add(1, Ordering::SeqCst);
         0
     }
 

@@ -1,7 +1,7 @@
 use super::{
     allowed_environment, env::resolve_shell, flush_pending, limit_reached, not_found, read_output,
-    validate_size, workspace_cwd, Emit, OutputBatcher, CLOSE_EXIT_TIMEOUT, MAX_INPUT_BYTES,
-    MAX_TERMINAL_SESSIONS, OUTPUT_FLUSH_INTERVAL,
+    validate_size, workspace_changed, workspace_cwd, Emit, OutputBatcher, CLOSE_EXIT_TIMEOUT,
+    MAX_INPUT_BYTES, MAX_TERMINAL_SESSIONS, OUTPUT_FLUSH_INTERVAL,
 };
 use crate::workflows_process::ProcessTree;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -11,7 +11,7 @@ use std::{collections::HashMap, io::Write, thread};
 use std::{
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -46,6 +46,7 @@ impl Drop for Session {
 #[derive(Clone)]
 pub(crate) struct TerminalManager {
     sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+    workspace_generation: Arc<AtomicU64>,
     max_sessions: usize,
 }
 
@@ -66,14 +67,21 @@ impl TerminalManager {
     pub(crate) fn with_limit(max_sessions: usize) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            workspace_generation: Arc::new(AtomicU64::new(0)),
             max_sessions: max_sessions.max(1),
         }
     }
 
-    /// Start one session at `root` (the open workspace root).
-    ///
-    /// The returned DTO is what `TerminalCreated` carried; emitting it is
-    /// the manager's job, so the event always precedes output.
+    /// Monotonic generation bumped whenever `close_all` runs (workspace switch
+    /// or close). Callers capture it before reading the workspace root and
+    /// spawning, so a stale create never registers into a new workspace.
+    pub(crate) fn workspace_generation(&self) -> u64 {
+        self.workspace_generation.load(Ordering::SeqCst)
+    }
+
+    /// Start one session at `root` (the open workspace root) bound to the
+    /// current workspace generation.
+    #[cfg(test)]
     pub(crate) fn create(
         &self,
         emit: &Emit,
@@ -81,10 +89,62 @@ impl TerminalManager {
         cols: u16,
         rows: u16,
     ) -> Result<TerminalCreatedDto, ProtocolErrorDto> {
+        self.create_for_generation(emit, root, cols, rows, self.workspace_generation())
+    }
+
+    /// Start one session at `root`, rejecting and tearing down the child if
+    /// `expected_generation` is superseded before registration.
+    pub(crate) fn create_for_generation(
+        &self,
+        emit: &Emit,
+        root: &Path,
+        cols: u16,
+        rows: u16,
+        expected_generation: u64,
+    ) -> Result<TerminalCreatedDto, ProtocolErrorDto> {
+        self.create_inner(emit, root, cols, rows, expected_generation, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_for_generation_with_hook(
+        &self,
+        emit: &Emit,
+        root: &Path,
+        cols: u16,
+        rows: u16,
+        expected_generation: u64,
+        before_register: impl FnOnce() + 'static,
+    ) -> Result<TerminalCreatedDto, ProtocolErrorDto> {
+        self.create_inner(
+            emit,
+            root,
+            cols,
+            rows,
+            expected_generation,
+            Some(Box::new(before_register)),
+        )
+    }
+
+    /// Start one session at `root` (the open workspace root).
+    ///
+    /// The returned DTO is what `TerminalCreated` carried; emitting it is
+    /// the manager's job, so the event always precedes output.
+    fn create_inner(
+        &self,
+        emit: &Emit,
+        root: &Path,
+        cols: u16,
+        rows: u16,
+        expected_generation: u64,
+        before_register: Option<Box<dyn FnOnce()>>,
+    ) -> Result<TerminalCreatedDto, ProtocolErrorDto> {
         validate_size(cols, rows)?;
         let cwd = workspace_cwd(root)?;
         {
             let sessions = self.lock_sessions();
+            if self.workspace_generation.load(Ordering::SeqCst) != expected_generation {
+                return Err(workspace_changed());
+            }
             if sessions.len() >= self.max_sessions {
                 return Err(limit_reached(self.max_sessions));
             }
@@ -180,12 +240,23 @@ impl TerminalManager {
             exited: Arc::clone(&exited),
         });
 
+        if let Some(hook) = before_register {
+            hook();
+        }
+
         // Register before the created event and before any thread can emit,
-        // so a frontend that reacts by closing finds the session. The cap is
-        // re-checked under the same lock as the insert: two concurrent
-        // creates cannot both pass the early check and exceed the limit.
+        // so a frontend that reacts by closing finds the session. Both the
+        // workspace generation and the cap are re-checked under the same lock
+        // as the insert: a switch/close or concurrent create racing this spawn
+        // cannot leak a stale child into the new workspace or exceed the cap.
         {
             let mut sessions = self.lock_sessions();
+            if self.workspace_generation.load(Ordering::SeqCst) != expected_generation {
+                drop(sessions);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(workspace_changed());
+            }
             if sessions.len() >= self.max_sessions {
                 drop(sessions);
                 // Nothing is registered yet, so tear the fresh child down
@@ -335,6 +406,7 @@ impl TerminalManager {
     pub(crate) fn close_all(&self) -> usize {
         let drained: Vec<Arc<Session>> = {
             let mut sessions = self.lock_sessions();
+            self.workspace_generation.fetch_add(1, Ordering::SeqCst);
             sessions.drain().map(|(_, session)| session).collect()
         };
         let count = drained.len();

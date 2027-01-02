@@ -7217,4 +7217,158 @@ mod cases {
         assert_eq!(mask_key("🔑🚀🔥✨abcde"), "🔑🚀🔥✨••••bcde");
         assert_eq!(mask_key("日本語テスト文字列1234567890"), "日本語テ••••7890");
     }
+
+    #[test]
+    fn hot_exit_save_failure_emits_single_deduplicated_warning_toast() {
+        let (workspace, _file) = hot_exit_workspace();
+        let hostile = tempfile::tempdir().expect("hostile parent");
+        let blocked = hostile.path().join("blocked");
+        std::fs::write(&blocked, "not a directory").expect("seed blocker");
+
+        let state = SkarnRuntime::with_settings(skarn_settings::Settings::default());
+        state.set_hot_exit_dir(blocked);
+        state
+            .attach_workspace(workspace.path().to_path_buf())
+            .expect("attach");
+        hot_exit_open_and_edit(&state);
+
+        // Trigger multiple failing saves.
+        state.hot_exit_save_sync();
+        state.hot_exit_save_sync();
+        state.hot_exit_capture();
+        state.hot_exit_flush();
+
+        let warnings: Vec<_> = state
+            .events_after(0)
+            .into_iter()
+            .filter_map(|env| match env.payload {
+                FrontendEvent::Toast(toast)
+                    if toast.severity == ToastSeverity::Warning
+                        && toast.message.contains("recovery backup") =>
+                {
+                    Some(toast.message)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "repeated hot-exit save failures must emit a single warning toast, got {warnings:?}"
+        );
+
+        // A subsequent successful save re-arms the warning latch.
+        let healthy = tempfile::tempdir().expect("healthy hot-exit dir");
+        state.set_hot_exit_dir(healthy.path().to_path_buf());
+        state.hot_exit_save_sync();
+        let blocked2 = hostile.path().join("blocked2");
+        std::fs::write(&blocked2, "not a directory").expect("seed second blocker");
+        state.set_hot_exit_dir(blocked2);
+        state.hot_exit_save_sync();
+
+        let warnings_after_recovery: Vec<_> = state
+            .events_after(0)
+            .into_iter()
+            .filter_map(|env| match env.payload {
+                FrontendEvent::Toast(toast)
+                    if toast.severity == ToastSeverity::Warning
+                        && toast.message.contains("recovery backup") =>
+                {
+                    Some(toast.message)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings_after_recovery.len(), 2);
+    }
+
+    #[test]
+    fn settings_save_failure_emits_single_deduplicated_warning_toast() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "blocked").expect("seed blocker");
+        let settings_path = blocker.join("settings.json");
+        let state = SkarnRuntime::from_settings_path(settings_path);
+        let ws = tempfile::tempdir().expect("workspace");
+
+        // Trigger two consecutive background save failures in `record_recent_project`.
+        state.record_recent_project(ws.path());
+        state.record_recent_project(ws.path());
+
+        let warnings: Vec<_> = state
+            .events_after(0)
+            .into_iter()
+            .filter_map(|env| match env.payload {
+                FrontendEvent::Toast(toast)
+                    if toast.severity == ToastSeverity::Warning
+                        && toast.message.contains("Failed to save settings") =>
+                {
+                    Some(toast.message)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "repeated settings save failures must emit a single warning toast, got {warnings:?}"
+        );
+
+        // Clearing the latch after a successful save re-arms the warning toast.
+        state.clear_settings_save_warning();
+        state.record_settings_save_warning(&"disk full");
+        let warnings_after_reset: Vec<_> = state
+            .events_after(0)
+            .into_iter()
+            .filter_map(|env| match env.payload {
+                FrontendEvent::Toast(toast)
+                    if toast.severity == ToastSeverity::Warning
+                        && toast.message.contains("Failed to save settings") =>
+                {
+                    Some(toast.message)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings_after_reset.len(), 2);
+    }
+
+    #[test]
+    fn workspace_bootstrap_uses_local_git_only_with_unreachable_remote() {
+        let dir = tempfile::tempdir().expect("repo dir");
+        let repo = git2::Repository::init(dir.path()).expect("init git repo");
+        repo.remote("origin", "http://127.0.0.1:1/unreachable.git")
+            .expect("add unreachable remote");
+        std::fs::write(dir.path().join("tracked.txt"), "hello\n").expect("write file");
+        let mut index = repo.index().expect("index");
+        index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test User", "test@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .expect("initial commit");
+        std::fs::write(dir.path().join("dirty.txt"), "untracked\n").expect("write dirty file");
+
+        let state = SkarnRuntime::with_settings(skarn_settings::Settings::default());
+        let start = std::time::Instant::now();
+        state
+            .attach_workspace(dir.path().to_path_buf())
+            .expect("attach workspace");
+        let snapshot = state.bootstrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "workspace bootstrap must stay local-only and never block on remote network"
+        );
+        assert!(snapshot.git.branch.is_some(), "expected local branch name");
+        assert!(
+            snapshot
+                .git
+                .changed_paths
+                .iter()
+                .any(|p| p.as_str() == "dirty.txt"),
+            "expected local dirty status in bootstrap: {:?}",
+            snapshot.git.changed_paths
+        );
+    }
 }

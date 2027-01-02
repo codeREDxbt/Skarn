@@ -15,8 +15,8 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
-pub use stream_parse::{parse_claude_stream_line, ClaudeStreamEvent};
-pub use usage::parse_claude_rate_limit_event;
+#[cfg(test)]
+pub(crate) use stream_parse::{parse_claude_stream_line, ClaudeStreamEvent};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

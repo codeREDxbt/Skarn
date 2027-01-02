@@ -32,7 +32,11 @@ impl SkarnRuntime {
                         last_opened_at: p.last_opened_at,
                     })
                     .collect();
-                let _ = self.layout_store.save_settings(&settings);
+                if let Err(err) = self.layout_store.save_settings(&settings) {
+                    self.record_settings_save_warning(&err);
+                } else {
+                    self.clear_settings_save_warning();
+                }
                 *self
                     .recent_projects
                     .lock()

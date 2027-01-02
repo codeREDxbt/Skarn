@@ -426,6 +426,7 @@ pub(super) fn clear_session_turn_state(session: &mut ChatSession) {
     session.pending_tool_name = None;
     session.restored_park = false;
     session.pending_handoff = None;
+    session.revision = session.revision.wrapping_add(1);
 }
 
 /// Validate and apply a `RetryMessage` truncation under the engine lock:
@@ -484,6 +485,7 @@ pub(super) fn push_message(
         ok: true,
         timestamp: skarn_ai::now_millis(),
     });
+    session.revision = session.revision.wrapping_add(1);
 }
 
 #[derive(Default)]

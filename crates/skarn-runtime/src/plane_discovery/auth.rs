@@ -368,11 +368,6 @@ pub fn probe_gemini_local_auth_presence_with_label() -> AuthProbeResult {
     }
 }
 
-/// Probe Gemini CLI local credential *presence* ONLY (never reads or parses file contents).
-pub fn probe_gemini_local_auth_presence() -> PlaneAuthState {
-    probe_gemini_local_auth_presence_with_label().state
-}
-
 fn dirs_home_dir() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {

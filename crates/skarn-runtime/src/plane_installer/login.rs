@@ -128,7 +128,8 @@ impl PlaneLoginController {
         }
     }
 
-    pub fn set_timeouts(&self, timeouts: PlaneLoginTimeouts) {
+    #[cfg(test)]
+    pub(crate) fn set_timeouts(&self, timeouts: PlaneLoginTimeouts) {
         *self.timeouts.lock().unwrap_or_else(|p| p.into_inner()) = timeouts;
     }
 
@@ -411,10 +412,6 @@ impl PlaneLoginGuard {
         Self {
             controller: Arc::new(PlaneLoginController::new()),
         }
-    }
-
-    pub fn controller(&self) -> Arc<PlaneLoginController> {
-        Arc::clone(&self.controller)
     }
 
     pub fn start_antigravity_login(

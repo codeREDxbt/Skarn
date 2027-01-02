@@ -97,9 +97,11 @@
 //! dedicated worker thread, so it is safe whether or not the caller already
 //! sits inside a Tokio runtime context.
 
+#[cfg(test)]
+use std::path::Path;
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -127,11 +129,7 @@ mod workflows_agent;
 #[cfg(test)]
 mod tests;
 
-pub use config::{
-    ChatFn, WorkflowApprovalHandler, WorkflowHostConfig, ALLOWED_ENV_VARS, DEFAULT_GIT_LOG_COUNT,
-    DEFAULT_MAX_CONCURRENCY, DEFAULT_WORLD_TIMEOUT_MS, MAX_GIT_LOG_COUNT, MAX_ITEMS,
-    MAX_OUTPUT_BYTES, MAX_READ_BYTES,
-};
+pub use config::{WorkflowApprovalHandler, WorkflowHostConfig};
 use effects::EffectRecorder;
 #[cfg(all(test, windows))]
 use process::powershell_program;
@@ -212,8 +210,9 @@ impl WorkflowHost {
     }
 
     /// The canonical workspace root every read is confined to.
+    #[cfg(test)]
     #[must_use]
-    pub fn workspace_root(&self) -> &Path {
+    pub(crate) fn workspace_root(&self) -> &Path {
         &self.root
     }
 
@@ -268,20 +267,23 @@ impl WorkflowHost {
     }
 
     /// The report items collected so far (`report()` calls, in order).
+    #[cfg(test)]
     #[must_use]
-    pub fn reports(&self) -> Vec<ReportItem> {
+    pub(crate) fn reports(&self) -> Vec<ReportItem> {
         self.lock(&self.reports).clone()
     }
 
     /// The artifacts collected so far, in creation order.
+    #[cfg(test)]
     #[must_use]
-    pub fn artifacts(&self) -> Vec<Artifact> {
+    pub(crate) fn artifacts(&self) -> Vec<Artifact> {
         self.lock(&self.artifacts).clone()
     }
 
     /// The run-log lines, in order.
+    #[cfg(test)]
     #[must_use]
-    pub fn logs(&self) -> Vec<String> {
+    pub(crate) fn logs(&self) -> Vec<String> {
         self.lock(&self.logs).clone()
     }
 

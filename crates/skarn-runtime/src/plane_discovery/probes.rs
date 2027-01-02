@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
-use skarn_protocol::{PlaneAuthState, PlaneId, PlaneModelOptionDto};
+use skarn_protocol::{PlaneAuthState, PlaneId};
 
 use crate::cli_process::{run_bounded_cli_probe, sanitize_diagnostic_text, ManagedChild};
 
@@ -130,18 +130,6 @@ pub async fn probe_plane_auth_state_with_label(
             account_label: None,
         },
     }
-}
-
-/// Run a bounded, token-free local auth probe for `plane_id`.
-pub async fn probe_plane_auth_state(
-    plane_id: &PlaneId,
-    exe: &Path,
-    extra_env: &[(&str, &str)],
-    timeout: Duration,
-) -> PlaneAuthState {
-    probe_plane_auth_state_with_label(plane_id, exe, extra_env, timeout)
-        .await
-        .state
 }
 
 /// Run a bounded, token-free live model list query returning an honest outcome
@@ -376,17 +364,4 @@ async fn probe_codex_app_server_models(
     }
     child.terminate_tree().await;
     ModelProbeOutcome::TimedOut(timeout)
-}
-
-/// Run a bounded, token-free live model list query for `plane_id` when supported.
-pub async fn probe_plane_models(
-    plane_id: &PlaneId,
-    exe: &Path,
-    extra_env: &[(&str, &str)],
-    timeout: Duration,
-) -> Option<Vec<PlaneModelOptionDto>> {
-    match probe_plane_models_detailed(plane_id, exe, extra_env, timeout).await {
-        ModelProbeOutcome::Loaded(models) => Some(models),
-        _ => None,
-    }
 }

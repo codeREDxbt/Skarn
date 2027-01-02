@@ -85,7 +85,7 @@ impl SessionEngine {
             )
         };
         for img in &pending_images {
-            let _ = store.save_image_attachment(
+            if let Err(err) = store.save_image_attachment(
                 session_id.as_str(),
                 &img.id,
                 &img.mime_type,
@@ -93,17 +93,49 @@ impl SessionEngine {
                 img.name.clone(),
                 img.width,
                 img.height,
-            );
+            ) {
+                crate::crash_log::record_warning(
+                    "session_image_save",
+                    &format!(
+                        "Failed to persist image attachment {} for session {}: {err}",
+                        img.id,
+                        session_id.as_str()
+                    ),
+                );
+            }
         }
         let mut appended = 0usize;
         for entry in &entries {
-            if store.append(session_id.as_str(), entry).is_err() {
+            if let Err(err) = store.append(session_id.as_str(), entry) {
+                crate::crash_log::record_warning(
+                    "session_transcript_append",
+                    &format!(
+                        "Failed to append transcript entry for session {}: {err}",
+                        session_id.as_str()
+                    ),
+                );
                 break;
             }
             appended += 1;
         }
-        let _ = store.save_state(&state);
-        let _ = store.save_todos(session_id.as_str(), &todos);
+        if let Err(err) = store.save_state(&state) {
+            crate::crash_log::record_warning(
+                "session_state_save",
+                &format!(
+                    "Failed to persist state for session {}: {err}",
+                    session_id.as_str()
+                ),
+            );
+        }
+        if let Err(err) = store.save_todos(session_id.as_str(), &todos) {
+            crate::crash_log::record_warning(
+                "session_todos_save",
+                &format!(
+                    "Failed to persist todos for session {}: {err}",
+                    session_id.as_str()
+                ),
+            );
+        }
         if appended > 0 {
             let mut inner = self
                 .inner
@@ -166,6 +198,7 @@ impl SessionEngine {
                 session.compaction = cursor;
                 session.latest_usage = None;
                 session.updated_at = skarn_ai::now_millis();
+                session.revision = session.revision.wrapping_add(1);
             }
         }
         self.flush_session(session_id);

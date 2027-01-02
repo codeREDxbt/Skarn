@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -313,6 +313,9 @@ impl SkarnRuntime {
         });
 
         let grant_store = Arc::clone(&layout_store);
+        let grant_log = Arc::clone(&log);
+        let settings_save_warned = Arc::new(AtomicBool::new(false));
+        let grant_warned = Arc::clone(&settings_save_warned);
         let sync_grants_hook: crate::sessions::SyncGrantsHook = Arc::new(move |entries| {
             let persisted: Vec<skarn_decision::ScopedGrantEntry> = entries
                 .iter()
@@ -326,9 +329,21 @@ impl SkarnRuntime {
                 })
                 .cloned()
                 .collect();
-            if let Ok(mut current) = grant_store.load_settings() {
-                current.agent.scoped_grants = persisted;
-                let _ = grant_store.save_settings(&current);
+            match grant_store.load_settings() {
+                Ok(mut current) => {
+                    current.agent.scoped_grants = persisted;
+                    if let Err(err) = grant_store.save_settings(&current) {
+                        record_settings_save_warning_to(&grant_log, &grant_warned, &err);
+                    } else {
+                        grant_warned.store(false, Ordering::SeqCst);
+                    }
+                }
+                Err(err) => {
+                    crate::crash_log::record_warning(
+                        "settings_load_for_grants",
+                        &format!("Failed to load settings before saving grants: {err}"),
+                    );
+                }
             }
         });
 
@@ -352,6 +367,7 @@ impl SkarnRuntime {
         let plane_installer = Arc::new(crate::plane_installer::PlaneInstaller::new());
         let plane_login = Arc::new(crate::plane_installer::PlaneLoginGuard::new());
 
+        let hot_exit_writer = HotExitWriter::new(Arc::clone(&log));
         Self {
             log,
             settings: Arc::new(Mutex::new(settings_view_with_decisions(
@@ -381,7 +397,7 @@ impl SkarnRuntime {
             )),
             terminals: crate::terminal::TerminalManager::new(),
             hot_exit_dir: Arc::new(Mutex::new(hot_exit_dir)),
-            hot_exit_writer: HotExitWriter::new(),
+            hot_exit_writer,
             hot_exit_digests: Arc::new(Mutex::new(HashMap::new())),
             preferences_path,
             laya_manager,
@@ -403,6 +419,7 @@ impl SkarnRuntime {
             ))),
             keep_running_in_tray: Arc::new(Mutex::new(settings.keep_running_in_tray)),
             settings_io_lock: Arc::new(Mutex::new(())),
+            settings_save_warned,
             persist_settings,
             host_services: Arc::new(std::sync::RwLock::new(Arc::new(NoopHostPlatformServices))),
             agent_preferences: Arc::new(AgentPreferencesState::default()),
@@ -462,6 +479,14 @@ impl SkarnRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(super) fn record_settings_save_warning(&self, error: &impl std::fmt::Display) {
+        record_settings_save_warning_to(&self.log, &self.settings_save_warned, error);
+    }
+
+    pub(super) fn clear_settings_save_warning(&self) {
+        self.settings_save_warned.store(false, Ordering::SeqCst);
+    }
+
     pub(super) fn update_persisted_settings<F>(&self, mutate: F) -> Result<(), ProtocolErrorDto>
     where
         F: FnOnce(&mut skarn_settings::Settings) -> Result<(), ProtocolErrorDto>,
@@ -483,14 +508,21 @@ impl SkarnRuntime {
                 ..Default::default()
             })?;
         mutate(&mut settings)?;
-        self.layout_store
-            .save_settings(&settings)
-            .map_err(|error| ProtocolErrorDto {
-                code: "settings_save_failed".into(),
-                message: format!("Failed to save settings: {error}"),
-                retryable: true,
-                ..Default::default()
-            })
+        match self.layout_store.save_settings(&settings) {
+            Ok(()) => {
+                self.clear_settings_save_warning();
+                Ok(())
+            }
+            Err(error) => {
+                self.record_settings_save_warning(&error);
+                Err(ProtocolErrorDto {
+                    code: "settings_save_failed".into(),
+                    message: format!("Failed to save settings: {error}"),
+                    retryable: true,
+                    ..Default::default()
+                })
+            }
+        }
     }
 
     /// Update `last_active_surface` in memory immediately and persist to `settings.json`
@@ -540,6 +572,8 @@ impl SkarnRuntime {
         let store = Arc::clone(&self.layout_store);
         let io_lock = Arc::clone(&self.settings_io_lock);
         let latest = Arc::clone(&self.last_active_surface);
+        let focus_log = Arc::clone(&self.log);
+        let focus_warned = Arc::clone(&self.settings_save_warned);
         crate::async_rt::spawn_blocking(move || {
             let _io = io_lock
                 .lock()
@@ -548,10 +582,22 @@ impl SkarnRuntime {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            if let Ok(mut settings) = store.load_settings() {
-                if settings.last_active_surface != desired {
-                    settings.last_active_surface = desired;
-                    let _ = store.save_settings(&settings);
+            match store.load_settings() {
+                Ok(mut settings) => {
+                    if settings.last_active_surface != desired {
+                        settings.last_active_surface = desired;
+                        if let Err(err) = store.save_settings(&settings) {
+                            record_settings_save_warning_to(&focus_log, &focus_warned, &err);
+                        } else {
+                            focus_warned.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+                Err(err) => {
+                    crate::crash_log::record_warning(
+                        "settings_load_for_focus",
+                        &format!("Failed to load settings before saving surface focus: {err}"),
+                    );
                 }
             }
         });
@@ -587,5 +633,25 @@ impl SkarnRuntime {
         self.sessions.switch_session(session_id)?;
         self.publish_chat_bootstrap(None);
         Ok(())
+    }
+}
+
+/// Emit a single deduplicated warning toast and rotating log record when
+/// persisting `settings.json` fails. Cleared on the next successful save.
+fn record_settings_save_warning_to(
+    log: &EventLog,
+    warned: &AtomicBool,
+    error: &impl std::fmt::Display,
+) {
+    crate::crash_log::record_warning("settings_save", &error.to_string());
+    if !warned.swap(true, Ordering::SeqCst) {
+        log.push(
+            FrontendEvent::Toast(ToastDto {
+                severity: ToastSeverity::Warning,
+                message: format!("Failed to save settings: {error}"),
+            }),
+            None,
+            None,
+        );
     }
 }

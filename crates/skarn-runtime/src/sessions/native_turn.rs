@@ -99,11 +99,19 @@ impl SessionEngine {
             &redaction_keys,
         )?;
         let turn_id = fresh_turn_id();
+        let prepared_handoff =
+            self.prepare_handoff_for_send(&payload.session_id, &base_url, &model, retry.as_ref())?;
 
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(ref prepared) = prepared_handoff {
+            let current_rev = inner.sessions.get(&payload.session_id).map(|s| s.revision);
+            if current_rev != Some(prepared.expected_revision) {
+                return Err(model_handoff::handoff_conflict());
+            }
+        }
         if let Some(target) = &retry {
             truncate_for_retry(&mut inner, target)?;
         }
@@ -156,15 +164,10 @@ impl SessionEngine {
         } else {
             None
         };
-        let prior_len = session.messages.len().saturating_sub(1);
         let open_todos = skarn_ai::plan::snapshot(&session.plan_store).todos;
-        let transition = self.prepare_session_handoff_in_memory(
+        let transition = model_handoff::apply_handoff_plan(
             session,
-            &base_url,
-            &model,
-            false,
-            prior_len,
-            &open_todos,
+            prepared_handoff.unwrap_or_else(model_handoff::PreparedHandoff::noop),
         );
         // Mode and model are durable session facts. Autopilot is not: the
         // flag lives only in this `ChatSession` and is reset on switch/new.
@@ -239,7 +242,15 @@ impl SessionEngine {
                 if let Ok(Some(store)) = self.store_with_keys() {
                     state_snapshot.title = new_title.clone();
                     state_snapshot.updated_at = updated_at;
-                    let _ = store.save_state(&state_snapshot);
+                    if let Err(err) = store.save_state(&state_snapshot) {
+                        crate::crash_log::record_warning(
+                            "session_title_save",
+                            &format!(
+                                "Failed to save renamed session {}: {err}",
+                                payload.session_id.as_str()
+                            ),
+                        );
+                    }
                 }
             }
             let redacted_title = redact_with_keys(&new_title, &redaction_keys);

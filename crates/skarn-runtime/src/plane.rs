@@ -681,7 +681,7 @@ mod tests {
     }
 
     impl ExecutionPlane for MockExecutionPlane {
-        fn set_discovery_cache(&self, _: Arc<crate::PlaneDiscoveryCache>) {
+        fn set_discovery_cache(&self, _: Arc<crate::plane_discovery::PlaneDiscoveryCache>) {
             if let Some(registry) = self.registry.upgrade() {
                 assert!(registry.planes.try_lock().is_ok());
             }
@@ -827,7 +827,7 @@ mod tests {
         mock.registry = Arc::downgrade(&registry);
         let id = mock.id.clone();
         registry.register(Arc::new(mock));
-        registry.set_discovery_cache(Arc::new(crate::PlaneDiscoveryCache::new()));
+        registry.set_discovery_cache(Arc::new(crate::plane_discovery::PlaneDiscoveryCache::new()));
         assert_eq!(registry.list_planes().len(), 1);
         assert!(registry.resolve_for_session(&id).is_ok());
     }

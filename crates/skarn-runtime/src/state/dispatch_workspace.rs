@@ -64,12 +64,21 @@ impl SkarnRuntime {
                 cols,
                 rows,
             } => {
+                // Capture the generation before reading the workspace root so a
+                // concurrent switch/close invalidates this in-flight create.
+                let expected_generation = self.terminals.workspace_generation();
                 let root = self
                     .active_effective_workspace_root()
                     .unwrap_or_else(crate::terminal::default_terminal_cwd);
                 let log = Arc::clone(&self.log);
                 let emit: crate::terminal::Emit = Arc::new(move |event| log.record(event, None));
-                self.terminals.create(&emit, &root, cols, rows)?;
+                self.terminals.create_for_generation(
+                    &emit,
+                    &root,
+                    cols,
+                    rows,
+                    expected_generation,
+                )?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::TerminalInput { terminal_id, data } => {
