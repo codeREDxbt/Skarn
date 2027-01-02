@@ -27,6 +27,8 @@ Start with [development setup and checks](../CONTRIBUTING.md). The [architecture
 
 ## Releases and planning
 
+[Design principles](design-principles.md) · [Project goals](project-goals.md)
+
 [Windows packaging](../installer) · [Linux packaging](../packaging/linux) · [Signing procedure](../SIGNING.md) · [Signing policy](../CODE_SIGNING.md) · [Attribution](../THIRD_PARTY_NOTICES.md)
 
 Follow [milestones](https://github.com/codeREDxbt/Skarn/milestones) for scheduled work and [pull requests](https://github.com/codeREDxbt/Skarn/pulls) for changes under review. The [archived design plans](archive/) preserve earlier decisions and proposals. They do not describe the current release.
