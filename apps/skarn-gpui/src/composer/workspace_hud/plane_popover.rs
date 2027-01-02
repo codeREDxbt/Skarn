@@ -45,7 +45,7 @@ impl ComposerView {
                     )
                     .child(
                         div()
-                            .id("composer-plane-check-updates")
+                            .id("execution-plane-check-updates")
                             .px(px(SPACE_1))
                             .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_2))
@@ -132,9 +132,9 @@ impl ComposerView {
                         let setup_sel_id = plane.id.clone();
                         let auth_badge_sel_id = plane.id.clone();
                         let row = div()
-                            .id(("composer-plane-row", idx))
+                            .id(("execution-plane-row", idx))
                             .debug_selector(move || {
-                                format!("composer-plane-row-{}", row_sel_id.as_str())
+                                format!("execution-plane-row-{}", row_sel_id.as_str())
                             })
                             .relative()
                             .w_full()
@@ -286,12 +286,12 @@ impl ComposerView {
                                                 r.child(
                                         div()
                                             .id((
-                                                "composer-plane-install-btn",
+                                                "execution-plane-install-btn",
                                                 idx,
                                             ))
                                             .debug_selector(move || {
                                                 format!(
-                                                    "composer-plane-install-btn-{}",
+                                                    "execution-plane-install-btn-{}",
                                                     install_sel_id.as_str()
                                                 )
                                             })
@@ -362,7 +362,7 @@ impl ComposerView {
                                                         .text_color(t.pyrite)
                                                         .child(spinner_icon(
                                                             SharedString::from(format!(
-                                                                "composer-plane-install-spin-{idx}"
+                                                                "execution-plane-install-spin-{idx}"
                                                             )),
                                                             ICON_XS,
                                                             t.pyrite,
@@ -376,10 +376,10 @@ impl ComposerView {
                                                 let target = login_id.clone();
                                                 r.child(
                                                 div()
-                                                    .id(("composer-plane-login-btn", idx))
+                                                    .id(("execution-plane-login-btn", idx))
                                                     .debug_selector(move || {
                                                         format!(
-                                                            "composer-plane-login-btn-{}",
+                                                            "execution-plane-login-btn-{}",
                                                             login_sel_id.as_str()
                                                         )
                                                     })
@@ -437,10 +437,10 @@ impl ComposerView {
                                                 let setup_target = setup_id.clone();
                                                 r.child(
                                                     div()
-                                                        .id(("composer-plane-setup-btn", idx))
+                                                        .id(("execution-plane-setup-btn", idx))
                                                         .debug_selector(move || {
                                                             format!(
-                                                                "composer-plane-setup-btn-{}",
+                                                                "execution-plane-setup-btn-{}",
                                                                 setup_sel_id.as_str()
                                                             )
                                                         })
@@ -478,7 +478,7 @@ impl ComposerView {
                                     div()
                                         .debug_selector(move || {
                                             format!(
-                                                "composer-plane-auth-required-{}",
+                                                "execution-plane-auth-required-{}",
                                                 auth_badge_sel_id.as_str()
                                             )
                                         })
@@ -534,7 +534,7 @@ impl ComposerView {
                                             .when(show_btn, |line| {
                                                 line.child(
                                                     div()
-                                                        .id(("composer-plane-update-btn", idx))
+                                                        .id(("execution-plane-update-btn", idx))
                                                         .px(px(SPACE_2))
                                                         .py(px(SPACE_HALF))
                                                         .rounded(px(RADIUS_2))
@@ -627,7 +627,7 @@ impl ComposerView {
                                                 .items_center()
                                                 .gap(px(SPACE_1))
                                                 .child(spinner_icon(
-                                                    "composer-plane-updating-spin",
+                                                    "execution-plane-updating-spin",
                                                     ICON_XS,
                                                     t.pyrite,
                                                     true,
@@ -703,7 +703,7 @@ impl ComposerView {
                                                 line.child(
                                                     div()
                                                         .id((
-                                                            "composer-plane-retry-update-btn",
+                                                            "execution-plane-retry-update-btn",
                                                             idx,
                                                         ))
                                                         .px(px(SPACE_2))

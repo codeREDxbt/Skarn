@@ -1733,8 +1733,8 @@ mod cases {
         settle_animations(&mut vcx);
 
         let initial_inspector = vcx
-            .debug_bounds("agents-right-inspector")
-            .expect("agents-right-inspector bounds");
+            .debug_bounds("overview-pane")
+            .expect("overview-pane bounds");
         let initial_chat = vcx
             .debug_bounds("agents-chat-drop-surface")
             .expect("agents-chat-drop-surface bounds");
@@ -1747,13 +1747,13 @@ mod cases {
 
         // Click Expand in inspector tab bar.
         let expand_btn = vcx
-            .debug_bounds("inspector-expand-btn")
-            .expect("inspector-expand-btn bounds");
+            .debug_bounds("overview-expand-btn")
+            .expect("overview-expand-btn bounds");
         vcx.simulate_click(expand_btn.center(), gpui::Modifiers::none());
         settle_animations(&mut vcx);
 
         let expanded_inspector = vcx
-            .debug_bounds("agents-right-inspector")
+            .debug_bounds("overview-pane")
             .expect("expanded inspector bounds");
         let expanded_chat = vcx
             .debug_bounds("agents-chat-drop-surface")
@@ -1784,13 +1784,13 @@ mod cases {
 
         // Click Restore to return to exact previous normal width.
         let restore_btn = vcx
-            .debug_bounds("inspector-expand-btn")
+            .debug_bounds("overview-expand-btn")
             .expect("restore btn bounds");
         vcx.simulate_click(restore_btn.center(), gpui::Modifiers::none());
         settle_animations(&mut vcx);
 
         let restored_inspector = vcx
-            .debug_bounds("agents-right-inspector")
+            .debug_bounds("overview-pane")
             .expect("restored inspector bounds");
         assert!(
             !bridge.read_with(&vcx, |b, _| b.inspector_expanded),
@@ -1812,7 +1812,7 @@ mod cases {
         });
         draw_frame(&mut vcx);
         let expand_btn_sb = vcx
-            .debug_bounds("inspector-expand-btn")
+            .debug_bounds("overview-expand-btn")
             .expect("expand btn with sidebar");
         vcx.simulate_click(expand_btn_sb.center(), gpui::Modifiers::none());
         settle_animations(&mut vcx);
@@ -1821,7 +1821,7 @@ mod cases {
             .debug_bounds("agents-chat-drop-surface")
             .expect("chat bounds with sidebar auto-collapsed + expanded inspector");
         let sb_expanded_insp = vcx
-            .debug_bounds("agents-right-inspector")
+            .debug_bounds("overview-pane")
             .expect("inspector bounds with sidebar auto-collapsed + expanded inspector");
         assert!(
             !bridge.read_with(&vcx, |b, _| b.sidebar_open),
@@ -1839,7 +1839,7 @@ mod cases {
         );
 
         let restore_btn_sb = vcx
-            .debug_bounds("inspector-expand-btn")
+            .debug_bounds("overview-expand-btn")
             .expect("restore btn with auto-collapsed sidebar");
         vcx.simulate_click(restore_btn_sb.center(), gpui::Modifiers::none());
         draw_frame(&mut vcx);
@@ -1871,8 +1871,8 @@ mod cases {
         let (before_splices, before_notifies) =
             transcript.read_with(&vcx, |t, _| (t.splice_count, t.notify_count));
         let handle = vcx
-            .debug_bounds("inspector-resize-handle")
-            .expect("inspector-resize-handle bounds");
+            .debug_bounds("overview-resize-handle")
+            .expect("overview-resize-handle bounds");
         assert!(
             (f32::from(handle.size.width) - 6.0).abs() <= 0.5,
             "expected 6px resize rail hit target, got {:?}",
@@ -1900,7 +1900,7 @@ mod cases {
             "inspector width must persist on mouse-up, not during mouse-move"
         );
         let max_insp = vcx
-            .debug_bounds("agents-right-inspector")
+            .debug_bounds("overview-pane")
             .expect("clamped max inspector");
         assert!(
             (f32::from(max_insp.size.width) - 920.0).abs() <= 1.5,
@@ -1927,7 +1927,7 @@ mod cases {
 
         // 2. Drag far RIGHT -> clamps to min 300.0.
         let handle2 = vcx
-            .debug_bounds("inspector-resize-handle")
+            .debug_bounds("overview-resize-handle")
             .expect("handle bounds after widen");
         let start2 = handle2.center();
         vcx.simulate_event(gpui::MouseDownEvent {
@@ -1950,7 +1950,7 @@ mod cases {
         });
         draw_frame(&mut vcx);
         let min_insp = vcx
-            .debug_bounds("agents-right-inspector")
+            .debug_bounds("overview-pane")
             .expect("clamped min inspector");
         assert!(
             (f32::from(min_insp.size.width) - 300.0).abs() <= 1.0,
@@ -1965,7 +1965,7 @@ mod cases {
         settle_animations(&mut vcx);
         assert!(bridge.read_with(&vcx, |b, _| b.inspector_expanded));
         let handle3 = vcx
-            .debug_bounds("inspector-resize-handle")
+            .debug_bounds("overview-resize-handle")
             .expect("handle bounds while expanded");
         let start3 = handle3.center();
         let target_x = start3.x + px(150.0);
@@ -2026,7 +2026,7 @@ mod cases {
 
         // 4. Double-clicking resize rail resets to default width (380.0) and persists.
         let handle4 = vcx
-            .debug_bounds("inspector-resize-handle")
+            .debug_bounds("overview-resize-handle")
             .expect("handle bounds before double-click");
         let dpt = handle4.center();
         vcx.simulate_event(gpui::MouseDownEvent {
@@ -2044,7 +2044,7 @@ mod cases {
         });
         settle_animations(&mut vcx);
         let reset_insp = vcx
-            .debug_bounds("agents-right-inspector")
+            .debug_bounds("overview-pane")
             .expect("reset inspector bounds");
         assert!(
             (f32::from(reset_insp.size.width) - runtime_bridge::INSPECTOR_DEFAULT_WIDTH_PX).abs()
@@ -2118,8 +2118,8 @@ mod cases {
         settle(&mut vcx);
 
         let expand_btn = vcx
-            .debug_bounds("inspector-expand-btn")
-            .expect("inspector-expand-btn bounds");
+            .debug_bounds("overview-expand-btn")
+            .expect("overview-expand-btn bounds");
         vcx.simulate_click(expand_btn.center(), gpui::Modifiers::none());
         settle(&mut vcx);
 
@@ -2137,7 +2137,7 @@ mod cases {
         );
 
         let restore_btn = vcx
-            .debug_bounds("inspector-expand-btn")
+            .debug_bounds("overview-expand-btn")
             .expect("restore button bounds");
         vcx.simulate_click(restore_btn.center(), gpui::Modifiers::none());
         settle(&mut vcx);
@@ -2203,7 +2203,7 @@ mod cases {
             "fresh AgentsWindow must default inspector_open = false"
         );
         assert!(
-            vcx.debug_bounds("agents-right-inspector").is_none(),
+            vcx.debug_bounds("overview-pane").is_none(),
             "Right Inspector must be unmounted at rest on fresh launch"
         );
         assert_eq!(
@@ -2226,7 +2226,7 @@ mod cases {
             draw(&mut vcx);
         }
         let mid_w = f32::from(
-            vcx.debug_bounds("agents-right-inspector")
+            vcx.debug_bounds("overview-pane")
                 .expect("inspector mounted while sliding open")
                 .size
                 .width,
@@ -2262,7 +2262,7 @@ mod cases {
             bridge.update(cx, |b, cx| b.toggle_inspector(cx));
         });
         settle(&mut vcx);
-        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert!(vcx.debug_bounds("overview-pane").is_none());
         vcx.update(|window, cx| {
             focus.dispatch_action(&ToggleInspector, window, cx);
         });
@@ -2366,7 +2366,7 @@ mod cases {
 
         draw(&mut vcx);
         assert!(vcx.debug_bounds("agents-bottom-drawer").is_none());
-        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert!(vcx.debug_bounds("overview-pane").is_none());
         assert!(vcx.debug_bounds("overview-popover-body").is_none());
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
@@ -2424,24 +2424,24 @@ mod cases {
                 && !b.inspector_overview_mode
                 && b.inspector_tab == runtime_bridge::InspectorTab::Decisions
         }));
-        assert!(vcx.debug_bounds("inspector-decisions-pane-host").is_some());
-        assert!(vcx.debug_bounds("inspector-back-overview-btn").is_some());
+        assert!(vcx.debug_bounds("overview-decisions-pane-host").is_some());
+        assert!(vcx.debug_bounds("overview-back-btn").is_some());
         assert!(vcx.debug_bounds("agents-bottom-drawer").is_none());
 
         // 4. Click `← Overview` -> switches docked sidebar to Overview Hub, then `Close` -> 0 idle at rest.
         let back_btn = vcx
-            .debug_bounds("inspector-back-overview-btn")
+            .debug_bounds("overview-back-btn")
             .expect("back to overview btn");
         vcx.simulate_click(back_btn.center(), gpui::Modifiers::none());
         draw(&mut vcx);
         assert!(bridge.read_with(&vcx, |b, _| b.inspector_overview_mode));
-        assert!(vcx.debug_bounds("inspector-overview-scroll").is_some());
+        assert!(vcx.debug_bounds("overview-hub-scroll").is_some());
 
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| b.close_inspector(cx));
         });
         draw(&mut vcx);
-        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert!(vcx.debug_bounds("overview-pane").is_none());
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0

@@ -369,7 +369,7 @@ mod cases {
 
         // Clean repository -> commit bar must stay hidden.
         assert!(
-            vcx.debug_bounds("inspector-changes-commit-bar").is_none(),
+            vcx.debug_bounds("overview-changes-commit-bar").is_none(),
             "commit bar must be hidden when working tree is clean"
         );
 
@@ -384,13 +384,13 @@ mod cases {
             let _ = window.draw(cx);
         });
         assert!(
-            vcx.debug_bounds("inspector-changes-commit-bar").is_some(),
+            vcx.debug_bounds("overview-changes-commit-bar").is_some(),
             "commit bar must appear when changes exist"
         );
 
         // Clicking [Commit] with an empty message must NOT commit.
         let commit_btn = vcx
-            .debug_bounds("inspector-changes-commit-btn")
+            .debug_bounds("overview-changes-commit-btn")
             .expect("commit btn bounds");
         vcx.simulate_click(commit_btn.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
@@ -398,7 +398,7 @@ mod cases {
 
         // Per-file Open in Editor button routes cleanly to Editor window handoff.
         let open_btn = vcx
-            .debug_bounds("inspector-change-open-editor-README.md")
+            .debug_bounds("overview-change-open-editor-README.md")
             .expect("open in editor btn bounds");
         vcx.simulate_click(open_btn.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
@@ -421,7 +421,7 @@ mod cases {
             let _ = window.draw(cx);
         });
         let input_bounds = vcx
-            .debug_bounds("inspector-changes-commit-input")
+            .debug_bounds("overview-changes-commit-input")
             .expect("commit input bounds");
         vcx.simulate_click(input_bounds.center(), gpui::Modifiers::none());
         vcx.simulate_keystrokes("update space readme");
@@ -430,7 +430,7 @@ mod cases {
             let _ = window.draw(cx);
         });
         let commit_btn_ready = vcx
-            .debug_bounds("inspector-changes-commit-btn")
+            .debug_bounds("overview-changes-commit-btn")
             .expect("commit btn ready");
         vcx.simulate_click(commit_btn_ready.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
@@ -444,7 +444,7 @@ mod cases {
         assert_eq!(commits[0].summary, "update readme");
         assert!(bridge.read_with(&vcx, |b, _| b.git_entries.is_empty()));
         assert!(
-            vcx.debug_bounds("inspector-changes-commit-bar").is_none(),
+            vcx.debug_bounds("overview-changes-commit-bar").is_none(),
             "commit bar must hide again once repo is clean"
         );
         let feedback = bridge.read_with(&vcx, |b, _| b.git_feedback.clone());
@@ -705,7 +705,7 @@ mod cases {
 
         // Click `← Overview` to reach Overview Hub, then launch `Terminal` from quick launcher.
         let back_btn = vcx
-            .debug_bounds("inspector-back-overview-btn")
+            .debug_bounds("overview-back-btn")
             .expect("← Overview button must render in focused tool header");
         vcx.simulate_click(back_btn.center(), gpui::Modifiers::none());
         vcx.update(|window, cx| {
@@ -717,7 +717,7 @@ mod cases {
             "← Overview must switch right sidebar into Overview Hub mode"
         );
         let term_launch = vcx
-            .debug_bounds("inspector-overview-launch-terminal")
+            .debug_bounds("overview-hub-launch-terminal")
             .expect("Terminal launcher row must render in Overview Hub");
         vcx.simulate_click(term_launch.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
@@ -734,11 +734,11 @@ mod cases {
             "clicking tool row must exit Overview Hub into focused tool view"
         );
         assert!(
-            vcx.debug_bounds("inspector-terminal-pane-host").is_some(),
+            vcx.debug_bounds("overview-terminal-pane-host").is_some(),
             "Terminal pane host must mount inside Right Inspector"
         );
         assert!(
-            vcx.debug_bounds("inspector-terminal-new-btn").is_some(),
+            vcx.debug_bounds("overview-terminal-new-btn").is_some(),
             "+ New button must appear in focused Terminal header"
         );
 
@@ -866,7 +866,7 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("inspector-overview-scroll").is_some());
+        assert!(vcx.debug_bounds("overview-hub-scroll").is_some());
         assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
 
         vcx.update(|_, cx| {
@@ -878,8 +878,8 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("inspector-decisions-pane-host").is_some());
-        assert!(vcx.debug_bounds("inspector-back-overview-btn").is_some());
+        assert!(vcx.debug_bounds("overview-decisions-pane-host").is_some());
+        assert!(vcx.debug_bounds("overview-back-btn").is_some());
 
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| {
@@ -890,7 +890,7 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("inspector-workflows-pane-host").is_some());
+        assert!(vcx.debug_bounds("overview-workflows-pane-host").is_some());
         assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
 
         // Expand inspector at 1280px while sidebar auto-collapses -> 480px transcript floor holds every frame.
@@ -911,7 +911,7 @@ mod cases {
                 let _ = window.draw(cx);
             });
             let rendered_w = f32::from(
-                vcx.debug_bounds("agents-right-inspector")
+                vcx.debug_bounds("overview-pane")
                     .expect("inspector bounds")
                     .size
                     .width,
@@ -990,7 +990,7 @@ mod cases {
 
         // 1. Closed at rest -> unmounted cleanly with 0 idle animations.
         draw(&mut vcx);
-        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert!(vcx.debug_bounds("overview-pane").is_none());
         assert_eq!(
             root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
             0
@@ -1007,13 +1007,13 @@ mod cases {
             draw(&mut vcx);
         }
         let outer_mid = f32::from(
-            vcx.debug_bounds("agents-right-inspector")
+            vcx.debug_bounds("overview-pane")
                 .expect("inspector mounted while opening")
                 .size
                 .width,
         );
         let inner_mid = f32::from(
-            vcx.debug_bounds("agents-right-inspector-inner")
+            vcx.debug_bounds("overview-pane-inner")
                 .expect("inspector inner mounted")
                 .size
                 .width,
@@ -1056,7 +1056,7 @@ mod cases {
             "mid-flight reverse must preserve existing velocity, got {vel_rev}"
         );
         let inner_rev = f32::from(
-            vcx.debug_bounds("agents-right-inspector-inner")
+            vcx.debug_bounds("overview-pane-inner")
                 .expect("inner stays mounted during close")
                 .size
                 .width,
@@ -1072,7 +1072,7 @@ mod cases {
                 .advance_clock(Duration::from_millis(10));
             draw(&mut vcx);
         }
-        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert!(vcx.debug_bounds("overview-pane").is_none());
         assert_eq!(
             root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
             0
@@ -1089,7 +1089,7 @@ mod cases {
         });
         draw(&mut vcx);
         let open_rm = f32::from(
-            vcx.debug_bounds("agents-right-inspector")
+            vcx.debug_bounds("overview-pane")
                 .expect("inspector mounted immediately under reduce_motion")
                 .size
                 .width,
@@ -1104,7 +1104,7 @@ mod cases {
             bridge.update(cx, |b, cx| b.close_inspector(cx));
         });
         draw(&mut vcx);
-        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert!(vcx.debug_bounds("overview-pane").is_none());
         assert_eq!(
             root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
             0
@@ -1223,14 +1223,12 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx
-            .debug_bounds("inspector-overview-swarm-section")
-            .is_some());
+        assert!(vcx.debug_bounds("overview-hub-swarm-section").is_some());
         let row_bounds = vcx
-            .debug_bounds("inspector-overview-sa-0")
+            .debug_bounds("overview-hub-sa-0")
             .expect("swarm worker row bounds");
         let panel_bounds = vcx
-            .debug_bounds("inspector-overview-scroll")
+            .debug_bounds("overview-hub-scroll")
             .expect("overview scroll bounds");
         assert!(
             f32::from(row_bounds.right()) <= f32::from(panel_bounds.right()) + 1.0,

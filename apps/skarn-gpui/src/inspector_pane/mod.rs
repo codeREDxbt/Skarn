@@ -265,7 +265,7 @@ impl InspectorPaneView {
             .bridge
             .read_with(cx, |b, _| OverviewSnapshot::capture(b));
         let body = render_overview_hub_body(
-            "inspector-overview",
+            "overview-hub",
             &snap,
             12,
             t,
@@ -274,8 +274,8 @@ impl InspectorPaneView {
             None,
         );
         div()
-            .id("inspector-overview-scroll")
-            .debug_selector(|| "inspector-overview-scroll".to_string())
+            .id("overview-hub-scroll")
+            .debug_selector(|| "overview-hub-scroll".to_string())
             .flex_1()
             .min_h_0()
             .w_full()
@@ -361,8 +361,8 @@ impl InspectorPaneView {
 
     fn render_terminal_tab(&self) -> AnyElement {
         div()
-            .id("inspector-terminal-pane-host")
-            .debug_selector(|| "inspector-terminal-pane-host".to_string())
+            .id("overview-terminal-pane-host")
+            .debug_selector(|| "overview-terminal-pane-host".to_string())
             .flex_1()
             .min_h_0()
             .w_full()
@@ -373,8 +373,8 @@ impl InspectorPaneView {
     }
     fn render_decisions_tab(&self) -> AnyElement {
         div()
-            .id("inspector-decisions-pane-host")
-            .debug_selector(|| "inspector-decisions-pane-host".to_string())
+            .id("overview-decisions-pane-host")
+            .debug_selector(|| "overview-decisions-pane-host".to_string())
             .flex_1()
             .min_h_0()
             .w_full()
@@ -386,8 +386,8 @@ impl InspectorPaneView {
 
     fn render_workflows_tab(&self) -> AnyElement {
         div()
-            .id("inspector-workflows-pane-host")
-            .debug_selector(|| "inspector-workflows-pane-host".to_string())
+            .id("overview-workflows-pane-host")
+            .debug_selector(|| "overview-workflows-pane-host".to_string())
             .flex_1()
             .min_h_0()
             .w_full()
@@ -546,13 +546,13 @@ impl Render for InspectorPaneView {
             }
         };
 
-        let resize_group = SharedString::from("inspector-resize-rail-group");
+        let resize_group = SharedString::from("overview-resize-rail-group");
         let rail_color = if resizing { t.pyrite } else { t.grid_major };
         let rail_hover_color = t.pyrite;
 
         let inner = div()
-            .id("agents-right-inspector-inner")
-            .debug_selector(|| "agents-right-inspector-inner".to_string())
+            .id("overview-pane-inner")
+            .debug_selector(|| "overview-pane-inner".to_string())
             .w(px(inner_width_px))
             .h_full()
             .flex_shrink_0()
@@ -562,8 +562,8 @@ impl Render for InspectorPaneView {
             // Interactive 6px left resize rail with 1px matte hairline lighting up to pyrite
             .child(
                 div()
-                    .id("inspector-resize-handle")
-                    .debug_selector(|| "inspector-resize-handle".to_string())
+                    .id("overview-resize-handle")
+                    .debug_selector(|| "overview-resize-handle".to_string())
                     .group(resize_group.clone())
                     .w(px(6.0))
                     .h_full()
@@ -622,8 +622,8 @@ impl Render for InspectorPaneView {
             );
 
         div()
-            .id("agents-right-inspector")
-            .debug_selector(|| "agents-right-inspector".to_string())
+            .id("overview-pane")
+            .debug_selector(|| "overview-pane".to_string())
             .w(px(outer_width_px))
             .h_full()
             .flex_shrink_0()

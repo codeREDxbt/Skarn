@@ -257,8 +257,8 @@ impl Render for GitPaneView {
                 };
                 col.child(
                     div()
-                        .id("inspector-changes-commit-bar")
-                        .debug_selector(|| "inspector-changes-commit-bar".to_string())
+                        .id("overview-changes-commit-bar")
+                        .debug_selector(|| "overview-changes-commit-bar".to_string())
                         .w_full()
                         .flex_shrink_0()
                         .border_t_1()
@@ -271,7 +271,7 @@ impl Render for GitPaneView {
                         .gap(px(SPACE_2))
                         .child(
                             div()
-                                .id("inspector-changes-commit-toggle")
+                                .id("overview-changes-commit-toggle")
                                 .h(px(20.0))
                                 .rounded(px(RADIUS_1))
                                 .hover(|s| s.bg(t.surface_hover))
@@ -329,13 +329,13 @@ impl Render for GitPaneView {
                                             .flex_1()
                                             .min_w_0()
                                             .debug_selector(|| {
-                                                "inspector-changes-commit-input".to_string()
+                                                "overview-changes-commit-input".to_string()
                                             })
                                             .child(self.commit_input.clone()),
                                     )
                                     .child(
                                         StudioButton::new(
-                                            "inspector-changes-commit-btn",
+                                            "overview-changes-commit-btn",
                                             if git_op_in_flight {
                                                 "Committing…"
                                             } else {
@@ -347,7 +347,7 @@ impl Render for GitPaneView {
                                             !can_inspector_commit,
                                         )
                                         .debug_selector(|| {
-                                            "inspector-changes-commit-btn".to_string()
+                                            "overview-changes-commit-btn".to_string()
                                         })
                                         .when(can_inspector_commit, |btn| {
                                             btn.border_color(t.pyrite).text_color(t.pyrite)

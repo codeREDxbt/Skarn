@@ -66,14 +66,14 @@ impl InspectorPaneView {
                 |acts| {
                     acts.child(
                         StudioButton::new(
-                            "inspector-terminal-new-btn",
+                            "overview-terminal-new-btn",
                             "New",
                             t,
                             ButtonVariant::Ghost,
                             Some(StudioIcon::Plus),
                             false,
                         )
-                        .debug_selector(|| "inspector-terminal-new-btn".to_string())
+                        .debug_selector(|| "overview-terminal-new-btn".to_string())
                         .h(px(CONTROL_H_XS))
                         .px(px(SPACE_2))
                         .text_size(px(TYPE_META))
@@ -103,7 +103,7 @@ impl InspectorPaneView {
                     StudioIcon::Maximize2
                 };
                 StudioButton::icon_only(
-                    "inspector-expand-btn",
+                    "overview-expand-btn",
                     t,
                     expand_icon,
                     CONTROL_H_XS,
@@ -114,7 +114,7 @@ impl InspectorPaneView {
                     },
                     t.surface_hover,
                 )
-                .debug_selector(|| "inspector-expand-btn".to_string())
+                .debug_selector(|| "overview-expand-btn".to_string())
                 .when(is_expanded, |b| b.bg(t.surface_hover))
                 .tooltip(move |_, cx| {
                     cx.new(|_| PaneTooltip {
@@ -132,7 +132,7 @@ impl InspectorPaneView {
             })
             .child(
                 StudioButton::icon_only(
-                    "inspector-close-btn",
+                    "overview-close-btn",
                     t,
                     StudioIcon::Close,
                     CONTROL_H_XS,
@@ -181,8 +181,8 @@ impl InspectorPaneView {
                 .gap(px(SPACE_1))
                 .child(
                     div()
-                        .id("inspector-back-overview-btn")
-                        .debug_selector(|| "inspector-back-overview-btn".to_string())
+                        .id("overview-back-btn")
+                        .debug_selector(|| "overview-back-btn".to_string())
                         .h(px(CONTROL_H_XS))
                         .px(px(SPACE_1))
                         .rounded(px(RADIUS_SM))
@@ -227,7 +227,7 @@ impl InspectorPaneView {
         };
 
         div()
-            .id("inspector-tab-bar")
+            .id("overview-tab-bar")
             .h(px(PANE_HEADER_H))
             .w_full()
             .min_w_0()

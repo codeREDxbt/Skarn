@@ -40,7 +40,7 @@ impl InspectorPaneView {
         }
 
         div()
-            .id("inspector-agents-scroll")
+            .id("overview-agents-scroll")
             .flex_1()
             .min_h_0()
             .w_full()
