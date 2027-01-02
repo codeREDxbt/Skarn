@@ -547,14 +547,14 @@ impl ComposerView {
         let bounds_sink = self.last_footer_bounds.clone();
 
         div()
-            .id("composer-model-picker-root")
+            .id("model-picker-root")
             .relative()
             .min_w_0()
             .flex_shrink(1.0)
             .child(
                 div()
-                    .id("composer-model-trigger")
-                    .debug_selector(|| "composer-model-trigger".to_string())
+                    .id("model-picker-trigger")
+                    .debug_selector(|| "model-picker-trigger".to_string())
                     .relative()
                     .h(px(CONTROL_H_MD))
                     .px(px(if self.compact { 4.0 } else { 8.0 }))
@@ -670,8 +670,8 @@ impl ComposerView {
                                 .snap_to_window_with_margin(px(8.0))
                                 .child(
                                     div()
-                                        .id("composer-model-popover")
-                                        .debug_selector(|| "composer-model-popover".to_string())
+                                        .id("model-picker-popover")
+                                        .debug_selector(|| "model-picker-popover".to_string())
                                         .flex()
                                         .flex_row()
                                         .when(flip_left, |row| row.flex_row_reverse())

@@ -63,8 +63,8 @@ impl ComposerView {
                 let now_epoch_secs = current_epoch_secs();
 
                 div()
-                    .id("composer-plane-usage-section")
-                    .debug_selector(|| "composer-plane-usage-section".to_string())
+                    .id("execution-plane-usage-section")
+                    .debug_selector(|| "execution-plane-usage-section".to_string())
                     .px(px(SPACE_2))
                     .py(px(SPACE_1))
                     .flex()
@@ -94,7 +94,7 @@ impl ComposerView {
                                         hdr.child(
                                             mono_label(TYPE_BADGE, t.ink_muted)
                                                 .debug_selector(|| {
-                                                    "composer-plane-usage-meta".to_string()
+                                                    "execution-plane-usage-meta".to_string()
                                                 })
                                                 .min_w_0()
                                                 .truncate()
@@ -104,8 +104,8 @@ impl ComposerView {
                             )
                             .child(
                                 div()
-                                    .id("composer-plane-usage-refresh")
-                                    .debug_selector(|| "composer-plane-usage-refresh".to_string())
+                                    .id("execution-plane-usage-refresh")
+                                    .debug_selector(|| "execution-plane-usage-refresh".to_string())
                                     .px(px(SPACE_1))
                                     .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_2))
@@ -237,7 +237,7 @@ impl ComposerView {
                     .when(!usage_has_windows, |sec| {
                         sec.child(
                             div()
-                                .debug_selector(|| "composer-plane-usage-fallback".to_string())
+                                .debug_selector(|| "execution-plane-usage-fallback".to_string())
                                 .w_full()
                                 .min_w_0()
                                 .font_family(FONT_UI)

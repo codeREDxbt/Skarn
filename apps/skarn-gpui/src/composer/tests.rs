@@ -1495,7 +1495,7 @@ mod cases {
             assert_bounds_inside_window(retry_btn, w, h, "Retry button");
             assert_bounds_inside_window(switch_btn, w, h, "Switch model button");
 
-            // [Switch model] opens composer-model-popover.
+            // [Switch model] opens model-picker-popover.
             vcx.simulate_click(switch_btn.center(), gpui::Modifiers::none());
             vcx.update(|window, cx| {
                 window.refresh();
@@ -1505,7 +1505,7 @@ mod cases {
                 root.read_with(&vcx, |v, _| v.active_popover),
                 Some(ActivePopover::Model)
             );
-            assert!(vcx.debug_bounds("composer-model-popover").is_some());
+            assert!(vcx.debug_bounds("model-picker-popover").is_some());
         }
     }
 
@@ -2974,10 +2974,10 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("composer-model-level1").is_some());
-        assert!(vcx.debug_bounds("composer-model-level2").is_some());
-        assert!(vcx.debug_bounds("composer-model-quick-search").is_some());
-        assert!(vcx.debug_bounds("composer-model-effort-bar").is_some());
+        assert!(vcx.debug_bounds("model-picker-level1").is_some());
+        assert!(vcx.debug_bounds("model-picker-level2").is_some());
+        assert!(vcx.debug_bounds("model-picker-quick-search").is_some());
+        assert!(vcx.debug_bounds("model-picker-effort-bar").is_some());
 
         // Focus a coding plane (<= 10 models -> quick search MUST be hidden).
         vcx.update(|window, cx| {
@@ -2989,9 +2989,9 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("composer-model-quick-search").is_none());
+        assert!(vcx.debug_bounds("model-picker-quick-search").is_none());
         // Browsing a different plane must hide the Effort bar so it cannot mutate the active model.
-        assert!(vcx.debug_bounds("composer-model-effort-bar").is_none());
+        assert!(vcx.debug_bounds("model-picker-effort-bar").is_none());
 
         // First Escape closes Level 2 while keeping Level 1 open; second closes Level 1.
         vcx.update(|window, cx| {
@@ -3158,10 +3158,10 @@ mod cases {
         });
 
         let l1 = vcx
-            .debug_bounds("composer-model-level1")
+            .debug_bounds("model-picker-level1")
             .expect("level1 bounds");
         let l2 = vcx
-            .debug_bounds("composer-model-level2")
+            .debug_bounds("model-picker-level2")
             .expect("level2 bounds");
         assert!(
             (f32::from(l1.top()) - f32::from(l2.top())).abs() <= 1.5,
@@ -3171,7 +3171,7 @@ mod cases {
         );
 
         let setup_btn = vcx
-            .debug_bounds("composer-model-setup-plane-btn")
+            .debug_bounds("model-picker-setup-plane-btn")
             .expect("Set up in Settings button");
         vcx.simulate_click(setup_btn.center(), gpui::Modifiers::none());
         vcx.update(|window, cx| {
@@ -4016,19 +4016,19 @@ mod cases {
         });
 
         assert!(vcx
-            .debug_bounds("composer-plane-login-btn-antigravity_acp")
+            .debug_bounds("execution-plane-login-btn-antigravity_acp")
             .is_some());
         assert!(vcx
-            .debug_bounds("composer-plane-setup-btn-antigravity_acp")
+            .debug_bounds("execution-plane-setup-btn-antigravity_acp")
             .is_some());
         assert!(vcx
-            .debug_bounds("composer-plane-auth-required-antigravity_acp")
+            .debug_bounds("execution-plane-auth-required-antigravity_acp")
             .is_some());
         assert!(vcx
-            .debug_bounds("composer-plane-install-btn-codex_app_server")
+            .debug_bounds("execution-plane-install-btn-codex_app_server")
             .is_some());
         assert!(vcx
-            .debug_bounds("composer-plane-setup-btn-codex_app_server")
+            .debug_bounds("execution-plane-setup-btn-codex_app_server")
             .is_some());
 
         // Transition Antigravity to Authenticated via plane_updates even with stale AuthRequired usage.
@@ -4085,22 +4085,22 @@ mod cases {
             let _ = window.draw(cx);
         });
         assert!(
-            vcx.debug_bounds("composer-plane-login-btn-antigravity_acp")
+            vcx.debug_bounds("execution-plane-login-btn-antigravity_acp")
                 .is_none(),
             "Authenticated Antigravity row must hide Sign in button"
         );
         assert!(
-            vcx.debug_bounds("composer-plane-setup-btn-antigravity_acp")
+            vcx.debug_bounds("execution-plane-setup-btn-antigravity_acp")
                 .is_none(),
             "Authenticated Antigravity row must hide Set up button"
         );
         assert!(
-            vcx.debug_bounds("composer-plane-auth-required-antigravity_acp")
+            vcx.debug_bounds("execution-plane-auth-required-antigravity_acp")
                 .is_none(),
             "Authenticated Antigravity row must hide Sign-in required badge"
         );
         assert!(
-            vcx.debug_bounds("composer-plane-row-antigravity_acp")
+            vcx.debug_bounds("execution-plane-row-antigravity_acp")
                 .is_some(),
             "Authenticated Antigravity row must remain visible and clickable"
         );
@@ -4354,10 +4354,10 @@ mod cases {
             let _ = window.draw(cx);
         });
 
-        assert!(vcx.debug_bounds("composer-plane-usage-section").is_some());
-        assert!(vcx.debug_bounds("composer-plane-usage-meta").is_some());
-        assert!(vcx.debug_bounds("composer-plane-usage-fallback").is_some());
-        assert!(vcx.debug_bounds("composer-plane-usage-refresh").is_some());
+        assert!(vcx.debug_bounds("execution-plane-usage-section").is_some());
+        assert!(vcx.debug_bounds("execution-plane-usage-meta").is_some());
+        assert!(vcx.debug_bounds("execution-plane-usage-fallback").is_some());
+        assert!(vcx.debug_bounds("execution-plane-usage-refresh").is_some());
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0
@@ -5167,8 +5167,8 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("composer-plane-usage-section").is_some());
-        assert!(vcx.debug_bounds("composer-plane-usage-meta").is_some());
+        assert!(vcx.debug_bounds("execution-plane-usage-section").is_some());
+        assert!(vcx.debug_bounds("execution-plane-usage-meta").is_some());
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.plane_usage(&agy_id).status),
             PlaneUsageStatus::Available
@@ -5240,7 +5240,7 @@ mod cases {
         });
         assert!(triggered_first);
         assert!(bridge.read_with(&vcx, |b, _| b.is_plane_usage_refreshing(&agy_id)));
-        assert!(vcx.debug_bounds("composer-plane-usage-refresh").is_some());
+        assert!(vcx.debug_bounds("execution-plane-usage-refresh").is_some());
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0
@@ -5460,9 +5460,9 @@ mod cases {
             }
         }
 
-        // 1. Model selector ("Plane & Provider") popover: open, toggle closed, reopen, outside-click dismiss.
+        // 1. Model selector ("Coding Plane") popover: open, toggle closed, reopen, outside-click dismiss.
         let model_trigger = vcx
-            .debug_bounds("composer-model-trigger")
+            .debug_bounds("model-picker-trigger")
             .expect("model trigger bounds");
         vcx.simulate_click(model_trigger.center(), gpui::Modifiers::none());
         vcx.update(|window, cx| {
@@ -5514,7 +5514,7 @@ mod cases {
             root.read_with(&vcx, |v, _| v.active_popover),
             Some(ActivePopover::Model)
         );
-        if let Some(l1) = vcx.debug_bounds("composer-model-level1") {
+        if let Some(l1) = vcx.debug_bounds("model-picker-level1") {
             let inside_l1 = point(l1.left() + px(12.0), l1.top() + px(12.0));
             vcx.simulate_mouse_down(inside_l1, MouseButton::Left, gpui::Modifiers::none());
             vcx.simulate_mouse_up(inside_l1, MouseButton::Left, gpui::Modifiers::none());
@@ -5528,7 +5528,7 @@ mod cases {
                 "clicking inside level1 panel must keep model popover open"
             );
         }
-        if let Some(l2) = vcx.debug_bounds("composer-model-level2") {
+        if let Some(l2) = vcx.debug_bounds("model-picker-level2") {
             let inside_l2 = point(l2.left() + px(12.0), l2.top() + px(12.0));
             vcx.simulate_mouse_down(inside_l2, MouseButton::Left, gpui::Modifiers::none());
             vcx.simulate_mouse_up(inside_l2, MouseButton::Left, gpui::Modifiers::none());
@@ -5788,7 +5788,7 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("composer-model-effort-bar").is_none());
+        assert!(vcx.debug_bounds("model-picker-effort-bar").is_none());
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.active_reasoning_effort()),
             None
@@ -5809,7 +5809,7 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("composer-model-effort-bar").is_some());
+        assert!(vcx.debug_bounds("model-picker-effort-bar").is_some());
 
         // User picks `xhigh` on Claude -> remembered for `(claude, sonnet)`.
         vcx.update(|_, cx| {
@@ -5832,7 +5832,7 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("composer-model-effort-bar").is_some());
+        assert!(vcx.debug_bounds("model-picker-effort-bar").is_some());
 
         // Selecting `ultra` on `gpt-6.3-astra` is preserved, then switching to `gpt-6-luna`
         // (which omits `ultra`) reconciles to `gpt-6-luna`'s default ("medium").
@@ -5870,7 +5870,7 @@ mod cases {
             window.refresh();
             let _ = window.draw(cx);
         });
-        assert!(vcx.debug_bounds("composer-model-effort-bar").is_none());
+        assert!(vcx.debug_bounds("model-picker-effort-bar").is_none());
         vcx.update(|window, cx| {
             root.update(cx, |v, cx| {
                 v.set_active_popover(None, cx.reduce_motion());

@@ -385,7 +385,7 @@ impl ComposerView {
         let weak_for_model_cancel = cx.entity().downgrade();
         let model_search_input = cx.new(|cx| {
             StudioTextInput::new(
-                "composer-model-search-input",
+                "model-picker-search-input",
                 "Filter models…",
                 initial_theme,
                 cx,

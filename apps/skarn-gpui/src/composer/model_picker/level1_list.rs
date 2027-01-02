@@ -63,8 +63,8 @@ impl ComposerView {
         let active_plane_id_for_refresh = active_plane.id.clone();
 
         div()
-            .id("composer-model-level1")
-            .debug_selector(|| "composer-model-level1".to_string())
+            .id("model-picker-level1")
+            .debug_selector(|| "model-picker-level1".to_string())
             .relative()
             .w(px(LEVEL1_WIDTH_PX))
             .rounded(px(RADIUS_MD))
@@ -109,7 +109,7 @@ impl ComposerView {
                 .inset_0()
                 .size_full(),
             )
-            // Header: Plane & Provider + Refresh
+            // Header: Coding Plane + Refresh
             .child(
                 div()
                     .h(px(30.0))
@@ -125,11 +125,11 @@ impl ComposerView {
                             .text_size(px(TYPE_META))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_secondary)
-                            .child("Plane & Provider"),
+                            .child("Coding Plane"),
                     )
                     .child(
                         div()
-                            .id("composer-model-refresh-btn")
+                            .id("model-picker-refresh-btn")
                             .w(px(22.0))
                             .h(px(22.0))
                             .rounded(px(RADIUS_SM))
@@ -172,7 +172,7 @@ impl ComposerView {
                         let pid_click = plane.id.clone();
                         let available = plane.available;
                         div()
-                            .id(("switcher-plane-row", idx))
+                            .id(("execution-plane-switcher-row", idx))
                             .debug_selector(move || format!("switcher-plane-{}", plane.id.as_str()))
                             .h(px(30.0))
                             .px(px(SPACE_2))
@@ -471,7 +471,7 @@ impl ComposerView {
                     .gap(px(SPACE_HALF))
                     .child(
                         div()
-                            .id("composer-model-view-usage")
+                            .id("model-picker-view-usage")
                             .h(px(27.0))
                             .px(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
@@ -493,7 +493,7 @@ impl ComposerView {
                     )
                     .child(
                         div()
-                            .id("composer-model-configure-providers")
+                            .id("model-picker-configure-providers")
                             .h(px(27.0))
                             .px(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
@@ -560,7 +560,7 @@ impl ComposerView {
                             .when(narrow, |hdr| {
                                 hdr.child(
                                     div()
-                                        .id("composer-model-level2-back")
+                                        .id("model-picker-level2-back")
                                         .h(px(22.0))
                                         .px(px(SPACE_1))
                                         .rounded(px(RADIUS_SM))
@@ -614,7 +614,7 @@ impl ComposerView {
                     .when(is_plane_target, |hdr| {
                         hdr.child(
                             div()
-                                .id("composer-model-level2-refresh")
+                                .id("model-picker-level2-refresh")
                                 .w(px(22.0))
                                 .h(px(22.0))
                                 .rounded(px(RADIUS_SM))
@@ -655,7 +655,7 @@ impl ComposerView {
                                 }))
                                 .child(if is_models_refreshing {
                                     spinner_icon(
-                                        "composer-model-level2-refresh-spin",
+                                        "model-picker-level2-refresh-spin",
                                         ICON_SM,
                                         t.pyrite,
                                         true,
@@ -691,8 +691,8 @@ impl ComposerView {
                     };
                     panel.child(
                         div()
-                            .id("composer-model-level2-refresh-status")
-                            .debug_selector(|| "composer-model-level2-refresh-status".to_string())
+                            .id("model-picker-level2-refresh-status")
+                            .debug_selector(|| "model-picker-level2-refresh-status".to_string())
                             .px(px(SPACE_2))
                             .py(px(SPACE_1))
                             .border_b_1()
@@ -711,8 +711,8 @@ impl ComposerView {
             .when(show_search, |panel| {
                 panel.child(
                     div()
-                        .id("composer-model-quick-search")
-                        .debug_selector(|| "composer-model-quick-search".to_string())
+                        .id("model-picker-quick-search")
+                        .debug_selector(|| "model-picker-quick-search".to_string())
                         .p(px(SPACE_2))
                         .border_b_1()
                         .border_color(t.grid_minor)

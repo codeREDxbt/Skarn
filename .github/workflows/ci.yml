@@ -130,7 +130,7 @@ jobs:
         run: node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs
 
       - name: Supply-chain & de-brand gate
-        run: node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict
+        run: node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict --check-v023-naming
 
       - name: Release metadata gate
         shell: pwsh

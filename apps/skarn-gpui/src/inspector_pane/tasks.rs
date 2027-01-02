@@ -285,7 +285,7 @@ impl InspectorPaneView {
             .count();
 
         div()
-            .id("inspector-tasks-scroll")
+            .id("overview-tasks-scroll")
             .flex_1()
             .min_h_0()
             .w_full()
@@ -380,7 +380,7 @@ impl InspectorPaneView {
                                     Some(_) => t.err,
                                 };
                                 div()
-                                    .id(("inspector-term-row", i))
+                                    .id(("overview-term-row", i))
                                     .p(px(SPACE_2))
                                     .rounded(px(RADIUS_2))
                                     .bg(t.faint)

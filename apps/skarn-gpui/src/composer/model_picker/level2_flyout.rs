@@ -93,8 +93,8 @@ impl ComposerView {
         let l2_l1_check = self.model_level1_bounds.clone();
         let l2_l2_check = self.model_level2_bounds.clone();
         let panel = div()
-            .id("composer-model-level2")
-            .debug_selector(|| "composer-model-level2".to_string())
+            .id("model-picker-level2")
+            .debug_selector(|| "model-picker-level2".to_string())
             .relative()
             .w(px(if narrow { 268.0 } else { LEVEL2_WIDTH_PX }))
             .rounded(px(RADIUS_MD))
@@ -153,7 +153,7 @@ impl ComposerView {
         // Scrollable model list
         .child(
             div()
-                .id("composer-model-popover-list")
+                .id("model-picker-popover-list")
                 .flex_1()
                 .min_h_0()
                 .max_h(px(264.0))
@@ -284,8 +284,8 @@ impl ComposerView {
                     .child(div().h(px(1.0)).mx(px(SPACE_2)).bg(t.grid_minor))
                     .child(
                         div()
-                            .id("composer-model-live-effort-bar")
-                            .debug_selector(|| "composer-model-live-effort-bar".to_string())
+                            .id("model-picker-live-effort-bar")
+                            .debug_selector(|| "model-picker-live-effort-bar".to_string())
                             .px(px(SPACE_2))
                             .py(px(SPACE_2))
                             .flex()
@@ -375,8 +375,8 @@ impl ComposerView {
                     .child(div().h(px(1.0)).mx(px(SPACE_2)).bg(t.grid_minor))
                     .child(
                         div()
-                            .id("composer-model-effort-bar")
-                            .debug_selector(|| "composer-model-effort-bar".to_string())
+                            .id("model-picker-effort-bar")
+                            .debug_selector(|| "model-picker-effort-bar".to_string())
                             .px(px(SPACE_2))
                             .py(px(SPACE_2))
                             .flex()
@@ -525,7 +525,7 @@ impl ComposerView {
                                 let pid = action_plane_id.clone();
                                 row.child(
                                     div()
-                                        .id("composer-model-primary-action-btn")
+                                        .id("model-picker-primary-action-btn")
                                         .h(px(crate::theme::CONTROL_H_XS))
                                         .px(px(SPACE_2))
                                         .rounded(px(RADIUS_SM))
@@ -597,7 +597,7 @@ impl ComposerView {
                                         .text_size(px(TYPE_BADGE))
                                         .text_color(t.pyrite)
                                         .child(spinner_icon(
-                                            "composer-model-install-spin",
+                                            "model-picker-install-spin",
                                             ICON_XS,
                                             t.pyrite,
                                             true,
@@ -608,8 +608,8 @@ impl ComposerView {
                             })
                             .child(
                                 div()
-                                    .id("composer-model-setup-plane-btn")
-                                    .debug_selector(|| "composer-model-setup-plane-btn".to_string())
+                                    .id("model-picker-setup-plane-btn")
+                                    .debug_selector(|| "model-picker-setup-plane-btn".to_string())
                                     .h(px(crate::theme::CONTROL_H_XS))
                                     .px(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
@@ -638,7 +638,7 @@ impl ComposerView {
                                 let cmd_str = cmd.to_string();
                                 row.child(
                                     div()
-                                        .id("composer-model-copy-cmd-btn")
+                                        .id("model-picker-copy-cmd-btn")
                                         .h(px(crate::theme::CONTROL_H_XS))
                                         .px(px(SPACE_2))
                                         .rounded(px(RADIUS_SM))
@@ -675,7 +675,7 @@ impl ComposerView {
             .when(!is_plane_target && query_is_empty, |col| {
                 col.child(
                     div()
-                        .id("composer-model-open-settings-link")
+                        .id("model-picker-open-settings-link")
                         .text_size(px(TYPE_META))
                         .text_color(t.pyrite)
                         .cursor_pointer()

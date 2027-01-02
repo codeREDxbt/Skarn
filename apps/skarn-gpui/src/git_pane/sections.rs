@@ -175,7 +175,7 @@ impl GitPaneView {
                                             t.surface_active,
                                         )
                                         .debug_selector(move || {
-                                            format!("inspector-change-open-editor-{rel_editor_dbg}")
+                                            format!("overview-change-open-editor-{rel_editor_dbg}")
                                         })
                                         .tooltip(move |_, cx| {
                                             cx.new(|_| GitPaneTooltip {
