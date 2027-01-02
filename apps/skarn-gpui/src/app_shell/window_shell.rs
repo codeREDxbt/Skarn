@@ -148,6 +148,14 @@ pub(crate) fn apply_window_icon(_window: &Window) {}
 
 /// Open (or focus if already open) the peer `AgentsWindow` inside the same OS process.
 pub fn open_or_focus_agents_window(bridge: Entity<RuntimeBridge>, cx: &mut App) {
+    open_agents_window_internal(bridge, false, cx);
+}
+
+pub fn open_agents_window_for_startup(bridge: Entity<RuntimeBridge>, cx: &mut App) {
+    open_agents_window_internal(bridge, true, cx);
+}
+
+fn open_agents_window_internal(bridge: Entity<RuntimeBridge>, show_intro: bool, cx: &mut App) {
     ensure_registry(cx);
     if let Some(handle) = cx.global::<WindowRegistry>().agents {
         let focused = handle
@@ -164,7 +172,8 @@ pub fn open_or_focus_agents_window(bridge: Entity<RuntimeBridge>, cx: &mut App) 
     let options = agents_window_options(cx);
     let task = cx.open_window(options, move |window, cx| {
         apply_window_icon(window);
-        let root = cx.new(|cx| AgentsWindow::new(bridge.clone(), cx));
+        let root =
+            cx.new(|cx| AgentsWindow::new_with_startup_intro(bridge.clone(), show_intro, cx));
         cx.observe_release(&root, |_, cx| clear_agents_window_handle(cx))
             .detach();
         let composer = root.read(cx).composer.clone();
@@ -184,6 +193,14 @@ pub fn open_or_focus_agents_window(bridge: Entity<RuntimeBridge>, cx: &mut App) 
 
 /// Open (or focus if already open) the peer `EditorWindow` inside the same OS process.
 pub fn open_or_focus_editor_window(bridge: Entity<RuntimeBridge>, cx: &mut App) {
+    open_editor_window_internal(bridge, false, cx);
+}
+
+pub fn open_editor_window_for_startup(bridge: Entity<RuntimeBridge>, cx: &mut App) {
+    open_editor_window_internal(bridge, true, cx);
+}
+
+fn open_editor_window_internal(bridge: Entity<RuntimeBridge>, show_intro: bool, cx: &mut App) {
     ensure_registry(cx);
     if let Some(handle) = cx.global::<WindowRegistry>().editor {
         let focused = handle
@@ -200,7 +217,8 @@ pub fn open_or_focus_editor_window(bridge: Entity<RuntimeBridge>, cx: &mut App) 
     let options = editor_window_options(cx);
     let task = cx.open_window(options, move |window, cx| {
         apply_window_icon(window);
-        let root = cx.new(|cx| EditorWindow::new(bridge.clone(), cx));
+        let root =
+            cx.new(|cx| EditorWindow::new_with_startup_intro(bridge.clone(), show_intro, cx));
         cx.observe_release(&root, |_, cx| clear_editor_window_handle(cx))
             .detach();
         root

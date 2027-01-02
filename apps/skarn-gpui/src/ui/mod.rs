@@ -6,6 +6,7 @@ pub mod icons;
 pub mod launch_emblem;
 pub mod motion;
 pub mod primitives;
+pub mod startup_intro;
 
 pub use brand_icon::{
     brand_for_model, brand_for_plane, brand_for_provider, render_brand_icon, BrandId, BRAND_MD,

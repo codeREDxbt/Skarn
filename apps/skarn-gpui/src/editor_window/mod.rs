@@ -120,11 +120,21 @@ pub struct EditorWindow {
     last_pdf_rect: Option<(f32, f32, f32, f32)>,
     pdf_init_error: Option<String>,
     last_observer_key: u64,
+    startup_intro_active: bool,
+    startup_intro_started_at: Option<std::time::Instant>,
     pub focus_handle: FocusHandle,
 }
 
 impl EditorWindow {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        Self::new_with_startup_intro(bridge, false, cx)
+    }
+
+    pub fn new_with_startup_intro(
+        bridge: Entity<RuntimeBridge>,
+        show_intro: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         bridge.read(cx).record_surface_focus(AppSurface::Editor);
         let explorer = cx.new(|cx| ExplorerPaneView::new(bridge.clone(), cx));
         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), false, cx));
@@ -211,6 +221,12 @@ impl EditorWindow {
             last_pdf_rect: None,
             pdf_init_error: None,
             last_observer_key: initial_key,
+            startup_intro_active: show_intro && !cx.reduce_motion(),
+            startup_intro_started_at: if show_intro && !cx.reduce_motion() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            },
             focus_handle: cx.focus_handle(),
         };
         view.sync_active_binary_media(cx);
@@ -374,6 +390,9 @@ impl Focusable for EditorWindow {
 
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.startup_intro_active {
+            window.request_animation_frame();
+        }
         let _perf = crate::perf::render_scope(crate::perf::PerfView::EditorWindow);
         let win_active = window.is_window_active();
         if self.bridge.read(cx).window_focused != win_active {
@@ -572,6 +591,23 @@ impl Render for EditorWindow {
                 root.child(self.settings_modal.clone())
             })
             .when_some(toast_layer, |root, el| root.child(el))
+            .when(self.startup_intro_active, |root| {
+                let elapsed = self
+                    .startup_intro_started_at
+                    .map(|started| started.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+
+                if elapsed >= 6.2 {
+                    self.startup_intro_active = false;
+                    self.startup_intro_started_at = None;
+                    root
+                } else {
+                    root.child(crate::ui::startup_intro::StartupIntro::render(
+                        elapsed / 6.2,
+                        false,
+                    ))
+                }
+            })
     }
 }
 
