@@ -52,11 +52,6 @@ pub fn parse_sse_event(buf: &[u8]) -> Result<Option<(SseEvent, usize)>, SkarnErr
         0
     };
     let buf = &buf[bom..];
-    // Bound total buffered event size (including comments, `event:`, `id:`, etc.)
-    // so an endless stream with no blank line cannot grow memory unboundedly.
-    if buf.len() > MAX_DATA_FIELD_BYTES + LINE_GROWTH_SLACK {
-        return Err(oversized_chunk());
-    }
 
     let mut cursor = 0usize;
     let mut data: Option<Vec<u8>> = None;
@@ -66,9 +61,9 @@ pub fn parse_sse_event(buf: &[u8]) -> Result<Option<(SseEvent, usize)>, SkarnErr
         // Find the next line ending (LF). CR immediately before an LF is
         // part of the line ending, not the line.
         let Some(rel) = buf[cursor..].iter().position(|&b| b == b'\n') else {
-            // The line is still arriving. Guard against unbounded growth: a
-            // single line may never exceed the data-field cap (plus slack).
-            if buf.len() - cursor > MAX_DATA_FIELD_BYTES + LINE_GROWTH_SLACK {
+            // The event is still arriving with no blank line terminator yet.
+            // Guard against unbounded growth across the whole unfinished event.
+            if buf.len() > MAX_DATA_FIELD_BYTES + LINE_GROWTH_SLACK {
                 return Err(oversized_chunk());
             }
             return Ok(None);
@@ -115,6 +110,11 @@ pub fn parse_sse_event(buf: &[u8]) -> Result<Option<(SseEvent, usize)>, SkarnErr
         }
 
         cursor = next;
+        // Bound total buffered bytes for the current event (including comments,
+        // `event:`, `id:`, etc.) without rejecting valid multi-event buffers.
+        if cursor > MAX_DATA_FIELD_BYTES + LINE_GROWTH_SLACK {
+            return Err(oversized_chunk());
+        }
     }
 }
 
@@ -694,6 +694,29 @@ mod tests {
     fn parse_sse_event_rejects_unbounded_comment_stream() {
         let oversized = ": keepalive\n".repeat((MAX_DATA_FIELD_BYTES / 12) + 5000);
         let err = parse_sse_event(oversized.as_bytes()).expect_err("must cap total buffer");
+        assert!(err.to_string().contains("oversized"));
+    }
+
+    #[test]
+    fn parse_sse_event_allows_multi_event_buffer_exceeding_single_event_cap() {
+        let body = "x".repeat((MAX_DATA_FIELD_BYTES / 2) + 20_000);
+        let combined = format!("data: {body}\n\ndata: {body}\n\n");
+        assert!(combined.len() > MAX_DATA_FIELD_BYTES + LINE_GROWTH_SLACK);
+
+        let (first, consumed_first) = parse_sse_event(combined.as_bytes())
+            .expect("first valid event must parse")
+            .expect("first event complete");
+        assert_eq!(first.data.as_deref(), Some(body.as_str()));
+
+        let (second, consumed_second) = parse_sse_event(&combined.as_bytes()[consumed_first..])
+            .expect("second valid event must parse")
+            .expect("second event complete");
+        assert_eq!(second.data.as_deref(), Some(body.as_str()));
+        assert_eq!(consumed_first + consumed_second, combined.len());
+
+        // A single oversized comment-only event with no blank line still fails.
+        let oversized = ": keepalive\n".repeat((MAX_DATA_FIELD_BYTES / 12) + 5000);
+        let err = parse_sse_event(oversized.as_bytes()).expect_err("must cap single event");
         assert!(err.to_string().contains("oversized"));
     }
 }
