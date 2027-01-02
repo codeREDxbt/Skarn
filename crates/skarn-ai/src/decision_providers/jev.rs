@@ -13,7 +13,7 @@ use skarn_decision::{
 use super::common::{
     build_http_client, build_questions_payload, format_untrusted_evidence, infer_wire_primitive,
     map_http_status_error, normalize_answer_into_result, scrub_provider_msg, select_first_answer,
-    validate_decision_endpoint_url, JevUsageJson,
+    validate_decision_endpoint_url, AnswerContext, JevUsageJson,
 };
 
 pub const DEFAULT_JEV_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
@@ -198,7 +198,16 @@ impl DecisionProvider for JevDecisionProvider {
         let latency_ms = started.elapsed().as_millis() as u64;
 
         normalize_answer_into_result(
-            &self.id, model, request, primitive, answer_val, latency_ms, usage, key,
+            AnswerContext {
+                provider_id: &self.id,
+                model_id: model,
+                request,
+                primitive,
+                api_key: key,
+            },
+            answer_val,
+            latency_ms,
+            usage,
         )
     }
 }

@@ -26,8 +26,6 @@
 //!
 //! Results carry an empty `id`: the 5b router stamps the originating
 //! `ToolCall::id` before appending the result to the conversation.
-#![allow(dead_code)] // entry points are wired by the 5b router at merge
-
 mod fetch;
 mod guard;
 mod search;
@@ -88,9 +86,9 @@ async fn read_body_capped(mut resp: reqwest::Response) -> Result<String, String>
         if raw.len() >= MAX_RAW_BYTES {
             break;
         }
-        raw.extend_from_slice(&chunk);
+        let room = MAX_RAW_BYTES - raw.len();
+        raw.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
-    raw.truncate(MAX_RAW_BYTES);
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 

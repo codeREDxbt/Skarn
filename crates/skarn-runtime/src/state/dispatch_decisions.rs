@@ -35,7 +35,7 @@ impl SkarnRuntime {
                     Some(request_id),
                 );
                 Ok(CommandResultDto::Decision(
-                    DecisionCommandReplyDto::ProviderStatus(status),
+                    DecisionCommandReplyDto::ProviderStatus(Box::new(status)),
                 ))
             }
             FrontendCommand::DeleteDecisionProviderKey { provider } => {
@@ -51,7 +51,7 @@ impl SkarnRuntime {
                     Some(request_id),
                 );
                 Ok(CommandResultDto::Decision(
-                    DecisionCommandReplyDto::ProviderStatus(status),
+                    DecisionCommandReplyDto::ProviderStatus(Box::new(status)),
                 ))
             }
             FrontendCommand::TestDecisionProvider { provider } => {
@@ -198,7 +198,7 @@ impl SkarnRuntime {
                     Some(request_id),
                 );
                 Ok(CommandResultDto::Decision(
-                    DecisionCommandReplyDto::LayaStatus(laya_status),
+                    DecisionCommandReplyDto::LayaStatus(Box::new(laya_status)),
                 ))
             }
             FrontendCommand::SelfTestLaya => {
@@ -269,7 +269,7 @@ impl SkarnRuntime {
                     Some(request_id),
                 );
                 Ok(CommandResultDto::Decision(
-                    DecisionCommandReplyDto::LayaStatus(laya_status),
+                    DecisionCommandReplyDto::LayaStatus(Box::new(laya_status)),
                 ))
             }
             FrontendCommand::UninstallLaya => {
@@ -296,7 +296,7 @@ impl SkarnRuntime {
                     Some(request_id),
                 );
                 Ok(CommandResultDto::Decision(
-                    DecisionCommandReplyDto::LayaStatus(laya_status),
+                    DecisionCommandReplyDto::LayaStatus(Box::new(laya_status)),
                 ))
             }
             FrontendCommand::GetDecisionTelemetry => {

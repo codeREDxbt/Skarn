@@ -132,7 +132,14 @@ fn read_line_slice(
 
     loop {
         buf.clear();
-        let n = match std::io::BufRead::read_until(&mut reader, b'\n', &mut buf) {
+        // Bound each line read to MAX_READ_BYTES + 2 so a single multi-GB line
+        // cannot allocate unbounded memory before the room check below.
+        let line_cap = MAX_READ_BYTES.saturating_add(2);
+        let n = match std::io::BufRead::read_until(
+            &mut std::io::Read::take(&mut reader, line_cap),
+            b'\n',
+            &mut buf,
+        ) {
             Ok(n) => n,
             Err(e) => return ToolResult::error(id, format!("cannot read `{rel}`: {e}")),
         };
@@ -140,6 +147,24 @@ fn read_line_slice(
             break;
         }
         total += 1;
+        // If the line was longer than `line_cap` without hitting '\n', discard
+        // the rest of this line (bounded scratch) so line numbering stays accurate.
+        if (n as u64) == line_cap && buf.last() != Some(&b'\n') {
+            loop {
+                match std::io::BufRead::fill_buf(&mut reader) {
+                    Ok([]) => break,
+                    Ok(chunk) => {
+                        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                            std::io::BufRead::consume(&mut reader, pos + 1);
+                            break;
+                        }
+                        let len = chunk.len();
+                        std::io::BufRead::consume(&mut reader, len);
+                    }
+                    Err(e) => return ToolResult::error(id, format!("cannot read `{rel}`: {e}")),
+                }
+            }
+        }
         if total < start || end_line.is_some_and(|end| total > end) || truncated {
             continue;
         }

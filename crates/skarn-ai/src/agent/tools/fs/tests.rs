@@ -718,10 +718,12 @@ mod cases {
         let edit_res = apply_edit_cas(
             &root,
             "c2",
-            "cas.txt",
-            "human",
-            "agent",
-            false,
+            EditRequest {
+                path: "cas.txt",
+                old_str: "human",
+                new_str: "agent",
+                replace_all: false,
+            },
             Some(&pre),
             false,
         );
@@ -739,15 +741,60 @@ mod cases {
         let ok_edit = apply_edit_cas(
             &root,
             "c4",
-            "cas.txt",
-            "human",
-            "agent",
-            false,
+            EditRequest {
+                path: "cas.txt",
+                old_str: "human",
+                new_str: "agent",
+                replace_all: false,
+            },
             Some(&fresh),
             false,
         );
         assert!(ok_edit.tool_result.ok);
         assert!(ok_edit.file_change.is_some());
         assert!(!backup_sibling(&resolved).exists());
+    }
+
+    #[test]
+    fn edit_rejects_non_utf8_and_delete_rejects_secrets() {
+        let root = std::env::temp_dir().join(format!("skarn-fs-utf8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bin_path = root.join("raw.bin");
+        std::fs::write(&bin_path, [b'a', 0xff, b'b']).unwrap();
+        assert!(plan_edit(&root, "raw.bin", "a", "x", false).is_err());
+        let cas_bin = apply_edit_cas(
+            &root,
+            "e1",
+            EditRequest {
+                path: "raw.bin",
+                old_str: "a",
+                new_str: "x",
+                replace_all: false,
+            },
+            None,
+            false,
+        );
+        assert!(!cas_bin.tool_result.ok);
+        assert_eq!(std::fs::read(&bin_path).unwrap(), vec![b'a', 0xff, b'b']);
+
+        let env_path = root.join(".env");
+        std::fs::write(&env_path, "KEY=1\n").unwrap();
+        let del_env = apply_delete_cas(&root, "d1", ".env", None);
+        assert!(!del_env.tool_result.ok);
+        assert!(del_env.tool_result.policy_blocked);
+        assert!(env_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn de_verbatim_delegates_to_skarn_fs_for_all_variants() {
+        assert_eq!(
+            de_verbatim(Path::new(r"\\?\unc\srv\sh\f")),
+            std::path::PathBuf::from(r"\\srv\sh\f")
+        );
+        assert_eq!(
+            de_verbatim(Path::new("//?/C:/foo/bar")),
+            std::path::PathBuf::from("C:/foo/bar")
+        );
     }
 }

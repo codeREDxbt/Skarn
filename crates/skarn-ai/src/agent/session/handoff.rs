@@ -34,8 +34,21 @@ pub fn extractive_handoff_summary(conversation: &[ChatMessage], todos: &[TodoIte
     let mut files_touched: Vec<String> = Vec::new();
     let mut latest_user: Option<String> = None;
 
-    for message in conversation.iter().filter(|m| m.role != Role::System) {
+    for message in conversation
+        .iter()
+        .filter(|m| m.role != Role::System || super::compaction::is_compaction_summary(m))
+    {
         match message.role {
+            Role::System => {
+                let body = message
+                    .content
+                    .strip_prefix(super::compaction::COMPACTION_SUMMARY_PREFIX)
+                    .unwrap_or(&message.content);
+                let compact = collapse_whitespace_preview(body, 240);
+                if !compact.is_empty() && goal_lines.is_empty() {
+                    goal_lines.push(compact);
+                }
+            }
             Role::User => {
                 let compact = collapse_whitespace_preview(&message.content, 240);
                 if !compact.is_empty() {
@@ -60,7 +73,6 @@ pub fn extractive_handoff_summary(conversation: &[ChatMessage], todos: &[TodoIte
             Role::Tool => {
                 extract_paths_from_tool_text(&message.content, &mut files_touched);
             }
-            Role::System => {}
         }
     }
 
@@ -209,7 +221,18 @@ pub fn handoff_summary_request(
          Open todos:\n{open}"
     );
     let mut messages = vec![ChatMessage::system(instructions)];
-    for message in conversation.iter().filter(|m| m.role != Role::System) {
+    for message in conversation
+        .iter()
+        .filter(|m| m.role != Role::System || super::compaction::is_compaction_summary(m))
+    {
+        if super::compaction::is_compaction_summary(message) {
+            let body = message
+                .content
+                .strip_prefix(super::compaction::COMPACTION_SUMMARY_PREFIX)
+                .unwrap_or(&message.content);
+            messages.push(ChatMessage::user(format!("prior summary:\n{body}")));
+            continue;
+        }
         let content = crate::client::scrub_non_portable_thinking(&message.content);
         let mut line = format!("{}: {}", role_label(message.role), content);
         if let Some(calls) = &message.tool_calls {
@@ -240,7 +263,7 @@ pub async fn build_handoff_summary_with_fallback<C: ChatStream>(
     let (tx, mut rx) = mpsc::unbounded_channel::<ChatEvent>();
     let receipt = chat.stream_round(request, tx).await;
     let mut text = String::new();
-    while let Some(event) = rx.recv().await {
+    while let Ok(event) = rx.try_recv() {
         if let ChatEvent::Delta(delta) = event {
             text.push_str(&delta);
         }

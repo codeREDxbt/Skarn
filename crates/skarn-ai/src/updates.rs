@@ -327,6 +327,9 @@ pub fn parse_checksum(text: &str) -> Option<String> {
 
 fn update_client() -> Result<reqwest::Client, SkarnError> {
     reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(5))
         // GitHub's API rejects requests without a User-Agent.
         .user_agent(concat!("skarn/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -371,7 +374,6 @@ pub async fn fetch_bytes_asset_raw(url: &str, label: &str) -> Result<Vec<u8>, Sk
 }
 
 /// Fetch and parse the release's `.sha256` sidecar asset.
-#[allow(dead_code)]
 pub async fn fetch_checksum(url: &str) -> Result<String, SkarnError> {
     let bytes = fetch_bytes_asset(url, "checksum").await?;
     let body = String::from_utf8(bytes)
@@ -406,6 +408,9 @@ pub async fn download_installer_raw(
     dest_dir: &Path,
     progress: &(dyn Fn(u64, u64) + Send + Sync),
 ) -> Result<PathBuf, SkarnError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+
     // `asset.name` comes from the release payload: keep only the leaf.
     let file_name = Path::new(&asset.name)
         .file_name()
@@ -413,9 +418,8 @@ pub async fn download_installer_raw(
         .ok_or_else(|| SkarnError::Net(format!("unusable asset name: {}", asset.name)))?;
     tokio::fs::create_dir_all(dest_dir).await?;
     let final_path = dest_dir.join(file_name);
-    let part_path = dest_dir.join(format!("{file_name}.part"));
-    let _ = tokio::fs::remove_file(&part_path).await;
-    let _ = tokio::fs::remove_file(&final_path).await;
+    let seq = NEXT_PART.fetch_add(1, Ordering::Relaxed);
+    let part_path = dest_dir.join(format!("{file_name}.{}-{seq}.part", std::process::id()));
 
     let response = update_client()?
         .get(&asset.download_url)
@@ -447,13 +451,21 @@ pub async fn download_installer_raw(
                 return Err(SkarnError::Net(format!("download aborted: {error}")));
             }
         };
+        let next_written = written.saturating_add(chunk.len() as u64);
+        if total > 0 && next_written > total {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(SkarnError::Net(format!(
+                "installer exceeded declared size ({next_written} > {total} bytes)"
+            )));
+        }
         if let Err(error) = file.write_all(&chunk).await {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(error.into());
         }
         hasher.update(&chunk);
-        written += chunk.len() as u64;
+        written = next_written;
         progress(written, total);
     }
     if let Err(error) = file.flush().await {
@@ -949,9 +961,25 @@ trusted comment: tag:v0.2.1 repo:codeREDxbt/Skarn
                 .await
                 .is_err()
         );
-        assert!(!dir.join("Skarn-Setup-0.2.1.exe.part").exists());
-        assert!(!dir.join("Skarn-Setup-0.2.1.exe").exists());
+        // Existing verified installer survives a failed subsequent download.
+        assert_eq!(std::fs::read(&path).expect("read existing"), TEST_PAYLOAD);
+        let leftover_parts: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftover_parts.is_empty());
+
+        let fresh_dir =
+            std::env::temp_dir().join(format!("skarn-ai-updater-bad-{}", uuid::Uuid::new_v4()));
+        assert!(
+            download_installer_raw(&bad_asset, TEST_PAYLOAD_SHA256, &fresh_dir, &|_, _| {})
+                .await
+                .is_err()
+        );
+        assert!(!fresh_dir.join("Skarn-Setup-0.2.1.exe").exists());
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fresh_dir);
     }
 
     #[tokio::test]

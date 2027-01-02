@@ -25,7 +25,18 @@ fn ollama_show_cache() -> &'static Mutex<HashMap<String, CachedOllamaShow>> {
 
 pub fn ollama_root_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
-    trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_owned()
+    for suffix in [
+        "/v1/chat/completions",
+        "/api/chat",
+        "/api/tags",
+        "/api",
+        "/v1",
+    ] {
+        if let Some(root) = trimmed.strip_suffix(suffix) {
+            return root.trim_end_matches('/').to_owned();
+        }
+    }
+    trimmed.to_owned()
 }
 
 pub fn get_cached_ollama_show(base_url: &str, model_id: &str) -> Option<CachedOllamaShow> {

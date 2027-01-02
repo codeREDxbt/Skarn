@@ -156,16 +156,18 @@ impl PayloadAdaptation {
 
     pub(super) fn adapt_on_rejection(&mut self, message: &str) -> bool {
         let lower = message.to_ascii_lowercase();
-        let is_rejection = lower.contains("400")
-            || lower.contains("422")
+        let status = super::errors::extract_http_status_str(message);
+        if matches!(status, Some(s) if s != 400 && s != 422) {
+            return false;
+        }
+        let is_rejection = matches!(status, Some(400 | 422))
             || lower.contains("unknown")
             || lower.contains("unsupported")
             || lower.contains("unrecognized")
             || lower.contains("not allowed")
             || lower.contains("not permitted")
             || lower.contains("does not support")
-            || lower.contains("extra_forbidden")
-            || lower.contains("invalid");
+            || lower.contains("extra_forbidden");
         if !is_rejection {
             return false;
         }

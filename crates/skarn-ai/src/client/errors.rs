@@ -146,8 +146,11 @@ pub fn classify_failure(error: &SkarnError) -> GatewayFailure {
 /// Extract an HTTP status code (e.g. `400`, `401`, `403`, `404`) from a
 /// formatted client error, when present.
 pub fn extract_http_status(error: &SkarnError) -> Option<u16> {
-    let msg = error.to_string();
-    let mut rest = msg.as_str();
+    extract_http_status_str(&error.to_string())
+}
+
+pub(super) fn extract_http_status_str(msg: &str) -> Option<u16> {
+    let mut rest = msg;
     while let Some(pos) = rest.find("(HTTP ") {
         let after = &rest[pos + "(HTTP ".len()..];
         let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();

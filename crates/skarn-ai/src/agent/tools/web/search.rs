@@ -47,13 +47,13 @@ async fn duckduckgo_search(query: &str, client: &Client) -> ToolResult {
         Err(e) => return ToolResult::error("", format!("web_search: request failed: {e}")),
     };
     let status = resp.status();
+    if !status.is_success() {
+        return ToolResult::error("", format!("web_search: DuckDuckGo returned HTTP {status}"));
+    }
     let body = match read_body_capped(resp).await {
         Ok(b) => b,
         Err(e) => return ToolResult::error("", format!("web_search: {e}")),
     };
-    if !status.is_success() {
-        return ToolResult::error("", format!("web_search: DuckDuckGo returned HTTP {status}"));
-    }
     let hits = parse_ddg_lite(&body);
     ok_result(format_hits(query, &hits))
 }
@@ -82,10 +82,6 @@ async fn brave_search(query: &str, api_key: &str, client: &Client) -> ToolResult
         Err(e) => return ToolResult::error("", format!("web_search: request failed: {e}")),
     };
     let status = resp.status();
-    let body = match read_body_capped(resp).await {
-        Ok(b) => b,
-        Err(e) => return ToolResult::error("", format!("web_search: {e}")),
-    };
     if !status.is_success() {
         // Status only — never the key, never response headers.
         return ToolResult::error(
@@ -93,6 +89,10 @@ async fn brave_search(query: &str, api_key: &str, client: &Client) -> ToolResult
             format!("web_search: Brave Search API returned HTTP {status}"),
         );
     }
+    let body = match read_body_capped(resp).await {
+        Ok(b) => b,
+        Err(e) => return ToolResult::error("", format!("web_search: {e}")),
+    };
     match parse_brave(&body) {
         Ok(hits) => ok_result(format_hits(query, &hits)),
         Err(e) => ToolResult::error("", format!("web_search: {e}")),
@@ -238,11 +238,14 @@ fn normalize_ddg_url(href: &str) -> String {
     href.to_owned()
 }
 
-fn url_is_ddg_internal(url: &str) -> bool {
+pub(super) fn url_is_ddg_internal(url: &str) -> bool {
     Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
-        .is_some_and(|h| h.eq_ignore_ascii_case("duckduckgo.com") || h.ends_with(".duckduckgo.com"))
+        .is_some_and(|h| {
+            h.eq_ignore_ascii_case("duckduckgo.com")
+                || h.to_ascii_lowercase().ends_with(".duckduckgo.com")
+        })
 }
 
 pub(super) fn format_hits(query: &str, hits: &[SearchHit]) -> String {

@@ -13,7 +13,7 @@ use skarn_decision::{
 use super::common::{
     build_http_client, build_questions_payload, format_untrusted_evidence, infer_wire_primitive,
     map_http_status_error, normalize_answer_into_result, scrub_provider_msg, select_first_answer,
-    validate_decision_endpoint_url, GeminiTierMode,
+    validate_decision_endpoint_url, AnswerContext, GeminiTierMode,
 };
 
 pub const DEFAULT_GEMINI_DECISIONS_ENDPOINT: &str =
@@ -74,9 +74,6 @@ struct GeminiUsageJson {
     total_input_tokens: Option<u64>,
     #[serde(default)]
     total_output_tokens: Option<u64>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    input_tokens_by_modality: Option<serde_json::Value>,
 }
 
 impl GeminiDecisionsProvider {
@@ -245,7 +242,16 @@ impl DecisionProvider for GeminiDecisionsProvider {
         let latency_ms = started.elapsed().as_millis() as u64;
 
         normalize_answer_into_result(
-            &self.id, model, request, primitive, answer_val, latency_ms, usage, key,
+            AnswerContext {
+                provider_id: &self.id,
+                model_id: model,
+                request,
+                primitive,
+                api_key: key,
+            },
+            answer_val,
+            latency_ms,
+            usage,
         )
     }
 }

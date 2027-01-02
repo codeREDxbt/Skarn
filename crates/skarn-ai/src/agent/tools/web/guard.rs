@@ -1,8 +1,11 @@
 //! SSRF guard (§17.2): pure URL checks, DNS resolution verification, and redirect hops.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 use reqwest::Url;
+
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The pure half of the §17.2 SSRF guard: no I/O, so 5b's router can
 /// reuse it directly. Refuses anything that is not `http`/`https`, URLs
@@ -19,6 +22,9 @@ pub fn is_url_allowed(url: &Url) -> Result<(), String> {
         "http" | "https" => {}
         other => return Err(format!("refused: scheme '{other}' is not http/https")),
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("refused: URL userinfo credentials are not permitted".to_owned());
+    }
     let Some(host) = url.host_str() else {
         return Err("refused: URL has no host".to_owned());
     };
@@ -27,7 +33,7 @@ pub fn is_url_allowed(url: &Url) -> Result<(), String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return ip_is_allowed(ip);
     }
-    let lower = host.to_ascii_lowercase();
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") {
         return Err(format!("refused: '{host}' is a local hostname"));
     }
@@ -38,30 +44,34 @@ pub fn is_url_allowed(url: &Url) -> Result<(), String> {
 /// hostname is resolved and **every** address is checked — a name that
 /// resolves to one public and one private address is refused, and so is
 /// a name whose only "private-looking" form is a DNS rebinding away.
-pub async fn resolve_and_check(url: &Url) -> Result<(), String> {
+///
+/// Returns the validated `SocketAddr` list so `web_fetch` can pin the
+/// connection to the exact checked addresses (closing DNS rebinding).
+pub async fn resolve_and_check(url: &Url) -> Result<Vec<SocketAddr>, String> {
     is_url_allowed(url)?;
     let Some(host) = url.host_str() else {
         return Err("URL has no host".to_owned());
     };
     let host = host.trim_matches(|c| c == '[' || c == ']');
-    if host.parse::<IpAddr>().is_ok() {
-        // The literal itself was already checked by `is_url_allowed`.
-        return Ok(());
-    }
     let port = url.port_or_known_default().unwrap_or(0);
-    let addrs = tokio::net::lookup_host((host, port))
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        // The literal itself was already checked by `is_url_allowed`.
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let lookup = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
+        .map_err(|_| format!("DNS lookup for '{host}' timed out"))?
         .map_err(|e| format!("DNS lookup for '{host}' failed: {e}"))?;
-    let mut resolved = 0;
-    for addr in addrs {
-        resolved += 1;
+    let mut addrs = Vec::new();
+    for addr in lookup {
         // EVERY resolved address, not just the first.
         ip_is_allowed(addr.ip())?;
+        addrs.push(addr);
     }
-    if resolved == 0 {
+    if addrs.is_empty() {
         return Err(format!("DNS returned no addresses for '{host}'"));
     }
-    Ok(())
+    Ok(addrs)
 }
 
 /// Resolve one redirect hop (`Location` header value against the URL it
@@ -141,6 +151,33 @@ fn ipv6_refused_range(ip: Ipv6Addr) -> Option<&'static str> {
     }
     if ip.is_loopback() {
         return Some("::1/128 (loopback)");
+    }
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        return Some("::/96 (deprecated IPv4-compatible IPv6)");
+    }
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        return Some("64:ff9b::/96 (NAT64 well-known prefix)");
+    }
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+        return Some("64:ff9b:1::/48 (NAT64 local-use prefix)");
+    }
+    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+        return Some("100::/64 (discard-only)");
+    }
+    if seg[0] == 0x2001 && seg[1] == 0 {
+        return Some("2001::/32 (Teredo tunneling)");
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0 {
+        return Some("2001:2::/48 (benchmarking)");
+    }
+    if seg[0] == 0x2002 {
+        return Some("2002::/16 (6to4)");
     }
     if (seg[0] & 0xffc0) == 0xfe80 {
         return Some("fe80::/10 (link-local)");

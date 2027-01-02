@@ -647,4 +647,32 @@ mod cases {
             );
         }
     }
+
+    #[test]
+    fn classify_catches_combined_inplace_flags_and_git_branch_create_after_dashdash() {
+        assert_eq!(
+            classify_bash_command("perl -pi -e 's/a/b/' file.rs").risk,
+            RiskLevel::High
+        );
+        assert_eq!(
+            classify_bash_command("sed -ni 's/a/b/p' file.rs").risk,
+            RiskLevel::High
+        );
+        assert_eq!(
+            classify_bash_command("git branch -- new-branch").risk,
+            RiskLevel::High
+        );
+        assert_eq!(
+            classify_bash_command("git branch --list -- 'feat/*'").risk,
+            RiskLevel::Low
+        );
+    }
+
+    #[test]
+    fn shell_uses_powershell_flags_distinguishes_git_bash_on_windows() {
+        assert!(crate::agent::tools::bash::exec::shell_uses_powershell_flags("pwsh"));
+        assert!(crate::agent::tools::bash::exec::shell_uses_powershell_flags("powershell.exe"));
+        assert!(!crate::agent::tools::bash::exec::shell_uses_powershell_flags("/bin/bash"));
+        assert!(!crate::agent::tools::bash::exec::shell_uses_powershell_flags("Git/bin/bash.exe"));
+    }
 }

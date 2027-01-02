@@ -39,6 +39,11 @@ pub fn validate_decision_endpoint_url(raw: &str) -> Result<reqwest::Url, Provide
     }
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|e| ProviderError::unavailable(format!("invalid endpoint URL: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ProviderError::unavailable(
+            "endpoint URL must not contain embedded credentials",
+        ));
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| ProviderError::unavailable("endpoint URL must include a host"))?;
@@ -61,6 +66,7 @@ fn is_loopback_host(host: &str) -> bool {
 
 pub(super) fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(DEFAULT_REQUEST_TIMEOUT)
         .build()
@@ -189,17 +195,27 @@ fn validate_probs(probs: &BTreeMap<String, f64>) -> Result<(), ProviderError> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct AnswerContext<'a> {
+    pub provider_id: &'a str,
+    pub model_id: &'a str,
+    pub request: &'a DecisionRequest,
+    pub primitive: WirePrimitive,
+    pub api_key: &'a str,
+}
+
 pub(super) fn normalize_answer_into_result(
-    provider_id: &str,
-    model_id: &str,
-    request: &DecisionRequest,
-    primitive: WirePrimitive,
+    ctx: AnswerContext<'_>,
     answer_val: &serde_json::Value,
     latency_ms: u64,
     usage: Option<ProviderUsage>,
-    api_key: &str,
 ) -> Result<DecisionResult, ProviderError> {
+    let AnswerContext {
+        provider_id,
+        model_id,
+        request,
+        primitive,
+        api_key,
+    } = ctx;
     // Allow shorthand bare float for `noul`, or standard structured answer object.
     if primitive == WirePrimitive::Noul {
         if let Some(p) = answer_val.as_f64() {

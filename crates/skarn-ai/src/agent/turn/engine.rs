@@ -54,7 +54,7 @@ where
     let deadline = if caps.max_turn_secs == 0 {
         None
     } else {
-        Some(tokio::time::Instant::now() + Duration::from_secs(caps.max_turn_secs))
+        tokio::time::Instant::now().checked_add(Duration::from_secs(caps.max_turn_secs))
     };
 
     let mut turn = AgentTurn::new();
@@ -122,19 +122,50 @@ where
             if let Some(config) = compaction.as_ref() {
                 if !compaction_attempted && config.should_compact(estimated, budget) {
                     compaction_attempted = true;
-                    match session::compact_conversation(
+                    let todos_for_compact = tools
+                        .plan_snapshot()
+                        .map(|snapshot| snapshot.todos)
+                        .unwrap_or_else(|| open_todos.clone());
+                    let compact_fut = session::compact_conversation(
                         &mut chat,
                         &model.id,
                         &conversation,
-                        &tools
-                            .plan_snapshot()
-                            .map(|snapshot| snapshot.todos)
-                            .unwrap_or_else(|| open_todos.clone()),
+                        &todos_for_compact,
                         config.keep_last,
                         0,
-                    )
-                    .await
-                    {
+                    );
+                    enum CompactWait {
+                        Done(Result<session::CompactionOutcome, session::CompactionError>),
+                        Abort(TurnEnd),
+                    }
+                    let compact_result = tokio::select! {
+                        res = compact_fut => CompactWait::Done(res),
+                        _ = async {
+                            match deadline {
+                                Some(d) => tokio::time::sleep_until(d).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => CompactWait::Abort(TurnEnd::TimeCap {
+                            limit_secs: caps.max_turn_secs,
+                        }),
+                        decision = decisions.recv() => match decision {
+                            Some((_, crate::agent::AgentDecision::Stop)) | None => {
+                                CompactWait::Abort(TurnEnd::StoppedByUser)
+                            }
+                            Some(_) => CompactWait::Done(Err(session::CompactionError::SummaryFailed {
+                                message: "interrupted during compaction".to_owned(),
+                                partial_summary: None,
+                            })),
+                        },
+                    };
+                    let compact_result = match compact_result {
+                        CompactWait::Done(res) => res,
+                        CompactWait::Abort(reason) => {
+                            end = Some(reason);
+                            break 'turn;
+                        }
+                    };
+                    match compact_result {
                         Ok(outcome) => {
                             conversation = outcome.conversation;
                             estimated = estimate_conversation_tokens(&conversation);

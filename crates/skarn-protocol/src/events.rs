@@ -133,7 +133,6 @@ pub struct BootstrapState {
 /// 1 because the variants are additive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-#[allow(clippy::large_enum_variant)]
 pub enum CommandResultDto {
     Snapshot(Box<BootstrapState>),
     Ack(CommandAckDto),

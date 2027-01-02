@@ -24,7 +24,9 @@ pub(super) async fn route_bash(
         super::super::session::now_millis(),
     )
     .map_err(|d| d.to_string())?;
-    if bash::is_allowlisted(&command, &ctx.settings.auto_approve_commands) {
+    if !ctx.force_bash_approval
+        && bash::is_allowlisted(&command, &ctx.settings.auto_approve_commands)
+    {
         if let PolicyVerdict::Reject { reason_code } = evaluate_ctx_policy(
             ctx,
             &snapshot,
@@ -204,9 +206,7 @@ pub(super) async fn route_bash(
                             snapshot,
                             precondition: None,
                             action_id: action_id.to_owned(),
-                            action_class: classification.action_class,
                             risk: classification.risk,
-                            target: command.clone(),
                             target_paths: Vec::new(),
                             explanation,
                         },

@@ -925,4 +925,51 @@ mod cases {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn handoff_preserves_prior_compaction_summary() {
+        let summary_msg = ChatMessage::system(format!(
+            "{}Goal: refactor auth module cleanly.",
+            crate::agent::session::compaction::COMPACTION_SUMMARY_PREFIX
+        ));
+        let convo = vec![
+            summary_msg,
+            ChatMessage::user("Continue with tests"),
+            ChatMessage::assistant("Running unit tests now."),
+        ];
+        let extractive = extractive_handoff_summary(&convo, &[]);
+        assert!(extractive.contains("refactor auth module cleanly"));
+
+        let req = handoff_summary_request("test-model", &convo, &[]);
+        assert!(req
+            .messages
+            .iter()
+            .any(|m| m.content.contains("prior summary:")
+                && m.content.contains("refactor auth module cleanly")));
+    }
+
+    #[test]
+    fn atomic_write_handles_concurrent_writes_cleanly() {
+        let root = std::env::temp_dir().join(format!("skarn-atomic-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("state.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = target.clone();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        let payload = format!(r#"{{"thread":{i},"iter":{j}}}"#);
+                        store_io::atomic_write(&path, payload.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_text = fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&final_text).unwrap();
+        assert!(parsed.get("thread").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

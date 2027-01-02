@@ -74,36 +74,67 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub fn detect(base_url: &str, model_id: &str) -> Self {
         let base_lower = base_url.trim().to_ascii_lowercase();
+        let parsed = reqwest::Url::parse(base_url.trim()).ok();
+        let host = parsed
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            .unwrap_or_default();
+        let port = parsed.as_ref().and_then(|u| u.port());
+        let path = parsed
+            .as_ref()
+            .map(|u| u.path().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_loopback = matches!(
+            host.trim_matches(|c| c == '[' || c == ']'),
+            "localhost" | "127.0.0.1" | "::1"
+        );
+        let host_is = |domain: &str| {
+            if host == domain || host.ends_with(&format!(".{domain}")) {
+                return true;
+            }
+            if is_loopback {
+                if let Some(first_seg) = path.trim_start_matches('/').split('/').next() {
+                    return first_seg == domain || first_seg.ends_with(&format!(".{domain}"));
+                }
+            }
+            false
+        };
         let leaf = model_leaf(model_id);
 
-        if base_lower.contains("openrouter.ai") {
+        if host_is("openrouter.ai") {
             return Self::OpenRouter;
         }
-        if base_lower.contains("11434") || base_lower.contains("ollama") {
+        if port == Some(11434)
+            || host == "ollama"
+            || host.starts_with("ollama.")
+            || host_is("ollama.com")
+            || (is_loopback && (path == "/ollama" || path.starts_with("/ollama/")))
+        {
             return Self::Ollama;
         }
-        if base_lower.contains("api.anthropic.com") {
+        if host_is("api.anthropic.com") {
             return Self::Anthropic;
         }
-        if base_lower.contains("generativelanguage.googleapis.com") {
-            if base_lower.contains("/openai") {
+        if host_is("generativelanguage.googleapis.com") {
+            if path.contains("/openai") {
                 return Self::GeminiOpenAi;
             }
             return Self::GeminiNative;
         }
-        if base_lower.contains("/v1beta/openai") {
+        if path.contains("/v1beta/openai") {
             return Self::GeminiOpenAi;
         }
-        if base_lower.contains("api.deepseek.com") {
+        if host_is("api.deepseek.com") {
             return Self::DeepSeek;
         }
-        if base_lower.contains("bigmodel.cn") || base_lower.contains("z.ai") {
+        if host_is("bigmodel.cn") || host_is("z.ai") {
             return Self::Glm;
         }
-        if base_lower.contains("nvidia.com") {
+        if host_is("nvidia.com") {
             return Self::Nvidia;
         }
-        if base_lower.contains("api.openai.com") {
+        if host_is("api.openai.com") {
             return Self::OpenAi;
         }
 

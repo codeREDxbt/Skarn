@@ -150,7 +150,6 @@ impl SkarnClient {
                                     );
                                 }
                                 if !flushed.visible.is_empty() {
-                                    completion_chars += flushed.visible.chars().count();
                                     let _ = send_event(&tx, ChatEvent::Delta(flushed.visible));
                                 }
                                 let receipt = build_receipt(
@@ -171,8 +170,14 @@ impl SkarnClient {
                                         serde_json::from_str::<serde_json::Value>(&data)
                                     {
                                         if let Some(msg) = extract_stream_error_message(&val) {
-                                            let error =
-                                                SkarnError::Ai(format!("gateway error: {msg}"));
+                                            let truncated: String = msg
+                                                .chars()
+                                                .take(super::http::MAX_ERROR_BODY_CHARS)
+                                                .collect();
+                                            let error = SkarnError::Ai(format!(
+                                                "gateway error: {}",
+                                                self.redact(&truncated)
+                                            ));
                                             let _ = send_event(
                                                 &tx,
                                                 ChatEvent::Error(duplicate_error(&error)),
@@ -180,8 +185,10 @@ impl SkarnClient {
                                             return Err(error);
                                         }
                                     }
-                                    let error =
-                                        SkarnError::Ai(format!("malformed stream chunk: {err}"));
+                                    let error = SkarnError::Ai(format!(
+                                        "malformed stream chunk: {}",
+                                        self.redact(&err.to_string())
+                                    ));
                                     let _ =
                                         send_event(&tx, ChatEvent::Error(duplicate_error(&error)));
                                     return Err(error);
@@ -416,7 +423,10 @@ impl SkarnClient {
                 "ghost completion",
                 Some(model),
                 self.request_timeout,
-                || self.http.post(&url).bearer_auth(&self.api_key).json(&body),
+                || {
+                    self.apply_provider_headers(self.http.post(&url))
+                        .json(&body)
+                },
             )
             .await?;
         let reply: CompletionResponse = self.read_json(response, "ghost completion").await?;

@@ -174,17 +174,19 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
                 Ok(s) => s,
                 Err(m) => return ToolResult::error(&call.id, m),
             };
-            let replace_all = opt_bool(&args, &call.name, "replace_all")
-                .ok()
-                .flatten()
-                .unwrap_or(false);
+            let replace_all = match opt_bool(&args, &call.name, "replace_all") {
+                Ok(v) => v.unwrap_or(false),
+                Err(m) => return ToolResult::error(&call.id, m),
+            };
             let cas = fs::apply_edit_cas(
                 &ctx.root,
                 &call.id,
-                &path,
-                &old_str,
-                &new_str,
-                replace_all,
+                fs::EditRequest {
+                    path: &path,
+                    old_str: &old_str,
+                    new_str: &new_str,
+                    replace_all,
+                },
                 pending.as_ref().and_then(|s| s.precondition.as_ref()),
                 write_backup,
             );
@@ -284,8 +286,14 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
                     "workspace is untrusted; trust this workspace before running risky commands",
                 );
             }
-            let timeout_secs = opt_u64(&args, &call.name, "timeout_secs").ok().flatten();
-            let cwd = opt_str(&args, &call.name, "cwd").ok().flatten();
+            let timeout_secs = match opt_u64(&args, &call.name, "timeout_secs") {
+                Ok(v) => v,
+                Err(m) => return ToolResult::error(&call.id, m),
+            };
+            let cwd = match opt_str(&args, &call.name, "cwd") {
+                Ok(v) => v,
+                Err(m) => return ToolResult::error(&call.id, m),
+            };
             let classification = bash::classify_bash_command(&command);
             let res = bash::run_bash(ctx, &call.id, &command, timeout_secs, cwd.as_deref()).await;
             ctx.push_trace(ToolDecisionTrace::simple(

@@ -230,23 +230,22 @@ fn diff_range(old: &[&str], new: &[&str], span: Span, ops: &mut Vec<Op>, depth: 
     } else {
         // Anchors: lines that are unique on both sides and equal.
         let mut old_count: HashMap<&str, u32> = HashMap::new();
-        let mut new_count: HashMap<&str, u32> = HashMap::new();
         for line in &old[os..oe] {
             *old_count.entry(line).or_insert(0) += 1;
         }
-        for line in &new[ns..ne] {
-            *new_count.entry(line).or_insert(0) += 1;
+        let mut new_pos: HashMap<&str, Option<usize>> = HashMap::new();
+        for (j, line) in new.iter().enumerate().take(ne).skip(ns) {
+            new_pos
+                .entry(line)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(j));
         }
         let mut pairs: Vec<(usize, usize)> = Vec::new(); // (old_idx, new_idx)
         for (i, line) in old.iter().enumerate().take(oe).skip(os) {
-            if old_count.get(line) == Some(&1) && new_count.get(line) == Some(&1) {
-                // unique on both sides — the matching new index exists
-                let j = new[ns..ne]
-                    .iter()
-                    .position(|l| *l == *line)
-                    .expect("unique match")
-                    + ns;
-                pairs.push((i, j));
+            if old_count.get(line) == Some(&1) {
+                if let Some(Some(j)) = new_pos.get(line) {
+                    pairs.push((i, *j));
+                }
             }
         }
         // LIS over new indices (pairs are already ordered by old index).

@@ -1,6 +1,6 @@
 //! Redaction scrubbing, ID validation, JSONL tail recovery, and atomic file writes.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -247,19 +247,29 @@ pub(super) fn append_line(path: &Path, line: &[u8]) -> Result<(), SkarnError> {
     Ok(())
 }
 
-/// Write a file atomically: temp file, fsync, rename over the target.
+/// Write a file atomically: unique temp file, fsync, rename over the target.
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SkarnError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
     let parent = path
         .parent()
         .ok_or_else(|| SkarnError::Config(format!("path has no parent: {}", path.display())))?;
     fs::create_dir_all(parent)?;
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.to_path_buf().into_os_string();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}-{seq}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
     {
-        let mut file = File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(SkarnError::Io(error));
+        }
     }
     match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),

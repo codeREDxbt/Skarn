@@ -29,19 +29,47 @@ pub(crate) struct CasMutationResult {
     pub file_change: Option<skarn_decision::TurnFileChange>,
 }
 
+/// Exact-match replacement parameters for [`apply_edit_cas`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EditRequest<'a> {
+    pub path: &'a str,
+    pub old_str: &'a str,
+    pub new_str: &'a str,
+    pub replace_all: bool,
+}
+
+fn read_bounded_for_cas(resolved: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
+    let meta = match std::fs::metadata(resolved) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot read `{label}`: {err}")),
+    };
+    if meta.len() > MAX_READ_BYTES {
+        return Err(format!(
+            "`{label}` is {} bytes — over the 4MB cap",
+            meta.len()
+        ));
+    }
+    match std::fs::read(resolved) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("cannot read `{label}`: {err}")),
+    }
+}
+
 pub(crate) fn capture_file_precondition(
     resolved: &Path,
 ) -> Result<ExpectedFilePrecondition, String> {
-    match std::fs::read(resolved) {
-        Ok(bytes) => Ok(ExpectedFilePrecondition {
+    let label = skarn_fs::display_path(resolved);
+    match read_bounded_for_cas(resolved, &label)? {
+        Some(bytes) => Ok(ExpectedFilePrecondition {
             existed: true,
             sha256: Some(skarn_decision::sha256_bytes(&bytes)),
         }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ExpectedFilePrecondition {
+        None => Ok(ExpectedFilePrecondition {
             existed: false,
             sha256: None,
         }),
-        Err(err) => Err(format!("cannot read `{}`: {err}", resolved.display())),
     }
 }
 
@@ -50,11 +78,7 @@ fn verify_cas_precondition(
     rel: &str,
     expected: Option<&ExpectedFilePrecondition>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let live = match std::fs::read(resolved) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("cannot read `{rel}`: {err}")),
-    };
+    let live = read_bounded_for_cas(resolved, rel)?;
     if let Some(exp) = expected {
         match (&live, exp.existed) {
             (Some(bytes), true) => {
@@ -174,8 +198,15 @@ pub(crate) fn plan_edit(
             meta.len()
         ));
     }
-    let old =
-        String::from_utf8_lossy(&std::fs::read(&resolved).map_err(|e| e.to_string())?).into_owned();
+    let bytes = std::fs::read(&resolved).map_err(|e| e.to_string())?;
+    let old = std::str::from_utf8(&bytes)
+        .map_err(|_| {
+            format!(
+                "`{}` is not valid UTF-8 — refusing to edit to avoid corrupting binary/non-UTF-8 bytes",
+                rel_display(root, &resolved)
+            )
+        })?
+        .to_owned();
 
     let occurrences = old.matches(old_str).count();
     match occurrences {
@@ -199,6 +230,12 @@ pub(crate) fn plan_edit(
     } else {
         old.replacen(old_str, new_str, 1)
     };
+    if new_content.len() as u64 > MAX_READ_BYTES {
+        return Err(format!(
+            "edited content is {} bytes — over the 4MB write cap",
+            new_content.len()
+        ));
+    }
     let rel = rel_display(root, &resolved);
     let diff = unified_diff(&rel, &old, &new_content);
     Ok((rel, diff))
@@ -284,23 +321,37 @@ pub(crate) fn apply_edit(
     new_str: &str,
     replace_all: bool,
 ) -> ToolResult {
-    apply_edit_cas(root, id, path, old_str, new_str, replace_all, None, true).tool_result
+    apply_edit_cas(
+        root,
+        id,
+        EditRequest {
+            path,
+            old_str,
+            new_str,
+            replace_all,
+        },
+        None,
+        true,
+    )
+    .tool_result
 }
 
 /// CAS-protected `edit_file` apply: validates `expected` SHA-256 (when supplied)
 /// and `old_str` uniqueness, writes atomically via `.skarn-tmp-*` sibling + rename,
 /// and returns before/after bytes for `TurnCheckpointStore`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_edit_cas(
     root: &Path,
     id: &str,
-    path: &str,
-    old_str: &str,
-    new_str: &str,
-    replace_all: bool,
+    edit: EditRequest<'_>,
     expected: Option<&ExpectedFilePrecondition>,
     write_backup: bool,
 ) -> CasMutationResult {
+    let EditRequest {
+        path,
+        old_str,
+        new_str,
+        replace_all,
+    } = edit;
     let resolved = match resolve_rooted(root, path) {
         Ok(p) => p,
         Err(e) => {
@@ -310,6 +361,27 @@ pub(crate) fn apply_edit_cas(
             }
         }
     };
+    if let Err(e) = reject_secret(root, &resolved) {
+        return CasMutationResult {
+            tool_result: path_or_policy_error(id, e),
+            file_change: None,
+        };
+    }
+    if old_str.is_empty() {
+        return CasMutationResult {
+            tool_result: ToolResult::error(id, "old_str must not be empty"),
+            file_change: None,
+        };
+    }
+    if old_str == new_str {
+        return CasMutationResult {
+            tool_result: ToolResult::error(
+                id,
+                "old_str and new_str are identical — the edit would change nothing",
+            ),
+            file_change: None,
+        };
+    }
     let rel = rel_display(root, &resolved);
     if !resolved.is_file() {
         return CasMutationResult {
@@ -332,7 +404,20 @@ pub(crate) fn apply_edit_cas(
             }
         }
     };
-    let old = String::from_utf8_lossy(&before_bytes).into_owned();
+    let old = match std::str::from_utf8(&before_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return CasMutationResult {
+                tool_result: ToolResult::error(
+                    id,
+                    format!(
+                        "`{rel}` is not valid UTF-8 — refusing to edit to avoid corrupting binary/non-UTF-8 bytes"
+                    ),
+                ),
+                file_change: None,
+            }
+        }
+    };
     let occurrences = old.matches(old_str).count();
     if occurrences == 0 {
         return CasMutationResult {
@@ -361,6 +446,18 @@ pub(crate) fn apply_edit_cas(
     } else {
         old.replacen(old_str, new_str, 1)
     };
+    if new_content.len() as u64 > MAX_READ_BYTES {
+        return CasMutationResult {
+            tool_result: ToolResult::error(
+                id,
+                format!(
+                    "edited content is {} bytes — over the 4MB write cap",
+                    new_content.len()
+                ),
+            ),
+            file_change: None,
+        };
+    }
     match write_atomic_with_backup(&resolved, &new_content, write_backup) {
         Ok(backup) => CasMutationResult {
             tool_result: ToolResult {
@@ -411,6 +508,12 @@ pub(crate) fn apply_delete_cas(
             }
         }
     };
+    if let Err(e) = reject_secret(root, &resolved) {
+        return CasMutationResult {
+            tool_result: path_or_policy_error(id, e),
+            file_change: None,
+        };
+    }
     let rel = rel_display(root, &resolved);
     if same_path(&resolved, &canonical_root(root)) {
         return CasMutationResult {
@@ -557,10 +660,16 @@ fn write_atomic_with_backup(
         None
     };
     let tmp = temp_sibling(target);
+    #[cfg(unix)]
+    let existing_perms = std::fs::metadata(target).ok().map(|m| m.permissions());
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp)?;
+    #[cfg(unix)]
+    if let Some(perms) = existing_perms {
+        let _ = file.set_permissions(perms);
+    }
     if let Err(e) =
         std::io::Write::write_all(&mut file, content.as_bytes()).and_then(|()| file.sync_all())
     {

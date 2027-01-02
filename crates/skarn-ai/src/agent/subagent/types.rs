@@ -580,9 +580,12 @@ impl CancelToken {
 
     /// Resolve when cancelled (immediately when already set).
     pub async fn cancelled(&self) {
+        let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
-        self.inner.notify.notified().await;
+        notified.await;
     }
 }

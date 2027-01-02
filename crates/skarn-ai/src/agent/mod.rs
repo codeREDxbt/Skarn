@@ -19,12 +19,12 @@
 //! implementations build on these seams.
 
 pub mod plan;
-pub mod router;
-pub mod session;
-pub mod subagent;
-pub mod subagent_turn;
+pub(crate) mod router;
+pub(crate) mod session;
+pub(crate) mod subagent;
+pub(crate) mod subagent_turn;
 pub mod tools;
-pub mod turn;
+pub(crate) mod turn;
 
 // Re-exports of the Phase 5 surfaces (5c/5d consume these): the router
 // (5b), the loop (5c), the bash abort handle. The shared types' shapes
@@ -51,7 +51,6 @@ pub use session::{
     COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD, CONTEXT_COMPACTION_THRESHOLD_RATIO,
     MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE,
 };
-#[allow(unused_imports)]
 pub use subagent::{
     wait_tool_result, wait_tool_spec, ArtifactRef, CancelToken, ChildId, ChildOutcome, ChildState,
     CompletionDisposition, SpawnError, SpawnRequest, SubagentActivity, SubagentActivityKind,
