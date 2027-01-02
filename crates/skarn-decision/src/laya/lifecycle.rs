@@ -71,6 +71,8 @@ fn decode_hex_fixed<const N: usize>(hex_str: &str) -> Result<[u8; N], String> {
 fn validate_version_segment(version: &str) -> Result<&str, LayaError> {
     let trimmed = version.trim();
     if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed.ends_with('.')
         || trimmed.len() > 64
         || trimmed.contains("..")
         || trimmed.contains('/')
@@ -79,9 +81,9 @@ fn validate_version_segment(version: &str) -> Result<&str, LayaError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
-        return Err(LayaError::InvalidVersion(format!(
+        return Err(LayaError::InvalidVersion(crate::scrub_secrets(&format!(
             "unsafe version identifier: {version}"
-        )));
+        ))));
     }
     Ok(trimmed)
 }
@@ -211,8 +213,39 @@ impl LayaLifecycleManager {
             }
         };
 
-        let bytes = std::fs::read(&downloaded)
-            .map_err(|e| LayaError::io(format!("read staged artifact: {e}")))?;
+        if cancel.is_cancelled() {
+            let _ = std::fs::remove_file(&downloaded);
+            self.restore_or_fail_state("download cancelled");
+            return Err(LayaError::Cancelled);
+        }
+        let canon_staging = std::fs::canonicalize(&staging_dir)
+            .map_err(|e| LayaError::io(format!("canonicalize staging dir: {e}")))?;
+        let canon_downloaded = std::fs::canonicalize(&downloaded)
+            .map_err(|e| LayaError::io(format!("canonicalize staged artifact: {e}")))?;
+        if !crate::validator::is_within(&canon_staging, &canon_downloaded) {
+            self.restore_or_fail_state("downloaded artifact escaped staging dir");
+            return Err(LayaError::InvalidVersion(
+                "downloaded artifact path escapes staging directory".to_owned(),
+            ));
+        }
+
+        const MAX_LAYA_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+        let bytes = {
+            use std::io::Read as _;
+            let file = std::fs::File::open(&canon_downloaded)
+                .map_err(|e| LayaError::io(format!("read staged artifact: {e}")))?;
+            let mut buf = Vec::new();
+            file.take(MAX_LAYA_ARTIFACT_BYTES.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(|e| LayaError::io(format!("read staged artifact: {e}")))?;
+            if buf.len() as u64 > MAX_LAYA_ARTIFACT_BYTES {
+                let _ = std::fs::remove_file(&canon_downloaded);
+                self.restore_or_fail_state("artifact exceeded size limit");
+                return Err(LayaError::io("staged artifact exceeds maximum size limit"));
+            }
+            buf
+        };
+        let downloaded = canon_downloaded;
         self.set_state(LayaLifecycleState::Installing {
             progress_pct: 80,
             stage: "verifying sha256 and ed25519 signature".to_owned(),
@@ -286,13 +319,39 @@ impl LayaLifecycleManager {
             .map_err(|e| LayaError::io(format!("copy verified payload: {e}")))?;
         let _ = std::fs::remove_file(part_path);
 
-        std::fs::create_dir_all(&versions_dir)
-            .map_err(|e| LayaError::io(format!("create versions dir: {e}")))?;
-        if target_dir.exists() {
-            let _ = std::fs::remove_dir_all(&target_dir);
+        if let Err(err) = std::fs::create_dir_all(&versions_dir)
+            .map_err(|e| LayaError::io(format!("create versions dir: {e}")))
+        {
+            let _ = std::fs::remove_dir_all(&staged_dir);
+            self.restore_or_fail_state(&err.to_string());
+            return Err(err);
         }
-        std::fs::rename(&staged_dir, &target_dir)
-            .map_err(|e| LayaError::io(format!("promote version dir: {e}")))?;
+        // Preserve any existing target version directory until the replacement rename succeeds.
+        let backup_dir = staging_dir.join(format!("{version}.backup"));
+        let had_target = target_dir.exists();
+        if had_target {
+            if backup_dir.exists() {
+                let _ = std::fs::remove_dir_all(&backup_dir);
+            }
+            if let Err(e) = std::fs::rename(&target_dir, &backup_dir) {
+                let _ = std::fs::remove_dir_all(&staged_dir);
+                let err = LayaError::io(format!("back up existing version dir: {e}"));
+                self.restore_or_fail_state(&err.to_string());
+                return Err(err);
+            }
+        }
+        if let Err(e) = std::fs::rename(&staged_dir, &target_dir) {
+            if had_target {
+                let _ = std::fs::rename(&backup_dir, &target_dir);
+            }
+            let _ = std::fs::remove_dir_all(&staged_dir);
+            let err = LayaError::io(format!("promote version dir: {e}"));
+            self.restore_or_fail_state(&err.to_string());
+            return Err(err);
+        }
+        if had_target {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        }
 
         let prior = read_active_metadata(&self.root);
         let (previous_version, previous_profile, previous_digest) = match prior {
@@ -414,18 +473,48 @@ fn read_active_metadata(root: &Path) -> Option<LayaActiveMetadata> {
 }
 
 fn write_active_metadata(root: &Path, meta: &LayaActiveMetadata) -> Result<(), LayaError> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ACTIVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     std::fs::create_dir_all(root).map_err(|e| LayaError::io(format!("create laya root: {e}")))?;
     let json = serde_json::to_string_pretty(meta)
         .map_err(|e| LayaError::io(format!("serialize active.json: {e}")))?;
-    let tmp = root.join("active.json.tmp");
-    std::fs::write(&tmp, json.as_bytes())
-        .map_err(|e| LayaError::io(format!("write active.json.tmp: {e}")))?;
-    let target = root.join("active.json");
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = ACTIVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!(".active.json.tmp.{pid}.{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(LayaError::io(format!("create active.json temp: {err}"))),
+        }
+    };
+    let write_res = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(LayaError::io(format!("write active.json temp: {e}")));
     }
-    std::fs::rename(&tmp, &target)
-        .map_err(|e| LayaError::io(format!("commit active.json: {e}")))?;
+    let target = root.join("active.json");
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(LayaError::io(format!("commit active.json: {e}")));
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::File::open(root).and_then(|dir| dir.sync_all());
+    }
     Ok(())
 }
 

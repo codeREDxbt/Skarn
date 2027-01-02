@@ -17,11 +17,11 @@
 //! cannot deadlock the wait.
 //!
 //! Force is never used: `push` builds `refs/heads/<branch>:refs/heads/<branch>`
-//! and rejects force refspec syntax during branch-name validation.
+//! (an explicit non-forced refspec) and rejects `:` during branch-name validation.
 
 use crate::branch::validate_branch_name;
 use crate::merge::ConflictEntry;
-use crate::{branch_name, GitError, GitRepo};
+use crate::{checked_out_branch, GitError, GitRepo};
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -194,7 +194,7 @@ impl GitRepo {
     }
 
     fn require_current_branch(&self) -> Result<String, GitError> {
-        branch_name(&self.repo).ok_or_else(|| {
+        checked_out_branch(&self.repo).ok_or_else(|| {
             GitError::Other("a network operation needs a checked-out branch".to_owned())
         })
     }
@@ -212,7 +212,7 @@ impl GitRepo {
             }
             return Ok(name.to_owned());
         }
-        if let Some(branch) = branch_name(&self.repo) {
+        if let Some(branch) = checked_out_branch(&self.repo) {
             let key = format!("branch.{branch}.remote");
             if let Ok(remote) = self
                 .repo
@@ -277,9 +277,8 @@ impl GitRepo {
                     "--porcelain".to_owned(),
                     "--".to_owned(),
                     remote.to_owned(),
-                    // Explicit non-forced refspec. Branch validation already
-                    // rejects `:` / `+` / `^`, so this can never gain force
-                    // semantics.
+                    // Explicit non-forced refspec. Branch validation rejects
+                    // `:`, so this can never rewrite into a different refspec.
                     format!("refs/heads/{branch}:refs/heads/{branch}"),
                 ]);
             }
@@ -695,15 +694,29 @@ fn is_secret_key(key: &str) -> bool {
         "secret",
         "authorization",
         "api_key",
+        "api-key",
         "apikey",
         "access_token",
+        "bearer",
+        "credential",
+        "private_key",
     ]
     .iter()
     .any(|needle| key.contains(needle))
 }
 
 fn redact_token_prefixes(line: &str) -> String {
-    const PREFIXES: [&str; 5] = ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_"];
+    const PREFIXES: [&str; 9] = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "AIza",
+        "xoxb-",
+    ];
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while !rest.is_empty() {
@@ -876,5 +889,35 @@ mod tests {
             sanitize_remote_text("From github.com:org/repo\n * branch main -> FETCH_HEAD"),
             "From github.com:org/repo\n * branch main -> FETCH_HEAD"
         );
+    }
+
+    #[test]
+    fn sanitizer_redacts_extra_secret_keys_and_prefixes() {
+        assert!(!sanitize_remote_text("x-api-key=secretvalue123").contains("secretvalue123"));
+        assert!(!sanitize_remote_text("sk-abcdefghijklmnop").contains("abcdefghijklmnop"));
+        assert!(!sanitize_remote_text("AIzaFAKE1234567890").contains("FAKE1234567890"));
+        assert!(!sanitize_remote_text("ghr_1234567890").contains("1234567890"));
+        assert!(!sanitize_remote_text("xoxb-1234567890").contains("1234567890"));
+    }
+
+    #[test]
+    fn detached_head_is_rejected_for_network_branch_ops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut init_opts = git2::RepositoryInitOptions::new();
+        init_opts.initial_head("main").expect("initial_head");
+        let raw = git2::Repository::init_opts(dir.path(), &init_opts).expect("init");
+        let sig = git2::Signature::now("Test", "test@skarn.invalid").expect("sig");
+        let tree_id = raw.index().expect("index").write_tree().expect("tree");
+        let tree = raw.find_tree(tree_id).expect("find tree");
+        let oid = raw
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .expect("commit");
+        raw.set_head_detached(oid).expect("detach");
+        drop(tree);
+        drop(raw);
+
+        let repo = GitRepo::open(dir.path()).expect("open");
+        assert!(checked_out_branch(&repo.repo).is_none());
+        assert!(repo.require_current_branch().is_err());
     }
 }

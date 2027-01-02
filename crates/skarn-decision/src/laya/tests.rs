@@ -5,6 +5,7 @@ mod cases {
     use crate::providers::DecisionCancelToken;
     use crate::snapshot::sha256_bytes;
     use ed25519_dalek::{Signer, SigningKey};
+    use std::path::{Path, PathBuf};
 
     fn signed_bundle(payload: &[u8], seed: u8) -> (String, String, String) {
         let sk = SigningKey::from_bytes(&[seed; 32]);
@@ -173,5 +174,63 @@ mod cases {
         assert!(!dir.path().join("versions").exists());
         assert!(!dir.path().join("staging").exists());
         assert!(!dir.path().join("active.json").exists());
+    }
+
+    #[test]
+    fn rejects_dot_and_trailing_dot_versions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = LayaLifecycleManager::new(dir.path());
+        assert!(matches!(
+            mgr.install_dev_mock_version(".", LayaInstallProfile::Recommended),
+            Err(LayaError::InvalidVersion(_))
+        ));
+        assert!(matches!(
+            mgr.install_dev_mock_version("1.0.", LayaInstallProfile::Recommended),
+            Err(LayaError::InvalidVersion(_))
+        ));
+    }
+
+    #[test]
+    fn phase3b_security_invariants_hold() {
+        assert!(!crate::validator::is_simple_allowlisted_command(
+            "git branch -D main"
+        ));
+        assert!(!crate::validator::is_simple_allowlisted_command(
+            "git diff --output=/tmp/out"
+        ));
+        assert!(!crate::validator::is_simple_allowlisted_command(
+            "cargo check --manifest-path /x/Cargo.toml"
+        ));
+        assert!(!crate::validator::is_simple_allowlisted_command("ls /etc"));
+        assert!(!crate::validator::is_simple_allowlisted_command(
+            "echo %PATH%"
+        ));
+        assert!(crate::validator::is_simple_allowlisted_command(
+            "git branch --show-current"
+        ));
+        assert!(crate::validator::is_simple_allowlisted_command(
+            "git status"
+        ));
+        assert!(crate::validator::is_simple_allowlisted_command(
+            "cargo check --lib"
+        ));
+
+        assert!(crate::validator::is_secret_path(".env::$DATA"));
+        assert!(crate::validator::is_secret_path(".env "));
+        assert!(crate::validator::is_secret_path("keys/id_ed25519"));
+        assert_eq!(
+            crate::validator::de_verbatim(Path::new(r"\\?\Unc\srv\sh\a")),
+            PathBuf::from(r"\\srv\sh\a")
+        );
+
+        let err = crate::types::ValidationError::new(
+            "bad_gsk_1234567890",
+            "x-api-key=supersecretvalue",
+            "client_secret=verysecret",
+        );
+        assert!(!err.field.contains("supersecretvalue"));
+        assert!(!err.message.contains("verysecret"));
+        assert!(!crate::scrub_secrets("token gsk_abcdefghijkl").contains("gsk_abcdefghijkl"));
+        assert!(!crate::scrub_secrets("AKIAIOSFODNN7EXAMPLE").contains("AKIAIOSFODNN7EXAMPLE"));
     }
 }

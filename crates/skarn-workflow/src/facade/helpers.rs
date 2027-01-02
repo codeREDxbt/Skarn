@@ -163,6 +163,8 @@ pub(super) fn optional_number(
     }
 }
 
+const MAX_STRING_ARRAY_LEN: usize = 1024;
+
 pub(super) fn string_array(
     value: &JsValue,
     what: &str,
@@ -174,6 +176,12 @@ pub(super) fn string_array(
         });
     };
     let length = array_length(&object, ctx)?;
+    if length > MAX_STRING_ARRAY_LEN {
+        return Err(WorkflowError::LimitExceeded {
+            what: what.to_owned(),
+            limit: MAX_STRING_ARRAY_LEN,
+        });
+    }
     let mut out = Vec::with_capacity(length);
     for index in 0..length {
         let element = object

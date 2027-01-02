@@ -266,7 +266,9 @@ pub fn partial_effects(root: &Path, run_id: &RunId) -> Result<PartialEffects, Wo
     let spec = load_workflow_spec(root, run_id)?;
     let verified = load_verified(root, run_id).map_err(persistence_error)?;
     let scan = scan_journal(&verified.loaded.entries, &spec)?;
-    if !crate::effects::tool_effects_path(root, run_id).is_file()
+    let run_dir =
+        crate::journal::checked_run_dir(root, run_id, false).map_err(persistence_error)?;
+    if !run_dir.join(crate::effects::TOOL_EFFECTS_FILE).is_file()
         && scan
             .calls
             .values()

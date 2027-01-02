@@ -60,7 +60,15 @@ fn js_ask(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
             identity_of(&receiver, AGENT_NAME_KEY, ctx)?.ok_or_else(|| WorkflowError::Script {
                 message: "`ask` must be called as `agent(...).ask(...)`".to_owned(),
             })?;
-        let persona = identity_of(&receiver, AGENT_PERSONA_KEY, ctx)?;
+        // Resolve against the Rust-side registry so JS cannot spoof an
+        // unregistered name or forged `__wfAgentPersona` via `.call(...)`.
+        let registered = facade
+            .registered_agent(&name)
+            .ok_or_else(|| WorkflowError::Script {
+                message: "`ask` must be called on a handle returned by `agent(...)`".to_owned(),
+            })?;
+        let name = registered.name;
+        let persona = registered.persona;
 
         let (schema_json, instructions) = parse_ask_args(args, ctx)?;
         let schema = match &schema_json {

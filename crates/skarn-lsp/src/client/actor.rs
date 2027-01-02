@@ -40,7 +40,8 @@ impl Actor {
             .events
             .send(ClientEvent::Status(ServerStatus::Starting));
         if let Err(error) = self.send_initialize(&mut writer).await {
-            self.die(format!("initialize write failed: {error}")).await;
+            self.die(format!("{}: initialize write failed: {error}", self.name))
+                .await;
             return;
         }
         let mut handshake_deadline = Box::pin(tokio::time::sleep_until(
@@ -52,13 +53,12 @@ impl Actor {
         // (`select!` polls whichever branch is ready first).
         let mut deferred: Vec<Command> = Vec::new();
 
-        loop {
+        'run: loop {
             tokio::select! {
-                biased;
                 message = reader.next() => {
                     match message {
                         Err(error) => {
-                            self.die(format!("read failed: {error}")).await;
+                            self.die(format!("{}: read failed: {error}", self.name)).await;
                             break;
                         }
                         Ok(None) => {
@@ -75,7 +75,7 @@ impl Actor {
                             if initialized && !deferred.is_empty() {
                                 for command in deferred.drain(..) {
                                     if !self.apply_command(&mut writer, command).await {
-                                        return;
+                                        break 'run;
                                     }
                                 }
                             }
@@ -102,7 +102,7 @@ impl Actor {
                 }
                 // A server that never answers initialize is dead, not stuck.
                 _ = &mut handshake_deadline, if !initialized => {
-                    self.die("initialize timed out".into()).await;
+                    self.die(format!("{}: initialize timed out", self.name)).await;
                     break;
                 }
             }
@@ -132,7 +132,8 @@ impl Actor {
                 if let Err(error) =
                     write_message(writer, &jsonrpc::client_notification(&method, &params)).await
                 {
-                    self.die(format!("write failed: {error}")).await;
+                    self.die(format!("{}: write failed: {error}", self.name))
+                        .await;
                     return false;
                 }
             }
@@ -142,7 +143,7 @@ impl Actor {
                 reply,
             } => {
                 let id = self.next_id;
-                self.next_id += 1;
+                self.next_id = self.next_id.wrapping_add(1).max(1);
                 // A timed-out caller drops its reply receiver; prune those
                 // slots so a server that never answers cannot grow the table
                 // without bound.
@@ -154,7 +155,8 @@ impl Actor {
                     if let Some(reply) = self.pending.remove(&id) {
                         let _ = reply.send(Err(SkarnError::Lsp(format!("write failed: {error}"))));
                     }
-                    self.die(format!("write failed: {error}")).await;
+                    self.die(format!("{}: write failed: {error}", self.name))
+                        .await;
                     return false;
                 }
             }
@@ -186,15 +188,20 @@ impl Actor {
                                 ),
                             )
                             .await;
-                            let _ = self.events.send(ClientEvent::Status(ServerStatus::Ready));
                             if let Err(error) = notified {
-                                self.die(format!("write failed: {error}")).await;
+                                self.die(format!("{}: write failed: {error}", self.name))
+                                    .await;
                                 return false;
                             }
+                            let _ = self.events.send(ClientEvent::Status(ServerStatus::Ready));
                         }
                         Err(error) => {
-                            self.die(format!("initialize rejected: {}", error.describe()))
-                                .await;
+                            self.die(format!(
+                                "{}: initialize rejected: {}",
+                                self.name,
+                                error.describe()
+                            ))
+                            .await;
                             return false;
                         }
                     }
@@ -211,6 +218,9 @@ impl Actor {
                         SkarnError::Lsp(format!("server error: {}", error.describe()))
                     });
                     let _ = reply.send(outcome);
+                }
+                if self.pending.len() > 64 {
+                    self.pending.retain(|_, reply| !reply.is_closed());
                 }
             }
             Some(Incoming::ServerRequest { id, method, params }) => {
@@ -231,7 +241,8 @@ impl Actor {
                 if let Err(error) =
                     write_message(writer, &jsonrpc::client_response(&id, result)).await
                 {
-                    self.die(format!("write failed: {error}")).await;
+                    self.die(format!("{}: write failed: {error}", self.name))
+                        .await;
                     return false;
                 }
             }
@@ -295,16 +306,22 @@ impl Actor {
     }
 
     async fn graceful_exit(&mut self, writer: &mut Box<dyn AsyncWrite + Unpin + Send>) {
-        // Best-effort polite shutdown: request, notification, then make sure
-        // the process is gone (the §5.6 restart path also lands here).
-        let _ = write_message(
-            writer,
-            &jsonrpc::client_request(self.next_id, "shutdown", &Value::Null),
+        // Best-effort polite shutdown with bounded writes so a hung server
+        // with a full stdin pipe cannot prevent `kill_child()` from running.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_message(
+                writer,
+                &jsonrpc::client_request(self.next_id, "shutdown", &Value::Null),
+            ),
         )
         .await;
-        let _ = write_message(
-            writer,
-            &jsonrpc::client_notification(lsp_types::notification::Exit::METHOD, &Value::Null),
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_message(
+                writer,
+                &jsonrpc::client_notification(lsp_types::notification::Exit::METHOD, &Value::Null),
+            ),
         )
         .await;
         self.kill_child().await;

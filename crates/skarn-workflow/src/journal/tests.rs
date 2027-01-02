@@ -440,4 +440,21 @@ mod cases {
         assert_eq!(text.lines().count(), 2, "{text:?}");
         assert!(text.ends_with('\n'));
     }
+
+    #[test]
+    fn malformed_known_kind_entry_is_reported_and_skipped_by_resume_plan() {
+        let workspace = TempWorkspace::new();
+        let run_id = "run-bad-payload";
+        let path = workspace.journal_file(run_id);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &path,
+            "{\"seq\":1,\"kind\":\"phase_started\",\"payload\":{}}\n",
+        )
+        .expect("write");
+        let loaded = Journal::load(workspace.path(), workspace.run(run_id)).expect("load");
+        assert!(loaded.is_damaged());
+        assert_eq!(loaded.next_seq(), 2);
+        assert!(loaded.resume_plan().phases().is_empty());
+    }
 }

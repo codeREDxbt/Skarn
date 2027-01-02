@@ -50,12 +50,13 @@ pub(super) struct Manager {
     event_tx: UnboundedSender<LspEvent>,
     pub(super) config: LspManagerConfig,
     pub(super) docs: HashMap<PathBuf, Doc>,
-    pub(super) sessions: HashMap<LanguageId, LspClient>,
+    pub(super) sessions: HashMap<LanguageId, (u64, LspClient)>,
+    next_session_id: u64,
     /// Languages whose "server missing" toast was already sent (one-time).
     pub(super) missing_notified: HashSet<LanguageId>,
-    /// The single bus all client actors report on (tagged by language).
-    client_rx: UnboundedReceiver<(LanguageId, ClientEvent)>,
-    pub(super) client_tx: UnboundedSender<(LanguageId, ClientEvent)>,
+    /// The single bus all client actors report on (tagged by language and session id).
+    client_rx: UnboundedReceiver<(LanguageId, u64, ClientEvent)>,
+    pub(super) client_tx: UnboundedSender<(LanguageId, u64, ClientEvent)>,
     /// Paths with a pending debounced `didChange`.
     pending_changes: HashSet<PathBuf>,
     /// The debounce timer; reset to `SLEEP_NEVER` while idle.
@@ -82,6 +83,7 @@ impl Manager {
             config,
             docs: HashMap::new(),
             sessions: HashMap::new(),
+            next_session_id: 0,
             missing_notified: HashSet::new(),
             client_rx,
             client_tx,
@@ -94,6 +96,15 @@ impl Manager {
         }
     }
 
+    pub(super) fn alloc_session_id(&mut self) -> u64 {
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+        self.next_session_id
+    }
+
+    pub(super) fn session_client(&self, language: LanguageId) -> Option<&LspClient> {
+        self.sessions.get(&language).map(|(_, client)| client)
+    }
+
     pub(super) async fn run(mut self, mut effect_rx: UnboundedReceiver<LspEffect>) {
         loop {
             tokio::select! {
@@ -104,8 +115,8 @@ impl Manager {
                     }
                 }
                 event = self.client_rx.recv() => {
-                    if let Some((language, event)) = event {
-                        self.handle_client_event(language, event);
+                    if let Some((language, session_id, event)) = event {
+                        self.handle_client_event(language, session_id, event);
                     }
                 }
                 _ = &mut self.debounce_sleep => {
@@ -119,7 +130,7 @@ impl Manager {
             }
         }
         // Graceful exit: every server gets shutdown + exit (best effort).
-        for client in self.sessions.values() {
+        for (_, client) in self.sessions.values() {
             client.shutdown();
         }
     }
@@ -143,7 +154,7 @@ impl Manager {
         };
         self.ensure_session(language).await;
         let version = 0;
-        if let Some(client) = self.sessions.get(&language) {
+        if let Some(client) = self.session_client(language) {
             let _ = client
                 .did_open(&path_to_uri(&path), language.as_str(), &text, version)
                 .await;
@@ -193,7 +204,7 @@ impl Manager {
                 sent_text,
                 ..
             } = doc.clone_map();
-            if let Some(client) = self.sessions.get(&language) {
+            if let Some(client) = self.session_client(language) {
                 let _ = client
                     .did_change(&path_to_uri(&path), &sent_text, version)
                     .await;
@@ -211,7 +222,7 @@ impl Manager {
             Some(doc) => (doc.language, doc.sent_text.clone()),
             None => return,
         };
-        if let Some(client) = self.sessions.get(&language) {
+        if let Some(client) = self.session_client(language) {
             let _ = client.did_save(&path_to_uri(path), &text).await;
         }
     }
@@ -220,7 +231,7 @@ impl Manager {
         self.pending_changes.remove(path);
         let language = self.docs.remove(path).map(|doc| doc.language);
         if let Some(language) = language {
-            if let Some(client) = self.sessions.get(&language) {
+            if let Some(client) = self.session_client(language) {
                 let _ = client.did_close(&path_to_uri(path)).await;
             }
         }
@@ -266,7 +277,7 @@ impl Manager {
         let Some(language) = self.docs.get(&path).map(|doc| doc.language) else {
             return;
         };
-        let Some(client) = self.sessions.get(&language).cloned() else {
+        let Some(client) = self.session_client(language).cloned() else {
             return;
         };
         let Some(text) = self.docs.get(&path).map(|doc| doc.text.clone()) else {
@@ -318,7 +329,11 @@ impl Manager {
         });
     }
 
-    fn handle_client_event(&mut self, language: LanguageId, event: ClientEvent) {
+    fn handle_client_event(&mut self, language: LanguageId, session_id: u64, event: ClientEvent) {
+        // Ignore stale events from a superseded session after manual/auto restart.
+        if self.sessions.get(&language).map(|(id, _)| *id) != Some(session_id) {
+            return;
+        }
         match event {
             ClientEvent::Status(status) => {
                 let dead_reason = match &status {

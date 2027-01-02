@@ -23,18 +23,27 @@ use super::{
     TIER2_CLOUD_MAX_DEADLINE_MS, TIER2_MAX_DEADLINE_MS,
 };
 
+pub(super) struct EvalContext<'a> {
+    pub(super) request: &'a DecisionRequest,
+    pub(super) tier1_proposal: Option<DecisionResult>,
+    pub(super) state_reader: &'a dyn WorkspaceStateReader,
+    pub(super) policy_store: &'a ScopedPolicyStore,
+    pub(super) approval: Option<ApprovalResponse>,
+    pub(super) executor: Option<&'a dyn ActionExecutor>,
+    pub(super) cancel: &'a DecisionCancelToken,
+}
+
 impl DecisionOrchestrator {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn evaluate_internal(
-        &self,
-        request: &DecisionRequest,
-        tier1_proposal: Option<DecisionResult>,
-        state_reader: &dyn WorkspaceStateReader,
-        policy_store: &ScopedPolicyStore,
-        approval: Option<ApprovalResponse>,
-        executor: Option<&dyn ActionExecutor>,
-        cancel: &DecisionCancelToken,
-    ) -> DecisionOutcome {
+    pub(super) async fn evaluate_internal(&self, ctx: EvalContext<'_>) -> DecisionOutcome {
+        let EvalContext {
+            request,
+            tier1_proposal,
+            state_reader,
+            policy_store,
+            approval,
+            executor,
+            cancel,
+        } = ctx;
         let started = Instant::now();
         let trace_id = format!("trace-{}", Uuid::new_v4());
         let mut fsm = DecisionFsm::new();
@@ -200,9 +209,10 @@ impl DecisionOrchestrator {
             candidate_tiers.push(ExecutionTier::Tier3GeneralLlm);
 
             let mut eligible_providers: Vec<Arc<dyn DecisionProvider>> = Vec::new();
+            let enforce_local_only = request.snapshot.local_only || state_reader.local_only();
             for p in self.ordered_providers() {
                 candidate_providers.push(p.id().to_owned());
-                if request.snapshot.local_only && p.locality() == ProviderLocality::Cloud {
+                if enforce_local_only && p.locality() == ProviderLocality::Cloud {
                     privacy_blocked_cloud = true;
                     continue;
                 }
@@ -248,6 +258,14 @@ impl DecisionOrchestrator {
             let mut settled: Option<(ValidatedDecision, String, PolicyVerdict)> = None;
 
             for (idx, provider) in eligible_providers.iter().take(max_attempts).enumerate() {
+                // Re-check live privacy mode before every hop so a mid-flight toggle
+                // to local-only blocks subsequent cloud providers.
+                if (request.snapshot.local_only || state_reader.local_only())
+                    && provider.locality() == ProviderLocality::Cloud
+                {
+                    privacy_blocked_cloud = true;
+                    continue;
+                }
                 hop_count = (idx as u8) + 1;
                 provider_id = Some(provider.id().to_owned());
                 model_id = None;
@@ -260,7 +278,35 @@ impl DecisionOrchestrator {
                 } else {
                     TIER2_MAX_DEADLINE_MS
                 };
-                let deadline = Duration::from_millis(request.deadline_ms.clamp(1, max_deadline_ms));
+                let total_budget =
+                    Duration::from_millis(request.deadline_ms.clamp(1, max_deadline_ms));
+                let elapsed = started.elapsed();
+                if elapsed >= total_budget {
+                    selected_tier = ExecutionTier::Tier3GeneralLlm;
+                    let _ = fsm.transition(DecisionPhase::Escalated);
+                    return build_outcome(
+                        DecisionPhase::Escalated,
+                        selected_tier,
+                        candidate_tiers,
+                        candidate_providers,
+                        provider_id,
+                        model_id,
+                        hop_count,
+                        privacy_blocked_cloud,
+                        "tier2_deadline_exhausted".to_owned(),
+                        calibrated_threshold,
+                        raw_confidence,
+                        usage,
+                        candidate_probabilities,
+                        &fsm,
+                        None,
+                        Vec::new(),
+                        None,
+                        None,
+                        false,
+                    );
+                }
+                let deadline = total_budget - elapsed;
                 let infer_res = tokio::select! {
                     _ = cancel.cancelled() => Err(ProviderError::Cancelled),
                     res = tokio::time::timeout(deadline, provider.decide(request, cancel)) => match res {
@@ -301,7 +347,6 @@ impl DecisionOrchestrator {
                             continue;
                         }
                         selected_tier = ExecutionTier::Tier3GeneralLlm;
-                        hop_count = MAX_DECISION_HOPS;
                         let _ = fsm.transition(DecisionPhase::Escalated);
                         return build_outcome(
                             DecisionPhase::Escalated,
@@ -395,7 +440,6 @@ impl DecisionOrchestrator {
 
             let Some((validated, used_id, verdict)) = settled else {
                 selected_tier = ExecutionTier::Tier3GeneralLlm;
-                hop_count = MAX_DECISION_HOPS;
                 let _ = fsm.transition(DecisionPhase::Escalated);
                 return build_outcome(
                     DecisionPhase::Escalated,

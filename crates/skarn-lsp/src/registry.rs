@@ -191,7 +191,7 @@ fn resolve_server(
 
 /// `which`-style PATH lookup (pure `std`, no new dependency).
 pub fn find_on_path(binary: &str) -> Option<String> {
-    let path_var = std::env::var("PATH").ok()?;
+    let path_var = std::env::var_os("PATH")?;
     find_in_dirs(binary, std::env::split_paths(&path_var))
 }
 
@@ -202,15 +202,27 @@ pub fn find_in_dirs(binary: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Op
     for dir in dirs {
         for name in &candidates {
             let candidate = dir.join(name);
-            // `std` can't portably check the execute bit; a regular file
-            // with the right name is the practical signal (the spawn
-            // surfaces a real error if it isn't runnable).
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate.to_string_lossy().into_owned());
             }
         }
     }
     None
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 /// The file names a lookup probes, in preference order.
@@ -376,6 +388,18 @@ mod tests {
         assert_eq!(disabled.resolve(LanguageId::TypeScript), None);
     }
 
+    fn set_test_exec(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).expect("chmod 0755");
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
     #[test]
     fn resolve_falls_back_to_path_lookup_with_stdio_arg() {
         let dir = temp_dir("fallback");
@@ -386,6 +410,7 @@ mod tests {
             "typescript-language-server"
         });
         std::fs::write(&ts_server, b"stub").expect("write stub");
+        set_test_exec(&ts_server);
 
         let registry =
             LspRegistry::new(LspServerPaths::default()).with_search_dirs(vec![dir.clone()]);
@@ -406,11 +431,13 @@ mod tests {
     fn find_in_dirs_matches_windows_exe_spelling() {
         let dir = temp_dir("exe");
         std::fs::create_dir_all(&dir).expect("mkdir");
-        std::fs::write(dir.join("rust-analyzer.exe"), b"stub").expect("write stub");
+        let exe = dir.join("rust-analyzer.exe");
+        std::fs::write(&exe, b"stub").expect("write stub");
+        set_test_exec(&exe);
 
         assert_eq!(
             find_in_dirs("rust-analyzer", std::iter::once(dir.clone())),
-            Some(dir.join("rust-analyzer.exe").to_string_lossy().into_owned())
+            Some(exe.to_string_lossy().into_owned())
         );
         // Directory ordering: first matching dir wins.
         let empty = temp_dir("exe-empty");

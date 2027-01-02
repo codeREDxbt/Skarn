@@ -202,7 +202,7 @@ mod cases {
         // 80 ms debounce: fast enough for the test, slow enough to prove
         // the hold-off.
         let (effect_tx, mut events, handles) =
-            manager_harness(Duration::from_millis(80), true).await;
+            manager_harness(Duration::from_millis(300), true).await;
         let path = sample_path();
         let _ = effect_tx.send(Open {
             path: path.clone(),

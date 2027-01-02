@@ -189,12 +189,12 @@ fn build_tree_with_deadline(
             continue; // the root itself
         }
         let depth = entry.depth();
+        while stack.len() > depth {
+            stack.pop();
+        }
         if arena.len() >= max_nodes || depth > max_depth || Instant::now() >= deadline {
             capped = true;
             break;
-        }
-        while stack.len() > depth {
-            stack.pop();
         }
         if stack.len() != depth {
             // Walker invariant broken (never observed with `ignore`); skip
@@ -213,7 +213,9 @@ fn build_tree_with_deadline(
         if let Some(&parent) = stack.last() {
             arena[parent].children.push(idx);
         }
-        stack.push(idx);
+        if is_dir {
+            stack.push(idx);
+        }
     }
     if capped {
         // Mark the cut point and the root: the UI then shows "load more"
@@ -472,18 +474,33 @@ pub type FsResult<T> = Result<T, FsError>;
 /// A file name that can be joined onto a directory without escaping it.
 fn validate_name(name: &str) -> FsResult<()> {
     if name.trim().is_empty() {
-        Err(FsError::InvalidName("name is empty".to_owned()))
-    } else if name == "." || name == ".." {
-        Err(FsError::InvalidName(
-            "`{name}` is not a valid name".to_owned(),
-        ))
-    } else if name.contains('/') || name.contains('\\') {
-        Err(FsError::InvalidName(format!(
-            "name must not contain path separators: `{name}`"
-        )))
-    } else {
-        Ok(())
+        return Err(FsError::InvalidName("name is empty".to_owned()));
     }
+    if name == "." || name == ".." {
+        return Err(FsError::InvalidName(format!(
+            "`{name}` is not a valid name"
+        )));
+    }
+    if name.contains('/') || name.contains('\\') || name.chars().any(char::is_control) {
+        return Err(FsError::InvalidName(format!(
+            "name must not contain path separators or control characters: `{name}`"
+        )));
+    }
+    if cfg!(windows) && name.contains(':') {
+        return Err(FsError::InvalidName(format!(
+            "name must not contain drive or stream separator `:`: `{name}`"
+        )));
+    }
+    let mut comps = Path::new(name).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(FsError::InvalidName(format!(
+            "`{name}` is not a valid name"
+        )));
+    }
+    Ok(())
 }
 
 /// Create an empty file in `parent`. Fails if the name is invalid or the
@@ -491,13 +508,14 @@ fn validate_name(name: &str) -> FsResult<()> {
 pub fn create_file(parent: &Path, name: &str) -> FsResult<PathBuf> {
     validate_name(name)?;
     let path = parent.join(name);
-    if path.exists() {
-        return Err(FsError::PathExists(path));
-    }
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)?;
+        .open(&path)
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::AlreadyExists => FsError::PathExists(path.clone()),
+            _ => FsError::Io(err),
+        })?;
     Ok(path)
 }
 
@@ -506,10 +524,10 @@ pub fn create_file(parent: &Path, name: &str) -> FsResult<PathBuf> {
 pub fn create_dir(parent: &Path, name: &str) -> FsResult<PathBuf> {
     validate_name(name)?;
     let path = parent.join(name);
-    if path.exists() {
-        return Err(FsError::PathExists(path));
-    }
-    std::fs::create_dir(&path)?;
+    std::fs::create_dir(&path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::AlreadyExists => FsError::PathExists(path.clone()),
+        _ => FsError::Io(err),
+    })?;
     Ok(path)
 }
 
@@ -525,11 +543,17 @@ pub fn rename(from: &Path, new_name: &str) -> FsResult<PathBuf> {
     if to == from {
         return Ok(to); // renaming to itself is a no-op
     }
-    if !from.exists() {
-        return Err(FsError::PathNotFound(from.to_path_buf()));
+    match std::fs::symlink_metadata(from) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(FsError::PathNotFound(from.to_path_buf()));
+        }
+        Err(err) => return Err(FsError::Io(err)),
     }
-    if to.exists() {
-        return Err(FsError::PathExists(to));
+    match std::fs::symlink_metadata(&to) {
+        Ok(_) => return Err(FsError::PathExists(to)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(FsError::Io(err)),
     }
     std::fs::rename(from, &to)?;
     Ok(to)
@@ -980,5 +1004,17 @@ mod tests {
         assert!(err.to_string().contains("invalid file name"));
         let err: FsError = std::io::Error::other("boom").into();
         assert!(err.to_string().contains("io error"));
+    }
+
+    #[test]
+    fn validate_name_formats_dot_and_rejects_control_chars() {
+        let err = validate_name(".").expect_err("dot rejected");
+        assert!(err.to_string().contains("`.`"), "unexpected: {err}");
+        assert!(validate_name("a\0b").is_err());
+        assert!(validate_name("a\nb").is_err());
+        if cfg!(windows) {
+            assert!(validate_name("C:evil").is_err());
+            assert!(validate_name("foo:bar").is_err());
+        }
     }
 }

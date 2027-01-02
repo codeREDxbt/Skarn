@@ -52,17 +52,45 @@ pub fn parse_header(buf: &[u8]) -> Result<Option<(usize, usize)>, io::Error> {
         }
         return Ok(None);
     };
-    let header = String::from_utf8_lossy(&buf[..end]);
+    if end > MAX_HEADER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LSP header exceeds 16 KiB",
+        ));
+    }
+    let header = std::str::from_utf8(&buf[..end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "LSP header is not valid UTF-8"))?;
     let mut content_length = None;
     for line in header.split("\r\n") {
+        if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed LSP header: bare CR/LF inside header line",
+            ));
+        }
         let Some((name, value)) = line.split_once(':') else {
             continue; // blank/malformed lines are skipped, not fatal
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
-            let length = value
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| invalid_header(line))?;
+            if content_length.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed LSP header: duplicate Content-Length",
+                ));
+            }
+            let trimmed = value.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("malformed LSP header: invalid Content-Length in {line:?}"),
+                ));
+            }
+            let length = trimmed.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("malformed LSP header: Content-Length overflow in {line:?}"),
+                )
+            })?;
             if length > MAX_BODY_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -75,7 +103,7 @@ pub fn parse_header(buf: &[u8]) -> Result<Option<(usize, usize)>, io::Error> {
     }
     match content_length {
         Some(length) => Ok(Some((length, end + HEADER_END.len()))),
-        None => Err(invalid_header(&header)),
+        None => Err(invalid_header(header)),
     }
 }
 
@@ -85,19 +113,22 @@ pub fn try_extract_message(buf: &mut Vec<u8>) -> io::Result<Option<Value>> {
     let Some((body_len, header_len)) = parse_header(buf)? else {
         return Ok(None);
     };
-    if buf.len() < header_len + body_len {
+    let total = header_len
+        .checked_add(body_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "LSP message length overflow"))?;
+    if buf.len() < total {
         return Ok(None);
     }
-    let body: Vec<u8> = buf
-        .drain(..header_len + body_len)
-        .skip(header_len)
-        .collect();
-    let message = serde_json::from_slice(&body).map_err(|error| {
+    let message = serde_json::from_slice(&buf[header_len..total]).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid JSON body: {error}"),
         )
     })?;
+    buf.drain(..total);
+    if buf.is_empty() && buf.capacity() > 1024 * 1024 {
+        buf.shrink_to(64 * 1024);
+    }
     Ok(Some(message))
 }
 
@@ -217,14 +248,31 @@ mod tests {
         // Split the whole stream at every offset: the reader must reassemble
         // all three messages regardless of where the reads break.
         for split in 0..stream.len() {
-            let mut reader = MessageReader::new(&stream[..]);
+            let (first, second) = stream.split_at(split);
+            let chained = tokio::io::AsyncReadExt::chain(first, second);
+            let mut reader = MessageReader::new(chained);
             let mut got = Vec::new();
             while let Some(message) = reader.next().await.expect("read") {
                 got.push(message);
             }
-            let _ = split;
             assert_eq!(got, values, "split at {split}");
         }
+    }
+
+    #[test]
+    fn rejects_oversized_duplicate_and_signed_headers() {
+        let mut oversized = vec![b'X'; MAX_HEADER_BYTES + 1];
+        oversized.extend_from_slice(b"\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(parse_header(&oversized).is_err());
+
+        let dup = b"Content-Length: 2\r\nContent-Length: 5\r\n\r\n{}";
+        assert!(parse_header(dup).is_err());
+
+        let signed = b"Content-Length: +2\r\n\r\n{}";
+        assert!(parse_header(signed).is_err());
+
+        let bare_lf = b"X-Foo: bar\nContent-Length: 2\r\n\r\n{}";
+        assert!(parse_header(bare_lf).is_err());
     }
 
     #[tokio::test]

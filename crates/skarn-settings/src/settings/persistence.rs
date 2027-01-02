@@ -22,7 +22,7 @@ impl Settings {
     /// the file (see [`Settings::load_from`]) and returns the `Config` error
     /// the caller should toast.
     pub fn load() -> Result<Settings, SkarnError> {
-        let new_path = Settings::default_path();
+        let new_path = settings_dir()?.join(SETTINGS_FILE_NAME);
         let old_path = legacy_settings_dir_if_active().map(|dir| dir.join(SETTINGS_FILE_NAME));
         load_from_with_legacy_fallback(&new_path, old_path.as_deref())
     }
@@ -47,13 +47,17 @@ impl Settings {
             .unwrap_or(0);
         if version != u64::from(SCHEMA_VERSION) {
             // ARCHITECTURE.md §8.1: "run a migration (or wipe with a toast)".
-            // We wipe: delete the unusable file and rewrite the defaults so
-            // the next load is clean, then surface the toast-able error.
-            let _ = std::fs::remove_file(path);
-            let _ = Settings::default().save_to(path);
-            return Err(SkarnError::Config(format!(
-                "settings schema version {version} is unsupported; settings were wiped and reset to defaults"
-            )));
+            // Atomically replace the unusable file with defaults (never delete
+            // before write) so a failed rewrite cannot lose the file.
+            let msg = match Settings::default().save_to(path) {
+                Ok(()) => format!(
+                    "settings schema version {version} is unsupported; settings were wiped and reset to defaults"
+                ),
+                Err(err) => format!(
+                    "settings schema version {version} is unsupported; failed to rewrite defaults: {err}"
+                ),
+            };
+            return Err(SkarnError::Config(msg));
         }
 
         let mut settings: Settings = serde_json::from_value(value).map_err(|e| {
@@ -102,7 +106,8 @@ impl Settings {
 
     /// Save to `%APPDATA%\skarn\settings.json` (atomic).
     pub fn save(&self) -> Result<(), SkarnError> {
-        self.save_to(&Settings::default_path())
+        let path = settings_dir()?.join(SETTINGS_FILE_NAME);
+        self.save_to(&path)
     }
 
     /// Save to an explicit path, atomically: create parent dirs if needed,
@@ -155,6 +160,7 @@ fn load_from_readonly(path: &Path) -> Result<Option<Settings>, SkarnError> {
     let mut settings: Settings = serde_json::from_value(value)
         .map_err(|e| SkarnError::Config(format!("settings file does not match the schema: {e}")))?;
     settings.sanitize_scoped_grants();
+    settings.sanitize_trusted_workspaces();
     settings.plane_binaries.sanitize();
     settings.plane_install_root =
         sanitize_plane_install_root(settings.plane_install_root.as_deref());
@@ -168,8 +174,10 @@ pub fn load_from_with_legacy_fallback(
     new_path: &Path,
     old_path: Option<&Path>,
 ) -> Result<Settings, SkarnError> {
-    if new_path.exists() {
-        return Settings::load_from(new_path);
+    match std::fs::read_to_string(new_path) {
+        Ok(_) => return Settings::load_from(new_path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(SkarnError::Io(err)),
     }
     if let Some(legacy) = old_path {
         if let Some(settings) = load_from_readonly(legacy)? {

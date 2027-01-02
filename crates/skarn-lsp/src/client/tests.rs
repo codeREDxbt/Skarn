@@ -232,9 +232,21 @@ mod cases {
         let result = handle.await.expect("join");
         assert!(matches!(result, Err(SkarnError::Lsp(_))), "got {result:?}");
 
-        // After death, new calls fail instead of silently no-op'ing.
-        let error = client.notify("textDocument/didOpen", json!({})).await;
-        assert!(error.is_err(), "calls on a dead client must fail");
+        // After death, new calls fail once the actor finishes tearing down.
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if client
+                    .notify("textDocument/didOpen", json!({}))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "calls on a dead client must fail");
     }
 
     /// A server that accepts a request but never answers must time out with a
@@ -349,13 +361,25 @@ mod cases {
     async fn spawned_servers_do_not_inherit_the_gateway_key() {
         use tokio::io::AsyncReadExt;
 
+        struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (name, prev) in &self.0 {
+                    match prev {
+                        Some(val) => std::env::set_var(name, val),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+
         let spec = if cfg!(windows) {
             ServerSpec {
                 name: "env-probe".into(),
                 program: "cmd.exe".into(),
                 args: vec![
                     "/C".into(),
-                    "echo SKARN=%SKARN_API_KEY% SELORA=%SELORA_API_KEY%".into(), // skarn-v1-migration-compat
+                    "echo MARKER SKARN=%SKARN_API_KEY% SELORA=%SELORA_API_KEY% OPENAI=%OPENAI_API_KEY%".into(), // skarn-v1-migration-compat
                 ],
             }
         } else {
@@ -364,27 +388,43 @@ mod cases {
                 program: "sh".into(),
                 args: vec![
                     "-c".into(),
-                    "printf '%s|%s' \"$SKARN_API_KEY\" \"$SELORA_API_KEY\"".into(), // skarn-v1-migration-compat
+                    "printf 'MARKER %s|%s|%s' \"$SKARN_API_KEY\" \"$SELORA_API_KEY\" \"$OPENAI_API_KEY\"".into(), // skarn-v1-migration-compat
                 ],
             }
         };
 
-        // Simulate both keys sitting in the desktop process's environment...
-        std::env::set_var("SKARN_API_KEY", "sk-live-skarn-secret");
-        std::env::set_var("SELORA_API_KEY", "sk-live-do-not-leak"); // skarn-v1-migration-compat
-        let launched = spawn_process(&spec).expect("spawn the env probe");
+        let launched = {
+            static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let _restore = EnvRestore(vec![
+                ("SKARN_API_KEY", std::env::var_os("SKARN_API_KEY")),
+                ("SELORA_API_KEY", std::env::var_os("SELORA_API_KEY")), // skarn-v1-migration-compat
+                ("OPENAI_API_KEY", std::env::var_os("OPENAI_API_KEY")),
+            ]);
+            // Simulate all three keys sitting in the desktop process's environment.
+            std::env::set_var("SKARN_API_KEY", "sk-live-skarn-secret");
+            std::env::set_var("SELORA_API_KEY", "sk-live-do-not-leak"); // skarn-v1-migration-compat
+            std::env::set_var("OPENAI_API_KEY", "sk-live-openai-secret");
+            spawn_process(&spec).expect("spawn the env probe")
+        };
         let mut reader = launched.reader;
         let mut output = Vec::new();
-        let _ =
-            tokio::time::timeout(Duration::from_secs(10), reader.read_to_end(&mut output)).await;
+        tokio::time::timeout(Duration::from_secs(10), reader.read_to_end(&mut output))
+            .await
+            .expect("env probe timed out")
+            .expect("env probe read failed");
         drop(launched.child);
-        std::env::remove_var("SKARN_API_KEY");
-        std::env::remove_var("SELORA_API_KEY"); // skarn-v1-migration-compat
 
-        // ...the child must never see either.
+        // ...the child must never see any of them, and must actually have run.
         let text = String::from_utf8_lossy(&output);
         assert!(
-            !text.contains("sk-live-skarn-secret") && !text.contains("sk-live-do-not-leak"),
+            text.contains("MARKER"),
+            "probe produced unexpected output: {text:?}"
+        );
+        assert!(
+            !text.contains("sk-live-skarn-secret")
+                && !text.contains("sk-live-do-not-leak")
+                && !text.contains("sk-live-openai-secret"),
             "the gateway key leaked into a language server's env: {text:?}"
         );
     }
@@ -417,9 +457,21 @@ mod cases {
         let exit = fake.next_seen().await;
         assert_eq!(exit["method"], "exit");
         // The actor exits without a Dead event (the app is closing too);
-        // the observable contract is that the handle is dead afterwards.
-        let error = client.notify("textDocument/didOpen", json!({})).await;
-        assert!(error.is_err(), "calls after shutdown must fail");
+        // poll briefly until the channel closes on multi-core CI runners.
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if client
+                    .notify("textDocument/didOpen", json!({}))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "calls after shutdown must fail");
     }
 
     #[test]

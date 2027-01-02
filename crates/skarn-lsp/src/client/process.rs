@@ -33,6 +33,10 @@ fn strip_key_env(command: &mut tokio::process::Command) {
 /// `kill_on_drop(true)` means a torn-down runtime (app exit, panic) reaps
 /// the server instead of orphaning rust-analyzer / typescript-language-server.
 pub fn spawn_process(spec: &ServerSpec) -> Result<LaunchedServer, SkarnError> {
+    #[cfg(windows)]
+    if is_batch_script(&spec.program) {
+        validate_batch_inputs(&spec.program, &spec.args)?;
+    }
     let mut command = server_command(&spec.program, &spec.args);
     command
         .stdin(std::process::Stdio::piped())
@@ -92,6 +96,20 @@ fn is_batch_script(program: &str) -> bool {
         .is_some_and(|extension| {
             extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
         })
+}
+
+/// Reject characters that `cmd.exe /C` expands or interprets even inside
+/// double quotes (`\0`, `\r`, `\n`, `"`, `%`, `!`).
+#[cfg(windows)]
+fn validate_batch_inputs(program: &str, args: &[String]) -> Result<(), SkarnError> {
+    for value in std::iter::once(program).chain(args.iter().map(String::as_str)) {
+        if value.contains(['\0', '\r', '\n', '"', '%', '!']) {
+            return Err(SkarnError::Lsp(
+                "Windows batch LSP command or argument contains unsafe cmd.exe characters".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One `cmd.exe /C` command line: the quoted script path plus its args,

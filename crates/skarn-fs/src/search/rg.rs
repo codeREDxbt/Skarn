@@ -4,10 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::builtin::{bounded_hit, byte_to_char, read_bounded_line};
+use super::builtin::{advance_byte_to_char, bounded_hit, read_bounded_line};
 use super::json::{lookup, Json};
 use super::types::{MatchSpan, SearchCancel, SearchError, SearchHit};
-use super::{MAX_HITS, MAX_RG_RECORD_BYTES, MAX_TOTAL_HIT_BYTES};
+use super::{MAX_HITS, MAX_HIT_LINE_CHARS, MAX_RG_RECORD_BYTES, MAX_TOTAL_HIT_BYTES};
+
+const MAX_RG_STDERR_BYTES: u64 = 64 * 1024;
+const RG_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Apply `CREATE_NO_WINDOW` to background `rg` subprocesses on Windows.
 /// `skarn-fs` does not depend on `skarn-core` to keep the crate graph minimal.
@@ -57,8 +60,9 @@ pub(super) fn run_rg(
     run_rg_source(root, source, cancel, deadline)
 }
 
-/// Kills the child on drop (cancellation, early error, or panic). Killing an
-/// already-exited child is a harmless no-op.
+/// Kills and attempts to reap the child on drop (cancellation, early error, or
+/// panic). Never holds the mutex across a blocking wait so the watchdog cannot
+/// deadlock against teardown.
 struct ChildKiller {
     child: Arc<Mutex<Child>>,
     finished: Arc<AtomicBool>,
@@ -69,7 +73,54 @@ impl Drop for ChildKiller {
         self.finished.store(true, Ordering::Relaxed);
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
+            let _ = child.try_wait();
         }
+    }
+}
+
+fn kill_and_reap(
+    child: &Arc<Mutex<Child>>,
+    timeout: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    if let Ok(mut guard) = child.lock() {
+        let _ = guard.kill();
+    }
+    wait_bounded(child, timeout)
+}
+
+fn wait_bounded(
+    child: &Arc<Mutex<Child>>,
+    timeout: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let polled = {
+            let mut guard = child
+                .lock()
+                .map_err(|_| std::io::Error::other("ripgrep child lock poisoned"))?;
+            guard.try_wait()
+        }?;
+        if let Some(status) = polled {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            if let Ok(mut guard) = child.lock() {
+                let _ = guard.kill();
+                return guard.try_wait().and_then(|opt| {
+                    opt.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "ripgrep child did not exit within teardown timeout",
+                        )
+                    })
+                });
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "ripgrep child did not exit within teardown timeout",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -113,17 +164,23 @@ pub(super) fn run_rg_source(
         .take()
         .ok_or_else(|| SearchError::Rg("ripgrep produced no stdout pipe".into()))?;
     let stderr = child.stderr.take();
-    // Drain stderr concurrently: a full pipe would block rg's exit.
-    let stderr_reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+    // Drain stderr concurrently with a hard byte cap: a full pipe would block
+    // rg's exit, and an unbounded read risks OOM.
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let _stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(stderr) = stderr {
+            let _ = std::io::Read::read_to_end(
+                &mut std::io::Read::take(stderr, MAX_RG_STDERR_BYTES),
+                &mut buf,
+            );
         }
-        text
+        let _ = stderr_tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
 
     let child = Arc::new(Mutex::new(child));
     let finished = Arc::new(AtomicBool::new(false));
+    let timed_out_flag = Arc::new(AtomicBool::new(false));
     let killer = ChildKiller {
         child: Arc::clone(&child),
         finished: Arc::clone(&finished),
@@ -132,10 +189,14 @@ pub(super) fn run_rg_source(
     let watchdog = {
         let child = Arc::clone(&child);
         let finished = Arc::clone(&finished);
+        let timed_out_flag = Arc::clone(&timed_out_flag);
         let cancel = cancel.clone();
         std::thread::spawn(move || {
             while !finished.load(Ordering::Relaxed) {
                 if cancel.is_cancelled() || Instant::now() >= deadline {
+                    if !cancel.is_cancelled() {
+                        timed_out_flag.store(true, Ordering::Relaxed);
+                    }
                     if let Ok(mut child) = child.lock() {
                         let _ = child.kill();
                     }
@@ -153,12 +214,16 @@ pub(super) fn run_rg_source(
     let mut hits = Vec::new();
     let mut total_bytes = 0usize;
     let mut capped = false;
+    let mut read_aborted = false;
     loop {
         let read = read_bounded_line(&mut reader, &mut record, MAX_RG_RECORD_BYTES);
         let overflow = match read {
             Ok(None) => break,
-            Ok(Some(overflow)) => overflow,
-            Err(_) => break, // the child died; classified after the wait
+            Ok(Some((overflow, _))) => overflow,
+            Err(_) => {
+                read_aborted = true;
+                break; // the child died; classified after the wait
+            }
         };
         if cancel.is_cancelled() {
             break;
@@ -166,7 +231,10 @@ pub(super) fn run_rg_source(
         if overflow {
             continue; // an unrepresentable record: skip it
         }
-        if let Some(hit) = parse_rg_line(&String::from_utf8_lossy(&record)) {
+        let Ok(line) = std::str::from_utf8(&record) else {
+            continue; // skip non-UTF-8 record
+        };
+        if let Some(hit) = parse_rg_line(line) {
             let hit = bounded_hit(hit);
             total_bytes = total_bytes.saturating_add(hit.line_text.len());
             hits.push(hit);
@@ -176,17 +244,28 @@ pub(super) fn run_rg_source(
             }
         }
     }
-    let status = child
-        .lock()
-        .map_err(|_| SearchError::Rg("ripgrep child lock poisoned".into()))?
-        .wait()?;
+    // Close stdout immediately so a capped/cancelled child cannot stall on a full pipe.
+    drop(reader);
+    let status = if capped || cancel.is_cancelled() || read_aborted {
+        kill_and_reap(&child, RG_TEARDOWN_TIMEOUT)?
+    } else {
+        wait_bounded(
+            &child,
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(RG_TEARDOWN_TIMEOUT),
+        )?
+    };
     drop(killer); // release the watchdog; the child is already reaped
     let _ = watchdog.join();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    // Bounded stderr wait so a grandchild inheriting the stderr pipe cannot hang us.
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default();
     if cancel.is_cancelled() {
         return Err(SearchError::Cancelled);
     }
-    let timed_out = Instant::now() >= deadline;
+    let timed_out = timed_out_flag.load(Ordering::Relaxed);
     // rg exits 1 for "no matches" (a normal outcome); anything other than
     // 0/1 is a real failure to surface (no silent fallback — PLAN.md §8).
     // A deliberate kill after a cap (hits, bytes, deadline) is not a failure.
@@ -229,18 +308,42 @@ pub(super) fn parse_rg_line(line: &str) -> Option<SearchHit> {
     // Display text: trim the trailing newline rg includes in `lines`.
     let line_text = line_text.trim_end_matches(['\r', '\n']);
     let mut spans = Vec::new();
+    let mut cursor_byte = 0usize;
+    let mut cursor_char = 0usize;
     for submatch in submatches {
         let Some(fields) = submatch.as_object() else {
             continue;
         };
         let (Some(start), Some(end)) = (
-            lookup(fields, "start").and_then(Json::as_u64),
-            lookup(fields, "end").and_then(Json::as_u64),
+            lookup(fields, "start")
+                .and_then(Json::as_u64)
+                .and_then(|n| usize::try_from(n).ok()),
+            lookup(fields, "end")
+                .and_then(Json::as_u64)
+                .and_then(|n| usize::try_from(n).ok()),
         ) else {
             continue;
         };
-        if let Some(span) = byte_span_to_char_span(line_text, start, end) {
-            spans.push(span);
+        if end <= start {
+            continue;
+        }
+        let Some(c_start) =
+            advance_byte_to_char(line_text, start, &mut cursor_byte, &mut cursor_char)
+        else {
+            continue;
+        };
+        if c_start >= MAX_HIT_LINE_CHARS {
+            break;
+        }
+        let Some(c_end) = advance_byte_to_char(line_text, end, &mut cursor_byte, &mut cursor_char)
+        else {
+            continue;
+        };
+        if c_end > c_start {
+            spans.push(MatchSpan {
+                start: c_start,
+                end: c_end,
+            });
         }
     }
     if spans.is_empty() {
@@ -265,13 +368,14 @@ fn json_text(value: Option<&Json>) -> Option<&str> {
 }
 
 /// Convert rg's byte span over `line` into a char span.
+#[cfg(test)]
 pub(super) fn byte_span_to_char_span(line: &str, start: u64, end: u64) -> Option<MatchSpan> {
     let start = usize::try_from(start).ok()?;
     let end = usize::try_from(end).ok()?;
     if end <= start {
         return None;
     }
-    let start = byte_to_char(line, start)?;
-    let end = byte_to_char(line, end)?;
+    let start = super::builtin::byte_to_char(line, start)?;
+    let end = super::builtin::byte_to_char(line, end)?;
     (end > start).then_some(MatchSpan { start, end })
 }

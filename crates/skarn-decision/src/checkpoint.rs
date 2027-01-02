@@ -144,7 +144,16 @@ impl TurnCheckpointStore {
     fn load_blob(&self, sha256: &str) -> Result<Vec<u8>, CheckpointError> {
         let path = self.blob_path(sha256)?;
         match std::fs::read(&path) {
-            Ok(bytes) => Ok(bytes),
+            Ok(bytes) => {
+                let actual = sha256_bytes(&bytes);
+                if actual != sha256 {
+                    return Err(CheckpointError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("checkpoint blob digest mismatch for {sha256}"),
+                    )));
+                }
+                Ok(bytes)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(CheckpointError::MissingBlob {
                     sha256: sha256.to_owned(),

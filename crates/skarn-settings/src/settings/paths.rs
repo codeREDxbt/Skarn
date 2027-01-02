@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use skarn_core::SkarnError;
 
@@ -49,12 +50,15 @@ pub fn project_basename(path: &Path) -> String {
 pub fn normalize_workspace_path(path: &Path) -> PathBuf {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = resolved.to_string_lossy();
-    let stripped = strip_verbatim_str(&raw);
+    let stripped = strip_verbatim_cow(&raw);
     let trimmed = stripped.trim().trim_end_matches(['/', '\\']);
     #[cfg(windows)]
     {
         // Keep bare drive roots like `C:\` valid.
-        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        if trimmed.len() == 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+        {
             return PathBuf::from(format!("{trimmed}\\"));
         }
         PathBuf::from(trimmed.replace('/', "\\"))
@@ -68,16 +72,37 @@ pub fn normalize_workspace_path(path: &Path) -> PathBuf {
     }
 }
 
-fn strip_verbatim_str(raw: &str) -> &str {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        let _ = rest;
-        // Preserve UNC roots safely by leaving prefix stripping for drive paths
-        raw
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest
-    } else {
-        raw
+fn strip_verbatim_cow(raw: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'\\'
+        })
+        .map(|r| &r[4..])
+    {
+        return Cow::Owned(format!(r"\\{rest}"));
     }
+    if let Some(rest) = raw
+        .strip_prefix("//?/")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'/'
+        })
+        .map(|r| &r[4..])
+    {
+        return Cow::Owned(format!("//{rest}"));
+    }
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(raw)
 }
 
 pub(super) fn normalize_workspace_key(path: &Path) -> String {
@@ -86,11 +111,11 @@ pub(super) fn normalize_workspace_key(path: &Path) -> String {
 }
 
 pub(super) fn normalize_project_key(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let stripped = strip_verbatim_cow(raw.trim());
+    let trimmed = stripped.trim_end_matches(['/', '\\']);
     #[cfg(windows)]
     {
-        let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-        stripped.replace('/', "\\").to_ascii_lowercase()
+        trimmed.replace('/', "\\").to_ascii_lowercase()
     }
     #[cfg(not(windows))]
     {
@@ -114,10 +139,13 @@ pub(super) fn normalize_project_key(raw: &str) -> String {
     }
 }
 
+static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Persist `bytes` to `path` atomically: create missing parent directories,
-/// write and sync a sibling temporary file in the same directory, and perform
-/// a replace-safe atomic replacement of `path`. Temporary files are cleaned up
-/// automatically on failure.
+/// create a unique sibling temp file (`create_new`, PID+seq, mode `0o600` on
+/// Unix), write and `sync_all`, drop the handle, rename onto `path` (with
+/// bounded Windows sharing-violation retry), and `sync_all` the parent
+/// directory on Unix. Temporary files are removed on any failure.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SkarnError> {
     if path.file_name().is_none() {
         return Err(SkarnError::Config(
@@ -130,29 +158,59 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SkarnError> {
     };
     std::fs::create_dir_all(parent)?;
 
-    let mut temp = tempfile::Builder::new()
-        .prefix(".skarn-tmp-")
-        .tempfile_in(parent)?;
-    temp.as_file_mut().write_all(bytes)?;
-    temp.as_file().sync_all()?;
+    let pid = std::process::id();
+    let (temp_path, mut file) = loop {
+        let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".skarn-tmp-{pid}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(SkarnError::Io(err)),
+        }
+    };
 
-    let mut pending = temp;
-    for attempt in 0..4 {
-        match pending.persist(path) {
-            Ok(_) => return Ok(()),
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(SkarnError::Io(err));
+    }
+
+    let mut attempt = 0u8;
+    loop {
+        match std::fs::rename(&temp_path, path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+                }
+                return Ok(());
+            }
             Err(err) => {
-                // On Windows, transient sharing violations from AV/indexers can occur on replace.
-                let is_sharing_violation = err.error.raw_os_error() == Some(32);
-                if is_sharing_violation && attempt < 3 {
-                    pending = err.file;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                #[cfg(windows)]
+                let retryable = matches!(err.raw_os_error(), Some(32) | Some(5));
+                #[cfg(not(windows))]
+                let retryable = false;
+                if retryable && attempt < 3 {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
                     continue;
                 }
-                return Err(SkarnError::Io(err.error));
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(SkarnError::Io(err));
             }
         }
     }
-    unreachable!("loop returns on Ok or Err")
 }
 
 static WARNED_LEGACY_ENVS: std::sync::OnceLock<
@@ -213,7 +271,8 @@ fn copy_dir_no_overwrite(src: &Path, dst: &Path) -> Result<(), SkarnError> {
         if file_type.is_dir() {
             copy_dir_no_overwrite(&src_path, &dst_path)?;
         } else if file_type.is_file() && !dst_path.exists() {
-            std::fs::copy(&src_path, &dst_path)?;
+            let bytes = std::fs::read(&src_path)?;
+            write_atomic(&dst_path, &bytes)?;
         }
     }
     Ok(())
@@ -246,19 +305,18 @@ pub fn migrate_legacy_settings_dir(old_dir: &Path, new_dir: &Path) -> Result<boo
 /// Pure resolution of the settings directory, parameterized for tests (env
 /// vars are process-global and tests run in parallel threads, so the pure
 /// form takes both inputs explicitly).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(super) fn settings_dir_from(
     override_dir: Option<String>,
     appdata: Option<String>,
 ) -> Result<PathBuf, SkarnError> {
     // Test / embedding override wins over %APPDATA%.
-    if let Some(dir) = override_dir {
-        if !dir.trim().is_empty() {
-            return Ok(PathBuf::from(dir));
-        }
+    if let Some(dir) = override_dir.filter(|v| !v.trim().is_empty()) {
+        return Ok(PathBuf::from(dir.trim()));
     }
     appdata
-        .map(|base| Path::new(&base).join(CONFIG_DIR))
+        .filter(|v| !v.trim().is_empty())
+        .map(|base| Path::new(base.trim()).join(CONFIG_DIR))
         .ok_or_else(|| {
             SkarnError::Config(format!(
                 "the APPDATA environment variable is not set; cannot locate the {CONFIG_DIR} settings directory"
@@ -267,16 +325,14 @@ pub(super) fn settings_dir_from(
 }
 
 /// Pure XDG config directory resolver for non-Windows hosts (parameterized for tests).
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(not(windows), test))]
 pub(super) fn settings_dir_from_xdg(
     override_dir: Option<String>,
     xdg_config_home: Option<String>,
     home: Option<String>,
 ) -> Result<PathBuf, SkarnError> {
-    if let Some(dir) = override_dir {
-        if !dir.trim().is_empty() {
-            return Ok(PathBuf::from(dir));
-        }
+    if let Some(dir) = override_dir.filter(|v| !v.trim().is_empty()) {
+        return Ok(PathBuf::from(dir.trim()));
     }
     if let Some(xdg) = xdg_config_home.filter(|v| !v.trim().is_empty()) {
         return Ok(Path::new(xdg.trim()).join(CONFIG_DIR));

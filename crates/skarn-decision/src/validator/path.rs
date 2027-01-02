@@ -4,16 +4,36 @@ use crate::types::ValidationError;
 
 use super::MAX_PATH_LEN;
 
-/// Strip Windows' `\\?\` or `\\?\UNC\` verbatim prefix.
+/// Strip Windows' `\\?\` or `\\?\UNC\` verbatim prefix (and forward-slash /
+/// case-insensitive `unc` equivalents).
 pub fn de_verbatim(path: &Path) -> PathBuf {
     let s = path.as_os_str().to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'\\'
+        })
+        .map(|r| &r[4..])
+    {
+        return PathBuf::from(format!(r"\\{rest}"));
     }
+    if let Some(rest) = s
+        .strip_prefix("//?/")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'/'
+        })
+        .map(|r| &r[4..])
+    {
+        return PathBuf::from(format!("//{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
 }
 
 /// Canonicalize `root` (resolving symlinks/junctions) and strip Windows `\\?\`.
@@ -77,15 +97,23 @@ pub fn rel_display(root: &Path, path: &Path) -> String {
 
 pub fn is_secret_path(path: &str) -> bool {
     path.replace('\\', "/").split('/').any(|part| {
-        let name = part.to_ascii_lowercase();
+        // Strip Windows Alternate Data Streams (`::$DATA`) and trailing dots/spaces.
+        let base = part.split(':').next().unwrap_or(part);
+        let name = base.trim_end_matches(['.', ' ']).to_ascii_lowercase();
         name == ".env"
             || name.starts_with(".env.")
             || name.ends_with(".pem")
             || name.ends_with(".key")
             || name.ends_with(".p12")
             || name.ends_with(".pfx")
+            || name.ends_with(".jks")
+            || name.ends_with(".keystore")
+            || name.ends_with(".kdbx")
             || name == ".npmrc"
             || name == ".pypirc"
+            || name == ".netrc"
+            || name == "id_rsa"
+            || name == "id_ed25519"
             || name.contains("credential")
             || name.contains("secret")
             || name.contains("password")
@@ -121,7 +149,7 @@ pub fn resolve_rooted(root: &Path, user: &str) -> Result<PathBuf, ValidationErro
     let canon_root = canonical_root(root);
     let raw = Path::new(user);
 
-    // Reject Windows drive-relative paths like `C:foo` or verbatim prefixes with escapes.
+    // Reject Windows drive-relative paths like `C:foo`, alternate data streams, or verbatim escapes.
     let has_prefix = raw.components().any(|c| matches!(c, Component::Prefix(_)));
     let has_root_dir = raw.components().any(|c| matches!(c, Component::RootDir));
     if has_prefix && !has_root_dir {
@@ -129,6 +157,18 @@ pub fn resolve_rooted(root: &Path, user: &str) -> Result<PathBuf, ValidationErro
             "path_escape",
             "path",
             format!("drive-relative path `{user}` is not permitted"),
+        ));
+    }
+    if cfg!(windows)
+        && raw.components().any(|c| match c {
+            Component::Normal(part) => part.to_string_lossy().contains(':'),
+            _ => false,
+        })
+    {
+        return Err(ValidationError::new(
+            "path_escape",
+            "path",
+            format!("path `{user}` must not contain stream separator `:`"),
         ));
     }
 
@@ -181,25 +221,38 @@ pub fn resolve_rooted(root: &Path, user: &str) -> Result<PathBuf, ValidationErro
                 }
                 return Ok(resolved);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match probe.file_name() {
-                Some(name) => {
-                    tail.push(name.to_os_string());
-                    if !probe.pop() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Reject dangling symlinks (whose target may lie outside root
+                // and would be created/overwritten on write).
+                if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+                    if meta.file_type().is_symlink() {
+                        return Err(ValidationError::new(
+                            "symlink_escape",
+                            "path",
+                            format!("path `{user}` traverses a dangling symlink"),
+                        ));
+                    }
+                }
+                match probe.file_name() {
+                    Some(name) => {
+                        tail.push(name.to_os_string());
+                        if !probe.pop() {
+                            return Err(ValidationError::new(
+                                "path_resolve_error",
+                                "path",
+                                format!("cannot resolve path `{user}`: {err}"),
+                            ));
+                        }
+                    }
+                    None => {
                         return Err(ValidationError::new(
                             "path_resolve_error",
                             "path",
                             format!("cannot resolve path `{user}`: {err}"),
-                        ));
+                        ))
                     }
                 }
-                None => {
-                    return Err(ValidationError::new(
-                        "path_resolve_error",
-                        "path",
-                        format!("cannot resolve path `{user}`: {err}"),
-                    ))
-                }
-            },
+            }
             Err(err) => {
                 return Err(ValidationError::new(
                     "path_resolve_error",

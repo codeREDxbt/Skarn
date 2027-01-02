@@ -1,7 +1,7 @@
 //! Durable append writer and strict tail-repair journal loader.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -106,6 +106,8 @@ pub(crate) struct VerifiedJournal {
 ///
 /// # Errors
 /// Invalid run id, an untrusted path, an IO failure, or interior damage.
+const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+
 pub(crate) fn load_verified(
     workspace: &Path,
     run_id: &RunId,
@@ -114,8 +116,22 @@ pub(crate) fn load_verified(
     let dir = checked_run_dir(workspace, run_id, false)?;
     let path = dir.join(JOURNAL_FILE);
     check_file(&path)?;
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
+    let bytes = match fs::File::open(&path) {
+        Ok(file) => {
+            let mut buf = Vec::new();
+            file.take(MAX_JOURNAL_BYTES.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(|source| JournalError::Read {
+                    path: path.clone(),
+                    source,
+                })?;
+            if buf.len() as u64 > MAX_JOURNAL_BYTES {
+                return Err(JournalError::Unsafe(format!(
+                    "journal exceeds {MAX_JOURNAL_BYTES}-byte cap"
+                )));
+            }
+            buf
+        }
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(source) => return Err(JournalError::Read { path, source }),
     };
@@ -151,6 +167,7 @@ pub struct JournalWriter {
     file: File,
     journal: Journal,
     next_seq: u64,
+    poisoned: bool,
 }
 
 impl JournalWriter {
@@ -169,20 +186,30 @@ impl JournalWriter {
         ensure_skarn_gitignored(workspace);
 
         let path = dir.join(JOURNAL_FILE);
+        let existed = fs::symlink_metadata(&path).is_ok();
         let verified = load_verified(workspace, &run_id)?;
         let bytes = verified.bytes;
         let prefix = verified.prefix;
         let tail_is_torn = verified.tail_is_torn;
         let next_seq = verified.loaded.next_seq();
         let entries = verified.loaded.entries;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|source| JournalError::Open {
-                path: path.clone(),
-                source,
-            })?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path).map_err(|source| JournalError::Open {
+            path: path.clone(),
+            source,
+        })?;
+        if !existed {
+            #[cfg(unix)]
+            {
+                let _ = File::open(&dir).and_then(|d| d.sync_all());
+            }
+        }
         if tail_is_torn {
             let repair = OpenOptions::new()
                 .write(true)
@@ -205,6 +232,7 @@ impl JournalWriter {
             // A complete final record without a newline must not glue to an append.
             (&file)
                 .write_all(b"\n")
+                .and_then(|()| file.sync_data())
                 .map_err(|source| JournalError::Open {
                     path: path.clone(),
                     source,
@@ -218,6 +246,7 @@ impl JournalWriter {
                 entries,
             },
             next_seq,
+            poisoned: false,
         })
     }
 
@@ -281,27 +310,28 @@ impl JournalWriter {
     }
 
     fn write_entry(&mut self, entry: JournalEntry) -> Result<u64, JournalError> {
+        if self.poisoned {
+            return Err(JournalError::Unsafe(
+                "journal writer is poisoned after a prior write error; reopen to repair".into(),
+            ));
+        }
         let seq = entry.seq;
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
-        self.file
+        let result = self
+            .file
             .write_all(line.as_bytes())
-            .map_err(|source| JournalError::Append {
+            .and_then(|()| self.file.flush())
+            // `flush` on a File is a no-op; durability is the sync. A workflow
+            // step is orders of magnitude slower than this fsync.
+            .and_then(|()| self.file.sync_data());
+        if let Err(source) = result {
+            self.poisoned = true;
+            return Err(JournalError::Append {
                 path: self.path.clone(),
                 source,
-            })?;
-        self.file.flush().map_err(|source| JournalError::Append {
-            path: self.path.clone(),
-            source,
-        })?;
-        // `flush` on a File is a no-op; durability is the sync. A workflow
-        // step is orders of magnitude slower than this fsync.
-        self.file
-            .sync_data()
-            .map_err(|source| JournalError::Append {
-                path: self.path.clone(),
-                source,
-            })?;
+            });
+        }
 
         self.journal.entries.push(entry);
         self.next_seq = seq.saturating_add(1);

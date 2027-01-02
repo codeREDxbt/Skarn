@@ -167,6 +167,14 @@ impl Schema {
     /// A human-readable message when the schema itself is malformed. The
     /// caller turns that into [`crate::WorkflowError::InvalidSchema`].
     pub fn parse(value: &Value) -> Result<Self, String> {
+        Self::parse_depth(value, 0)
+    }
+
+    fn parse_depth(value: &Value, depth: usize) -> Result<Self, String> {
+        const MAX_SCHEMA_DEPTH: usize = 32;
+        if depth > MAX_SCHEMA_DEPTH {
+            return Err(format!("schema nesting exceeds {MAX_SCHEMA_DEPTH} levels"));
+        }
         let object = value
             .as_object()
             .ok_or_else(|| "the `type` argument must be an object literal".to_owned())?;
@@ -193,7 +201,7 @@ impl Schema {
             None => {}
             Some(Value::Object(props)) => {
                 for (key, child) in props {
-                    properties.insert(key.clone(), Self::parse(child)?);
+                    properties.insert(key.clone(), Self::parse_depth(child, depth + 1)?);
                 }
             }
             Some(_) => return Err("`properties` must be an object".to_owned()),
@@ -215,7 +223,7 @@ impl Schema {
 
         let items = match object.get("items") {
             None => None,
-            Some(child) => Some(Box::new(Self::parse(child)?)),
+            Some(child) => Some(Box::new(Self::parse_depth(child, depth + 1)?)),
         };
 
         let enum_values = match object.get("enum") {
@@ -431,5 +439,14 @@ mod tests {
     fn empty_schema_accepts_anything() {
         let schema = parsed(json!({ "description": "free-form" }));
         assert!(schema.validate(&json!({ "anything": [1, 2, 3] })).is_ok());
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_depth() {
+        let mut nested = json!({ "type": "string" });
+        for _ in 0..40 {
+            nested = json!({ "type": "array", "items": nested });
+        }
+        assert!(Schema::parse(&nested).is_err());
     }
 }
