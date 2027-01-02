@@ -655,8 +655,18 @@ mod tests {
         );
 
         // Verify open_terminal_ready_with_command exits Overview mode into Terminal tool mode.
+        // Pre-seed a stub terminal buffer so TestScheduler never spawns a live OS PTY reader (L-006).
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| {
+                b.terminals
+                    .push(crate::runtime_bridge::TerminalSessionBuffer::new(
+                        "stub-term".into(),
+                        "sh".into(),
+                        ".".into(),
+                        80,
+                        24,
+                    ));
+                b.active_terminal_id = Some("stub-term".into());
                 b.inspector_open = true;
                 b.inspector_overview_mode = true;
                 b.overview_popover_open = true;
