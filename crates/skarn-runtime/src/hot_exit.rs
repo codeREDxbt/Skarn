@@ -157,8 +157,10 @@ pub struct Restore {
     /// The desktop restore only consumes the buffers (it already knows the
     /// root it asked about); the field stays part of the public shape for
     /// callers that report where a snapshot came from.
+    #[cfg(test)]
     pub workspace_root: PathBuf,
     /// Snapshot timestamp, Unix milliseconds. Same note as `workspace_root`.
+    #[cfg(test)]
     pub saved_at_unix_ms: u64,
     /// Buffers whose disk file still exists.
     pub buffers: Vec<HotExitBuffer>,
@@ -400,7 +402,9 @@ pub fn restore(app_data_dir: &Path, workspace_root: &Path) -> HotExitResult<Opti
     }
 
     Ok(Some(Restore {
+        #[cfg(test)]
         workspace_root: recorded_root,
+        #[cfg(test)]
         saved_at_unix_ms: snapshot.saved_at_unix_ms,
         buffers,
         missing_files,

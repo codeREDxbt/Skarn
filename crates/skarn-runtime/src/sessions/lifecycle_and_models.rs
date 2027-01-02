@@ -133,6 +133,8 @@ impl SessionEngine {
                         Vec::new(),
                         Vec::new(),
                     );
+                } else {
+                    session.revision = session.revision.wrapping_add(1);
                 }
                 session.updated_at = skarn_ai::now_millis();
             }
@@ -227,6 +229,7 @@ impl SessionEngine {
                         );
                     }
                 }
+                session.revision = session.revision.wrapping_add(1);
                 session.updated_at = skarn_ai::now_millis();
             }
         }

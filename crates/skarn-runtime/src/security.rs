@@ -1,6 +1,4 @@
-use skarn_protocol::{
-    validate_external_url, validate_workspace_relative_path, ProtocolValidationError,
-};
+use skarn_protocol::{validate_workspace_relative_path, ProtocolValidationError};
 use std::path::{Path, PathBuf};
 
 /// Workspace path guard used by the workspace adapter.
@@ -21,11 +19,6 @@ pub fn resolve_workspace_path(
     } else {
         Err(ProtocolValidationError::InvalidWorkspacePath)
     }
-}
-
-/// External URL guard retained for link-opening commands.
-pub fn validate_external(value: &str) -> Result<(), ProtocolValidationError> {
-    validate_external_url(value)
 }
 
 #[cfg(test)]

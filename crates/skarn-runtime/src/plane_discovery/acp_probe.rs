@@ -107,22 +107,12 @@ pub async fn probe_antigravity_acp_in_cwd(
 }
 
 /// Run a bounded, zero-LLM-token ACP JSON-RPC probe using caller-provided full `launch_args`
-/// (e.g. `["acp", "--gemini-dir", ...]` for `agy`, or `["--gemini-dir", ...]` for `antigravity-acp`).
+/// Run a bounded `agy acp` probe, optionally scoping `session/new` to
+/// `workspace_cwd` (falling back to the OS temp dir when `None` or missing).
 ///
-/// Returns both [`AgyAcpProbeResult`] and the raw `session/new` JSON result when authenticated so
-/// callers can inspect `_meta.antigravity` tier/quota metadata without a second subprocess.
-pub async fn probe_antigravity_acp_with_session_result(
-    exe: &Path,
-    launch_args: &[String],
-    extra_env: &[(&str, &str)],
-    timeout: Duration,
-) -> (AgyAcpProbeResult, Option<Value>) {
-    probe_antigravity_acp_with_session_result_in_cwd(exe, launch_args, extra_env, None, timeout)
-        .await
-}
-
-/// Same as [`probe_antigravity_acp_with_session_result`], optionally scoping `session/new`
-/// to `workspace_cwd` (falling back to the OS temp dir when `None` or missing).
+/// Returns both [`AgyAcpProbeResult`] and the raw `session/new` JSON result when
+/// authenticated so callers can inspect `_meta.antigravity` tier/quota metadata
+/// without a second subprocess.
 pub async fn probe_antigravity_acp_with_session_result_in_cwd(
     exe: &Path,
     launch_args: &[String],

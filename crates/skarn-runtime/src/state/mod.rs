@@ -20,7 +20,6 @@ mod workspace_ops;
 #[cfg(test)]
 mod tests;
 
-pub use api_key::validate_provider_base_url;
 pub use event_log::EventLog;
 pub(crate) use layout_lifecycle::LayoutStore;
 pub(crate) use workflow_stream::WorkflowHostFactory;
@@ -28,7 +27,10 @@ pub(crate) use workflow_stream::WorkflowHostFactory;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{atomic::AtomicU64, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Arc, Mutex,
+    },
 };
 
 use skarn_protocol::{
@@ -297,6 +299,8 @@ pub struct SkarnRuntime {
     keep_running_in_tray: Arc<Mutex<bool>>,
     /// Serializes read-modify-write operations on `settings.json` across commands and focus events.
     settings_io_lock: Arc<Mutex<()>>,
+    /// Deduplicates settings save failure warning toasts until a save succeeds.
+    settings_save_warned: Arc<AtomicBool>,
     /// False for `with_settings` no-IO unit tests so background focus tracking never touches `%APPDATA%`.
     persist_settings: bool,
     /// Shell-agnostic platform service hooks (URL open, tray, window focus, native pickers).

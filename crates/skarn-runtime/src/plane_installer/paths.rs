@@ -279,6 +279,7 @@ pub(super) fn ensure_executable_mode(_path: &Path) {}
 /// `GEMINI_HOME=<profile_gemini_home>`) and runs
 /// `agy acp --gemini-dir <profile_root> --app-data-dir app-data --login` so signing in
 /// or switching accounts never touches Antigravity Desktop's shared keyring session.
+#[cfg(test)]
 pub fn build_plane_login_command(plane_id: &PlaneId, resolved_exe: &Path) -> Option<String> {
     build_plane_login_command_for_profile(plane_id, resolved_exe, None)
 }
@@ -299,38 +300,12 @@ pub fn build_plane_login_command_for_profile(
     }
 }
 
-/// Optional headless/terminal fallback login command for planes that expose an
-/// alternate login entry point (for Antigravity: isolated `agy login --no-browser`).
-pub fn build_plane_login_fallback_command(
-    plane_id: &PlaneId,
-    resolved_exe: &Path,
-) -> Option<String> {
-    build_plane_login_fallback_command_for_profile(plane_id, resolved_exe, None)
-}
-
-/// Profile-aware headless fallback login command builder for the host OS shell.
-pub fn build_plane_login_fallback_command_for_profile(
-    plane_id: &PlaneId,
-    resolved_exe: &Path,
-    agy_profile: Option<&crate::plane_discovery::AntigravityProfilePaths>,
-) -> Option<String> {
-    if plane_id.as_str() != skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        format_login_command_powershell(plane_id, resolved_exe, agy_profile, true)
-    }
-    #[cfg(not(windows))]
-    {
-        format_login_command_posix(plane_id, resolved_exe, agy_profile, true)
-    }
-}
-
+#[cfg(any(test, windows))]
 fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+#[cfg(any(test, not(windows)))]
 fn posix_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -364,6 +339,7 @@ fn login_args_for_plane(
 }
 
 /// Format an interactive login command for Windows PowerShell (pure helper for cross-platform tests).
+#[cfg(any(test, windows))]
 pub fn format_login_command_powershell(
     plane_id: &PlaneId,
     resolved_exe: &Path,
@@ -410,6 +386,7 @@ pub fn format_login_command_powershell(
 }
 
 /// Format an interactive login command for POSIX shells (pure helper for cross-platform tests).
+#[cfg(any(test, not(windows)))]
 pub fn format_login_command_posix(
     plane_id: &PlaneId,
     resolved_exe: &Path,

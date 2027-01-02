@@ -379,12 +379,16 @@ impl SkarnRuntime {
         }
         self.layout_store
             .save_settings(&settings)
-            .map_err(|error| ProtocolErrorDto {
-                code: "settings_save_failed".into(),
-                message: format!("Failed to save settings: {error}"),
-                retryable: true,
-                ..Default::default()
+            .map_err(|error| {
+                self.record_settings_save_warning(&error);
+                ProtocolErrorDto {
+                    code: "settings_save_failed".into(),
+                    message: format!("Failed to save settings: {error}"),
+                    retryable: true,
+                    ..Default::default()
+                }
             })?;
+        self.clear_settings_save_warning();
         // Publish live permissions only after validation and persistence succeed.
         if let Some(trusted) = patch.workspace_trusted {
             self.trust.set_trusted(trusted);
@@ -486,12 +490,16 @@ impl SkarnRuntime {
                 }
                 self.layout_store
                     .save_settings(&settings)
-                    .map_err(|error| ProtocolErrorDto {
-                        code: "settings_save_failed".into(),
-                        message: format!("Failed to save settings: {error}"),
-                        retryable: true,
-                        ..Default::default()
+                    .map_err(|error| {
+                        self.record_settings_save_warning(&error);
+                        ProtocolErrorDto {
+                            code: "settings_save_failed".into(),
+                            message: format!("Failed to save settings: {error}"),
+                            retryable: true,
+                            ..Default::default()
+                        }
                     })?;
+                self.clear_settings_save_warning();
                 self.sessions
                     .set_provider_models(settings.skarn.provider_models.clone());
                 self.sync_decision_settings_view(&settings);
@@ -535,12 +543,16 @@ impl SkarnRuntime {
                 }
                 self.layout_store
                     .save_settings(&settings)
-                    .map_err(|error| ProtocolErrorDto {
-                        code: "settings_save_failed".into(),
-                        message: format!("Failed to save settings: {error}"),
-                        retryable: true,
-                        ..Default::default()
+                    .map_err(|error| {
+                        self.record_settings_save_warning(&error);
+                        ProtocolErrorDto {
+                            code: "settings_save_failed".into(),
+                            message: format!("Failed to save settings: {error}"),
+                            retryable: true,
+                            ..Default::default()
+                        }
                     })?;
+                self.clear_settings_save_warning();
                 self.sessions
                     .set_provider_models(settings.skarn.provider_models.clone());
                 self.sync_decision_settings_view(&settings);
@@ -575,12 +587,16 @@ impl SkarnRuntime {
                 });
                 self.layout_store
                     .save_settings(&settings)
-                    .map_err(|error| ProtocolErrorDto {
-                        code: "settings_save_failed".into(),
-                        message: format!("Failed to save settings: {error}"),
-                        retryable: true,
-                        ..Default::default()
+                    .map_err(|error| {
+                        self.record_settings_save_warning(&error);
+                        ProtocolErrorDto {
+                            code: "settings_save_failed".into(),
+                            message: format!("Failed to save settings: {error}"),
+                            retryable: true,
+                            ..Default::default()
+                        }
                     })?;
+                self.clear_settings_save_warning();
                 self.sessions
                     .set_provider_models(settings.skarn.provider_models.clone());
                 self.sync_decision_settings_view(&settings);

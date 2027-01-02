@@ -8,6 +8,15 @@ use crate::workspace::Workspace;
 
 impl SkarnRuntime {
     pub fn bootstrap(&self) -> BootstrapState {
+        // Read active worktree git status before locking `self.workspace` so
+        // bootstrap never nests `self.workspace` and `self.sessions.inner`.
+        // Workspace bootstrap is strictly local-only (git2 open/status); remote
+        // fetch/pull/push run only via `run_git_network` outside this lock.
+        let worktree_git = self
+            .sessions
+            .active_worktree_root()
+            .and_then(|wt_root| Workspace::open(wt_root).ok())
+            .and_then(|wt_ws| wt_ws.git_status().ok());
         let workspace = self
             .workspace
             .lock()
@@ -32,13 +41,8 @@ impl SkarnRuntime {
                     })
                     .or_else(|| buffers.first().map(|buffer| buffer.buffer_id.clone()));
                 let tree = open.tree().unwrap_or(FileTreeDto { root: None });
-                let git = self
-                    .sessions
-                    .active_worktree_root()
-                    .and_then(|wt_root| Workspace::open(wt_root).ok())
-                    .and_then(|wt_ws| wt_ws.git_status().ok())
-                    .or_else(|| open.git_status().ok())
-                    .unwrap_or(skarn_protocol::GitStatusDto {
+                let git = worktree_git.or_else(|| open.git_status().ok()).unwrap_or(
+                    skarn_protocol::GitStatusDto {
                         branch: None,
                         changed_paths: Vec::new(),
                         staged_paths: Vec::new(),
@@ -47,7 +51,8 @@ impl SkarnRuntime {
                         // legacy paths, which are empty too).
                         files: Vec::new(),
                         conflicts: Vec::new(),
-                    });
+                    },
+                );
                 (
                     skarn_protocol::WorkspaceDto {
                         id: workspace_id_for(open.root()),

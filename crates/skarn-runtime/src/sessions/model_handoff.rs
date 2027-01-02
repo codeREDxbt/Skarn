@@ -2,6 +2,54 @@
 
 use super::*;
 
+pub(super) struct HandoffPlan {
+    from_model_id: String,
+    target_model_id: String,
+    prior_len: usize,
+    estimated_tokens: u64,
+    use_compact: bool,
+    conv_slice: Vec<ChatMessage>,
+    todos: Vec<skarn_ai::TodoItem>,
+    base_url: String,
+}
+
+pub(super) struct PreparedHandoff {
+    pub(super) expected_revision: u64,
+    plan: Option<HandoffPlan>,
+    summary: Option<String>,
+    normalize_history: bool,
+    pending_notice_only: Option<PendingModelHandoff>,
+}
+
+impl PreparedHandoff {
+    pub(super) fn noop() -> Self {
+        Self {
+            expected_revision: 0,
+            plan: None,
+            summary: None,
+            normalize_history: false,
+            pending_notice_only: None,
+        }
+    }
+}
+
+pub(super) fn handoff_conflict() -> ProtocolErrorDto {
+    ProtocolErrorDto {
+        code: "session_conflict".into(),
+        message: "The session changed while preparing the model handoff. Please retry.".into(),
+        retryable: true,
+        ..Default::default()
+    }
+}
+
+enum HandoffPlanOutcome {
+    NoOp {
+        normalize_history: bool,
+        pending_notice_only: Option<PendingModelHandoff>,
+    },
+    Transition(HandoffPlan),
+}
+
 impl SessionEngine {
     pub(crate) fn handoff_session_model(
         &self,
@@ -11,7 +59,6 @@ impl SessionEngine {
         compact: bool,
         request_id: Option<RequestId>,
     ) -> Result<Option<ModelHandoffEventDto>, ProtocolErrorDto> {
-        let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
         let trimmed = target_model_id.trim();
         if trimmed.is_empty() || trimmed.len() > 512 {
             return Err(ProtocolErrorDto {
@@ -23,7 +70,10 @@ impl SessionEngine {
         }
         let target_model = self.resolve_model_for_dispatch(Some(trimmed))?;
         let base_url = self.base_url();
-        let (recorded_event, should_flush) = {
+
+        // Phase 1 (Snapshot): read session state and plan the transition under lock.
+        let (expected_revision, plan_outcome) = {
+            let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
             let mut inner = self
                 .inner
                 .lock()
@@ -32,6 +82,71 @@ impl SessionEngine {
                 let loaded = self.load_session_from_disk(session_id)?;
                 inner.sessions.insert(session_id.clone(), loaded);
             }
+            let has_active = inner
+                .active
+                .values()
+                .any(|active| active.session_id() == session_id);
+            let session = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| unknown_session(session_id))?;
+            if session.active_request.is_some() || has_active {
+                return Err(session_busy());
+            }
+            let prior_len = session.messages.len();
+            let todos_snap = skarn_ai::plan::snapshot(&session.plan_store).todos;
+            let rev = session.revision;
+            let outcome = plan_handoff_transition(
+                session,
+                &base_url,
+                &target_model,
+                compact,
+                prior_len,
+                &todos_snap,
+            );
+            (rev, outcome)
+        };
+
+        // Phase 2 (Unlock -> I/O): run any network summary call outside all locks.
+        let prepared = match plan_outcome {
+            HandoffPlanOutcome::NoOp {
+                normalize_history,
+                pending_notice_only,
+            } => PreparedHandoff {
+                expected_revision,
+                plan: None,
+                summary: None,
+                normalize_history,
+                pending_notice_only,
+            },
+            HandoffPlanOutcome::Transition(plan) => {
+                let summary = if plan.use_compact {
+                    Some(self.try_model_handoff_summary(
+                        &plan.base_url,
+                        &plan.from_model_id,
+                        &plan.conv_slice,
+                        &plan.todos,
+                    ))
+                } else {
+                    None
+                };
+                PreparedHandoff {
+                    expected_revision,
+                    plan: Some(plan),
+                    summary,
+                    normalize_history: true,
+                    pending_notice_only: None,
+                }
+            }
+        };
+
+        // Phase 3 (Re-lock & Revalidate): reject stale handoff if session mutated in flight.
+        let (recorded_event, should_flush) = {
+            let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let has_active = inner
                 .active
                 .values()
@@ -45,18 +160,13 @@ impl SessionEngine {
                 if session.active_request.is_some() || has_active {
                     return Err(session_busy());
                 }
-                let prior_len = session.messages.len();
-                let todos_snap = skarn_ai::plan::snapshot(&session.plan_store).todos;
-                let transition = self.prepare_session_handoff_in_memory(
-                    session,
-                    &base_url,
-                    &target_model,
-                    compact,
-                    prior_len,
-                    &todos_snap,
-                );
+                if session.revision != prepared.expected_revision {
+                    return Err(handoff_conflict());
+                }
+                let transition = apply_handoff_plan(session, prepared);
                 session.model = Some(target_model.id.clone());
                 session.updated_at = skarn_ai::now_millis();
+                session.revision = session.revision.wrapping_add(1);
                 (transition.recorded_event, session.durable)
             };
             if is_active_session {
@@ -77,150 +187,86 @@ impl SessionEngine {
         Ok(recorded_event.map(|ev| scrub_serializable(handoff_event_dto(&ev), &keys)))
     }
 
-    pub(super) fn prepare_session_handoff_in_memory(
+    /// Snapshot -> Unlock -> optional summary I/O for send paths (`send_chat_inner`
+    /// and `send_native_agent_turn`) so `self.inner` is never held across a provider
+    /// summary request or thread join.
+    pub(super) fn prepare_handoff_for_send(
         &self,
-        session: &mut ChatSession,
+        session_id: &SessionId,
         base_url: &str,
         target_model: &Model,
-        force_compact: bool,
-        prior_len: usize,
-        todos: &[skarn_ai::TodoItem],
-    ) -> HandoffTransition {
-        let prior_slice = &session.messages[..prior_len.min(session.messages.len())];
-        let has_prior_turn = prior_slice
-            .iter()
-            .any(|msg| msg.role != MessageRole::System);
-        if !has_prior_turn {
-            return HandoffTransition::default();
-        }
-        // Check if an explicit `HandoffSessionModel` already queued a boundary
-        // waiting for the very next user turn.
-        if let Some(pending) = session.pending_handoff.take() {
-            if pending.to_model_id == target_model.id && !force_compact {
-                return HandoffTransition {
-                    recorded_event: None,
-                    wire_notice: Some(pending),
-                    normalize_history: true,
-                    summary_already_bridged: session.handoff_bridge_summary.is_some(),
-                };
+        retry: Option<&RetryTarget>,
+    ) -> Result<Option<PreparedHandoff>, ProtocolErrorDto> {
+        let snapshot = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(session) = inner.sessions.get(session_id) else {
+                return Ok(None);
+            };
+            if session.active_request.is_some() {
+                return Err(session_busy());
             }
-            // Switched again to another model before sending: fall through using
-            // the intermediate queued target as `from_model_id`.
-            let estimated = skarn_ai::estimate_conversation_tokens(&conversation_tail_slice(
-                session, prior_len,
-            )) as u64;
-            return self.create_handoff_transition(
+            let effective_prior_len = match retry {
+                Some(target) => {
+                    let Some(idx) = session
+                        .messages
+                        .iter()
+                        .position(|m| m.message_id == target.message_id)
+                    else {
+                        return Ok(None);
+                    };
+                    if session.messages[idx].role != MessageRole::User {
+                        return Ok(None);
+                    }
+                    idx
+                }
+                None => session.messages.len(),
+            };
+            let todos_snap = skarn_ai::plan::snapshot(&session.plan_store).todos;
+            let rev = session.revision;
+            let outcome = plan_handoff_transition(
                 session,
                 base_url,
-                pending.from_model_id,
                 target_model,
-                force_compact,
-                prior_len,
-                estimated,
-                todos,
+                false,
+                effective_prior_len,
+                &todos_snap,
             );
-        }
-
-        // Determine the model that generated the prior turn(s).
-        let previous_model = prior_slice
-            .iter()
-            .rev()
-            .find_map(|msg| msg.model_id.clone())
-            .or_else(|| {
-                session
-                    .handoff_events
-                    .last()
-                    .map(|ev| ev.to_model_id.clone())
-            })
-            .or_else(|| session.model.clone());
-
-        let Some(from_model_id) = previous_model else {
-            return HandoffTransition {
-                normalize_history: !session.handoff_events.is_empty(),
-                ..Default::default()
-            };
+            (rev, outcome)
         };
-
-        if from_model_id == target_model.id && !force_compact {
-            return HandoffTransition {
-                normalize_history: !session.handoff_events.is_empty(),
-                ..Default::default()
-            };
-        }
-
-        let conv_slice = conversation_tail_slice(session, prior_len);
-        let estimated = skarn_ai::estimate_conversation_tokens(&conv_slice) as u64;
-        self.create_handoff_transition(
-            session,
-            base_url,
-            from_model_id,
-            target_model,
-            force_compact,
-            prior_len,
-            estimated,
-            todos,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn create_handoff_transition(
-        &self,
-        session: &mut ChatSession,
-        base_url: &str,
-        from_model_id: String,
-        target_model: &Model,
-        force_compact: bool,
-        prior_len: usize,
-        estimated_tokens: u64,
-        todos: &[skarn_ai::TodoItem],
-    ) -> HandoffTransition {
-        let target_cw = target_model
-            .context_window
-            .or_else(|| skarn_ai::known_context_window(&target_model.id));
-        let use_compact =
-            skarn_ai::should_compact_for_handoff(estimated_tokens, target_cw, force_compact);
-        let conv_slice = conversation_tail_slice(session, prior_len);
-        let summary = if use_compact {
-            Some(self.try_model_handoff_summary(base_url, &from_model_id, &conv_slice, todos))
-        } else {
-            None
-        };
-        let mode = if use_compact {
-            skarn_ai::ModelHandoffMode::Compacted
-        } else {
-            skarn_ai::ModelHandoffMode::Carried
-        };
-        let event = skarn_ai::ModelHandoffEvent {
-            from_model_id: from_model_id.clone(),
-            to_model_id: target_model.id.clone(),
-            mode,
-            estimated_tokens,
-            timestamp: skarn_ai::now_millis(),
-            summary: summary.clone(),
-        };
-        session.handoff_events.push(event.clone());
-        let summary_already_bridged = if use_compact {
-            session.handoff_bridge_summary = summary.clone();
-            session.handoff_bridge_after_len = prior_len;
-            session.latest_usage = None;
-            true
-        } else {
-            false
-        };
-        let notice = PendingModelHandoff {
-            from_model_id,
-            to_model_id: target_model.id.clone(),
-            summary,
-        };
-        // If called from `HandoffSessionModel`, `pending_handoff` holds the
-        // wire notice until the next user turn consumes it. When called inline
-        // from `send_*_inner`, caller immediately consumes `transition.wire_notice`.
-        session.pending_handoff = Some(notice.clone());
-        HandoffTransition {
-            recorded_event: Some(event),
-            wire_notice: Some(notice),
-            normalize_history: true,
-            summary_already_bridged,
+        let (expected_revision, outcome) = snapshot;
+        match outcome {
+            HandoffPlanOutcome::NoOp {
+                normalize_history,
+                pending_notice_only,
+            } => Ok(Some(PreparedHandoff {
+                expected_revision,
+                plan: None,
+                summary: None,
+                normalize_history,
+                pending_notice_only,
+            })),
+            HandoffPlanOutcome::Transition(plan) => {
+                let summary = if plan.use_compact {
+                    Some(self.try_model_handoff_summary(
+                        &plan.base_url,
+                        &plan.from_model_id,
+                        &plan.conv_slice,
+                        &plan.todos,
+                    ))
+                } else {
+                    None
+                };
+                Ok(Some(PreparedHandoff {
+                    expected_revision,
+                    plan: Some(plan),
+                    summary,
+                    normalize_history: true,
+                    pending_notice_only: None,
+                }))
+            }
         }
     }
 
@@ -289,7 +335,7 @@ impl SessionEngine {
             .get(session_id)
             .is_some_and(|s| s.durable);
         if is_durable {
-            let _ = self.append_transcript(
+            if let Err(TranscriptAppend::Failed) = self.append_transcript(
                 session_id,
                 TranscriptEntry::ModelHandoff {
                     id: Uuid::new_v4().to_string(),
@@ -300,7 +346,15 @@ impl SessionEngine {
                     estimated_tokens: event.estimated_tokens,
                     summary: event.summary.clone(),
                 },
-            );
+            ) {
+                crate::crash_log::record_warning(
+                    "handoff_transcript_append",
+                    &format!(
+                        "Failed to persist model handoff event for session {}",
+                        session_id.as_str()
+                    ),
+                );
+            }
             self.flush_session(session_id);
         }
         let keys = self
@@ -319,5 +373,149 @@ impl SessionEngine {
             request_id,
             session_id.clone(),
         );
+    }
+}
+
+fn plan_handoff_transition(
+    session: &ChatSession,
+    base_url: &str,
+    target_model: &Model,
+    force_compact: bool,
+    prior_len: usize,
+    todos: &[skarn_ai::TodoItem],
+) -> HandoffPlanOutcome {
+    let prior_slice = &session.messages[..prior_len.min(session.messages.len())];
+    let has_prior_turn = prior_slice
+        .iter()
+        .any(|msg| msg.role != MessageRole::System);
+    if !has_prior_turn {
+        return HandoffPlanOutcome::NoOp {
+            normalize_history: false,
+            pending_notice_only: None,
+        };
+    }
+    if let Some(pending) = session.pending_handoff.as_ref() {
+        if pending.to_model_id == target_model.id && !force_compact {
+            return HandoffPlanOutcome::NoOp {
+                normalize_history: true,
+                pending_notice_only: Some(pending.clone()),
+            };
+        }
+        let conv_slice = conversation_tail_slice(session, prior_len);
+        let estimated = skarn_ai::estimate_conversation_tokens(&conv_slice) as u64;
+        let target_cw = target_model
+            .context_window
+            .or_else(|| skarn_ai::known_context_window(&target_model.id));
+        let use_compact = skarn_ai::should_compact_for_handoff(estimated, target_cw, force_compact);
+        return HandoffPlanOutcome::Transition(HandoffPlan {
+            from_model_id: pending.from_model_id.clone(),
+            target_model_id: target_model.id.clone(),
+            prior_len,
+            estimated_tokens: estimated,
+            use_compact,
+            conv_slice,
+            todos: todos.to_vec(),
+            base_url: base_url.to_owned(),
+        });
+    }
+
+    let previous_model = prior_slice
+        .iter()
+        .rev()
+        .find_map(|msg| msg.model_id.clone())
+        .or_else(|| {
+            session
+                .handoff_events
+                .last()
+                .map(|ev| ev.to_model_id.clone())
+        })
+        .or_else(|| session.model.clone());
+
+    let Some(from_model_id) = previous_model else {
+        return HandoffPlanOutcome::NoOp {
+            normalize_history: !session.handoff_events.is_empty(),
+            pending_notice_only: None,
+        };
+    };
+
+    if from_model_id == target_model.id && !force_compact {
+        return HandoffPlanOutcome::NoOp {
+            normalize_history: !session.handoff_events.is_empty(),
+            pending_notice_only: None,
+        };
+    }
+
+    let conv_slice = conversation_tail_slice(session, prior_len);
+    let estimated = skarn_ai::estimate_conversation_tokens(&conv_slice) as u64;
+    let target_cw = target_model
+        .context_window
+        .or_else(|| skarn_ai::known_context_window(&target_model.id));
+    let use_compact = skarn_ai::should_compact_for_handoff(estimated, target_cw, force_compact);
+    HandoffPlanOutcome::Transition(HandoffPlan {
+        from_model_id,
+        target_model_id: target_model.id.clone(),
+        prior_len,
+        estimated_tokens: estimated,
+        use_compact,
+        conv_slice,
+        todos: todos.to_vec(),
+        base_url: base_url.to_owned(),
+    })
+}
+
+pub(super) fn apply_handoff_plan(
+    session: &mut ChatSession,
+    prepared: PreparedHandoff,
+) -> HandoffTransition {
+    if let Some(pending) = prepared.pending_notice_only {
+        session.pending_handoff = None;
+        return HandoffTransition {
+            recorded_event: None,
+            wire_notice: Some(pending),
+            normalize_history: prepared.normalize_history,
+            summary_already_bridged: session.handoff_bridge_summary.is_some(),
+        };
+    }
+    let Some(plan) = prepared.plan else {
+        return HandoffTransition {
+            normalize_history: prepared.normalize_history,
+            ..Default::default()
+        };
+    };
+    session.pending_handoff = None;
+    let mode = if plan.use_compact {
+        skarn_ai::ModelHandoffMode::Compacted
+    } else {
+        skarn_ai::ModelHandoffMode::Carried
+    };
+    let event = skarn_ai::ModelHandoffEvent {
+        from_model_id: plan.from_model_id.clone(),
+        to_model_id: plan.target_model_id.clone(),
+        mode,
+        estimated_tokens: plan.estimated_tokens,
+        timestamp: skarn_ai::now_millis(),
+        summary: prepared.summary.clone(),
+    };
+    session.handoff_events.push(event.clone());
+    let summary_already_bridged = if plan.use_compact {
+        session.handoff_bridge_summary = prepared.summary.clone();
+        session.handoff_bridge_after_len = plan.prior_len;
+        session.latest_usage = None;
+        true
+    } else {
+        false
+    };
+    let notice = PendingModelHandoff {
+        from_model_id: plan.from_model_id,
+        to_model_id: plan.target_model_id,
+        summary: prepared.summary,
+    };
+    session.pending_handoff = Some(notice.clone());
+    session.revision = session.revision.wrapping_add(1);
+    HandoffTransition {
+        recorded_event: Some(event),
+        wire_notice: Some(notice),
+        normalize_history: true,
+        summary_already_bridged,
     }
 }

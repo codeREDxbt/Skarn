@@ -342,6 +342,54 @@ mod cases {
         );
     }
 
+    #[test]
+    fn stale_workspace_generation_rejects_terminal_create_before_spawn() {
+        let workspace = workspace();
+        let (emit, events) = collector();
+        let manager = TerminalManager::new();
+        let stale_gen = manager.workspace_generation();
+        manager.close_all();
+        assert_ne!(manager.workspace_generation(), stale_gen);
+
+        let err = manager
+            .create_for_generation(&emit, workspace.path(), 80, 24, stale_gen)
+            .expect_err("stale generation must be rejected");
+        assert_eq!(err.code, "terminal_workspace_changed");
+        assert!(err.retryable);
+        assert_eq!(manager.len(), 0);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn workspace_switch_mid_spawn_rejects_and_cleans_up_terminal() {
+        let workspace = workspace();
+        let (emit, events) = collector();
+        let manager = TerminalManager::new();
+        let expected_gen = manager.workspace_generation();
+        let switcher = manager.clone();
+
+        let err = manager
+            .create_for_generation_with_hook(
+                &emit,
+                workspace.path(),
+                80,
+                24,
+                expected_gen,
+                move || {
+                    switcher.close_all();
+                },
+            )
+            .expect_err("mid-spawn generation bump must reject registration");
+        assert_eq!(err.code, "terminal_workspace_changed");
+        assert!(err.retryable);
+        assert_eq!(manager.len(), 0, "stale terminal must not be registered");
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "stale terminal must not emit TerminalCreated"
+        );
+    }
+
     // ------------------------------------------------------------------
     // Live ConPTY gates (Windows only).
     // ------------------------------------------------------------------

@@ -21,23 +21,32 @@ impl SkarnRuntime {
         let name = skarn_settings::project_basename(&canonical);
         let path_str = skarn_fs::display_path(&canonical);
         if self.preferences_path.is_some() {
-            if let Ok(mut settings) = self.layout_store.load_settings() {
-                settings.record_recent_project(&canonical, now_ms);
-                let dtos: Vec<RecentProjectDto> = settings
-                    .recent_projects
-                    .iter()
-                    .map(|p| RecentProjectDto {
-                        path: skarn_fs::strip_verbatim_prefix(&p.path).into_owned(),
-                        name: p.name.clone(),
-                        last_opened_at: p.last_opened_at,
-                    })
-                    .collect();
-                let _ = self.layout_store.save_settings(&settings);
-                *self
-                    .recent_projects
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = dtos;
-                return;
+            match self.layout_store.load_settings() {
+                Ok(mut settings) => {
+                    settings.record_recent_project(&canonical, now_ms);
+                    let dtos: Vec<RecentProjectDto> = settings
+                        .recent_projects
+                        .iter()
+                        .map(|p| RecentProjectDto {
+                            path: skarn_fs::strip_verbatim_prefix(&p.path).into_owned(),
+                            name: p.name.clone(),
+                            last_opened_at: p.last_opened_at,
+                        })
+                        .collect();
+                    if let Err(err) = self.layout_store.save_settings(&settings) {
+                        self.record_settings_save_warning(&err);
+                    } else {
+                        self.clear_settings_save_warning();
+                    }
+                    *self
+                        .recent_projects
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = dtos;
+                    return;
+                }
+                Err(err) => {
+                    self.record_settings_save_warning(&err);
+                }
             }
         }
         let mut guard = self

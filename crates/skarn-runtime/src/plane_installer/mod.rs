@@ -25,20 +25,22 @@ mod uninstall;
 mod tests;
 
 pub use installer::PlaneInstaller;
-pub use login::{
-    extract_oauth_url_from_line, line_hints_oauth_prompt, PlaneLoginController, PlaneLoginGuard,
-    PlaneLoginTimeouts, LOGIN_IDLE_TIMEOUT, LOGIN_URL_TIMEOUT, LOGIN_VERIFY_TIMEOUT,
+pub use login::PlaneLoginGuard;
+#[cfg(test)]
+pub(crate) use login::{
+    extract_oauth_url_from_line, line_hints_oauth_prompt, PlaneLoginController, PlaneLoginTimeouts,
+};
+#[cfg(test)]
+pub(crate) use paths::{
+    build_plane_login_command, format_login_command_posix, format_login_command_powershell,
+    relocate_binary_atomic, resolve_npm_prefix_executable, CLAUDE_NPM_PACKAGE, CODEX_NPM_PACKAGE,
 };
 pub use paths::{
-    bin_name_for_plane, build_plane_login_command, build_plane_login_command_for_profile,
-    build_plane_login_fallback_command, build_plane_login_fallback_command_for_profile,
-    default_tools_dir, detect_npm_prefix_root, format_login_command_posix,
-    format_login_command_powershell, is_inside_custom_install_root, managed_plane_display_name,
-    npm_package_for_plane, npm_prefix_candidate_paths, plane_install_subdir,
-    relocate_binary_atomic, relocated_binary_path, resolve_npm_prefix_executable,
-    ANTIGRAVITY_INSTALL_PS1_URL, ANTIGRAVITY_INSTALL_SH_URL, CLAUDE_INSTALL_PS1_URL,
-    CLAUDE_INSTALL_SH_URL, CLAUDE_NPM_PACKAGE, CODEX_NPM_PACKAGE, GEMINI_NPM_PACKAGE,
-    INSTALL_COMMAND_TIMEOUT, MAX_INSTALL_OUTPUT_BYTES,
+    build_plane_login_command_for_profile, default_tools_dir, detect_npm_prefix_root,
+    managed_plane_display_name, npm_package_for_plane, GEMINI_NPM_PACKAGE,
 };
-pub use plan::{build_install_plan, InstallPlan};
-pub use uninstall::{plan_plane_uninstall, validate_safe_uninstall_dir, UninstallTarget};
+#[cfg(test)]
+pub(crate) use plan::build_install_plan;
+pub use uninstall::plan_plane_uninstall;
+#[cfg(test)]
+pub(crate) use uninstall::{validate_safe_uninstall_dir, UninstallTarget};

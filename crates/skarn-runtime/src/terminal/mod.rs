@@ -142,6 +142,15 @@ fn limit_reached(max: usize) -> ProtocolErrorDto {
     }
 }
 
+fn workspace_changed() -> ProtocolErrorDto {
+    ProtocolErrorDto {
+        code: "terminal_workspace_changed".into(),
+        message: "The active workspace changed while starting the terminal. Try again.".into(),
+        retryable: true,
+        ..Default::default()
+    }
+}
+
 /// Resolve the default cwd for a terminal launched without an open project
 /// folder (`No project` mode): user's home directory, falling back to current
 /// directory, then temp directory. Cross-platform on Windows and Unix.

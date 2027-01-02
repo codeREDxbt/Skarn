@@ -1,7 +1,6 @@
 //! Workspace-scoped native Explorer mutations. Delete is permanent: callers must
 //! show an explicit permanent-deletion warning and obtain confirmation first.
 
-use crate::workspace::Workspace;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -66,6 +65,7 @@ pub fn existing(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+#[cfg(windows)]
 pub fn absent(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -126,75 +126,6 @@ pub fn rename_exclusive(from: &Path, to: &Path) -> Result<(), String> {
         let _ = (from, to);
         Err("Exclusive rename is not supported on this platform.".into())
     }
-}
-
-pub fn create_entry(
-    workspace: &Workspace,
-    parent_path: &str,
-    name: &str,
-    kind: &str,
-) -> Result<(), String> {
-    basename(name)?;
-    if !matches!(kind, "file" | "directory") {
-        return Err("Unknown entry kind.".into());
-    }
-    let parent = existing(workspace.root(), parent_path)?;
-    let _pins = pin_directories(&parent)?;
-    let parent = existing(workspace.root(), parent_path)?;
-    if !parent.is_dir() {
-        return Err("The parent is not a directory.".into());
-    }
-    let target = parent.join(name);
-    absent(&target)?;
-    match kind {
-        "file" => fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target)
-            .map(|_| ()),
-        _ => fs::create_dir(target),
-    }
-    .map_err(|e| e.to_string())
-}
-
-pub fn rename_entry(
-    workspace: &Workspace,
-    path: &str,
-    new_name: &str,
-) -> Result<Vec<skarn_protocol::BufferSnapshotDto>, String> {
-    basename(new_name)?;
-    let source = existing(workspace.root(), path)?;
-    if source == workspace.root() {
-        return Err("Cannot rename the workspace root.".into());
-    }
-    let parent = source.parent().ok_or("Missing parent.")?;
-    let _pins = pin_directories(parent)?;
-    let source = existing(workspace.root(), path)?;
-    let target = source.parent().ok_or("Missing parent.")?.join(new_name);
-    absent(&target)?;
-    workspace.explorer_mutate(&[source.clone(), target.clone()], || {
-        rename_exclusive(&source, &target)
-    })
-}
-
-pub fn delete_entry(
-    workspace: &Workspace,
-    path: &str,
-) -> Result<Vec<skarn_protocol::BufferSnapshotDto>, String> {
-    let target = existing(workspace.root(), path)?;
-    if target == workspace.root() {
-        return Err("Cannot delete the workspace root.".into());
-    }
-    let _pins = pin_directories(target.parent().ok_or("Missing parent.")?)?;
-    let target = existing(workspace.root(), path)?;
-    workspace.explorer_mutate(std::slice::from_ref(&target), || {
-        if target.is_dir() {
-            fs::remove_dir_all(&target)
-        } else {
-            fs::remove_file(&target)
-        }
-        .map_err(|e| e.to_string())
-    })
 }
 
 #[cfg(test)]

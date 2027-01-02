@@ -75,12 +75,20 @@ impl SessionEngine {
         let model_id = model.id.clone();
         let project_meta = self.current_project_metadata();
         let base_url = self.base_url();
+        let prepared_handoff =
+            self.prepare_handoff_for_send(&payload.session_id, &base_url, &model, retry.as_ref())?;
 
         let (recorded_handoff, conversation) = {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref prepared) = prepared_handoff {
+                let current_rev = inner.sessions.get(&payload.session_id).map(|s| s.revision);
+                if current_rev != Some(prepared.expected_revision) {
+                    return Err(model_handoff::handoff_conflict());
+                }
+            }
             if let Some(target) = &retry {
                 truncate_for_retry(&mut inner, target)?;
             }
@@ -100,15 +108,9 @@ impl SessionEngine {
                 session.project_path = project_meta.0;
                 session.project_name = project_meta.1;
             }
-            let prior_len = session.messages.len().saturating_sub(1);
-            let todos_snap = skarn_ai::plan::snapshot(&session.plan_store).todos;
-            let transition = self.prepare_session_handoff_in_memory(
+            let transition = model_handoff::apply_handoff_plan(
                 session,
-                &base_url,
-                &model,
-                false,
-                prior_len,
-                &todos_snap,
+                prepared_handoff.unwrap_or_else(model_handoff::PreparedHandoff::noop),
             );
             session.model = Some(model_id.clone());
             let mut tail = conversation_tail_for_turn(session);

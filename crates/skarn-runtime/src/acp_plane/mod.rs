@@ -27,17 +27,18 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
-pub use protocol::{
+#[cfg(test)]
+pub(crate) use protocol::{
     acp_error_dto, build_acp_permission_response, parse_acp_permission_request,
-    parse_acp_session_update, AcpPermissionOption, AcpUpdateEvent,
+    parse_acp_session_update, AcpUpdateEvent,
 };
-pub use session::acp_preferred_mode_ids;
-pub use swarm::{
+#[cfg(test)]
+pub(crate) use swarm::{
     acp_swarm_plan_path, is_swarm_coordination_tool, parse_acp_swarm_plan,
-    split_worker_tool_call_id, AcpSwarmPlan, AcpSwarmPlanCache, AcpSwarmPlanGoal,
-    AcpSwarmPlanThread,
+    split_worker_tool_call_id, AcpSwarmPlanCache,
 };
-pub use usage::{
+#[cfg(test)]
+pub(crate) use usage::{
     parse_antigravity_acp_meta_usage, parse_antigravity_usage_json, AGY_USAGE_PROBE_TIMEOUT,
     ANTIGRAVITY_ISOLATED_USAGE_NOTE,
 };

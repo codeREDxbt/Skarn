@@ -38,11 +38,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use skarn_protocol::PlaneId;
 
-pub use config::{is_npm_managed_gemini_binary, PlaneCliOverride, PlaneUpdaterConfig};
+#[cfg(test)]
+pub(crate) use config::is_npm_managed_gemini_binary;
+pub use config::{PlaneCliOverride, PlaneUpdaterConfig};
 pub use updater::PlaneUpdater;
-pub use version::{
+pub use version::parse_semver_triple;
+#[cfg(test)]
+pub(crate) use version::{
     extract_semver_string, is_newer_version, parse_github_release_version,
-    parse_npm_registry_version, parse_plain_text_version, parse_semver_triple,
+    parse_npm_registry_version, parse_plain_text_version,
 };
 
 /// Wall-clock timeout for local `<cli> --version` probes.

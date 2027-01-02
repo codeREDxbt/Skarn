@@ -376,6 +376,9 @@ struct ChatSession {
     handoff_bridge_summary: Option<String>,
     /// Pass H1: Number of transcript messages superseded by `handoff_bridge_summary`.
     handoff_bridge_after_len: usize,
+    /// Monotonic revision bumped on handoff-relevant mutations so lock-free
+    /// summary/network I/O can revalidate before applying updates.
+    revision: u64,
     /// Latest provider token usage observed on the session's most recent turn.
     latest_usage: Option<skarn_ai::LatestRoundUsage>,
     /// `true` once the user explicitly renamed this session (auto-titling must never overwrite it).
@@ -437,6 +440,7 @@ impl ChatSession {
             pending_handoff: None,
             handoff_bridge_summary: None,
             handoff_bridge_after_len: 0,
+            revision: 0,
             latest_usage: None,
             title_is_custom: false,
             plane_id: PlaneId::native_skarn(),

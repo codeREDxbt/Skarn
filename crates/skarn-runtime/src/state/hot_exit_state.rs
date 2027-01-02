@@ -2,7 +2,10 @@ use skarn_protocol::{BufferSnapshotDto, FrontendEvent, ToastDto, ToastSeverity};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -10,7 +13,7 @@ use uuid::Uuid;
 
 use crate::hot_exit;
 
-use super::SkarnRuntime;
+use super::{event_log::EventLog, SkarnRuntime};
 
 /// How long a snapshot for a workspace that is not currently open is kept
 /// before the background pruner removes it. Recovery data must survive a
@@ -65,11 +68,14 @@ struct HotExitWriterState {
 /// Serializes hot-exit I/O onto one background thread.
 ///
 /// `submit` only swaps the latest job into a slot, so the UI thread never
-/// waits for a snapshot write. A failed write is dropped: recovery is best
-/// effort and must never fail an edit or a close.
+/// waits for a snapshot write. A failed write never fails an edit or a close,
+/// but logs a warning and emits one deduplicated user-facing warning toast
+/// until a subsequent save succeeds.
 pub(super) struct HotExitWriter {
     state: Arc<Mutex<HotExitWriterState>>,
     signal: Arc<Condvar>,
+    log: Arc<EventLog>,
+    save_warned: Arc<AtomicBool>,
     started: std::sync::OnceLock<()>,
 }
 
@@ -81,7 +87,7 @@ impl Drop for HotExitWriter {
 }
 
 impl HotExitWriter {
-    pub(super) fn new() -> Arc<Self> {
+    pub(super) fn new(log: Arc<EventLog>) -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(Mutex::new(HotExitWriterState {
                 pending: None,
@@ -89,8 +95,18 @@ impl HotExitWriter {
                 closed: false,
             })),
             signal: Arc::new(Condvar::new()),
+            log,
+            save_warned: Arc::new(AtomicBool::new(false)),
             started: std::sync::OnceLock::new(),
         })
+    }
+
+    fn record_save_warning(&self, root: &std::path::Path, error: &impl std::fmt::Display) {
+        record_hot_exit_save_warning_to(&self.log, &self.save_warned, root, error);
+    }
+
+    fn clear_save_warning(&self) {
+        self.save_warned.store(false, Ordering::SeqCst);
     }
 
     /// Queue `job`, replacing any job that has not started yet.
@@ -110,7 +126,9 @@ impl HotExitWriter {
         self.started.get_or_init(|| {
             let state = Arc::clone(&self.state);
             let signal = Arc::clone(&self.signal);
-            let _ = std::thread::Builder::new()
+            let log = Arc::clone(&self.log);
+            let save_warned = Arc::clone(&self.save_warned);
+            if let Err(err) = std::thread::Builder::new()
                 .name("skarn-hot-exit".into())
                 .spawn(move || {
                     // Only this worker consults the last successful fingerprint per root.
@@ -120,7 +138,7 @@ impl HotExitWriter {
                         if let Some(job) = guard.pending.take() {
                             guard.writing = true;
                             drop(guard);
-                            Self::perform(job, &mut written);
+                            Self::perform(job, &mut written, &log, &save_warned);
                             guard = state.lock().unwrap_or_else(|p| p.into_inner());
                             guard.writing = false;
                             signal.notify_all();
@@ -130,11 +148,22 @@ impl HotExitWriter {
                             guard = signal.wait(guard).unwrap_or_else(|p| p.into_inner());
                         }
                     }
-                });
+                })
+            {
+                crate::crash_log::record_warning(
+                    "hot_exit_thread_spawn",
+                    &format!("Failed to start hot-exit background worker: {err}"),
+                );
+            }
         });
     }
 
-    fn perform(job: HotExitJob, written: &mut HashMap<PathBuf, u64>) {
+    fn perform(
+        job: HotExitJob,
+        written: &mut HashMap<PathBuf, u64>,
+        log: &EventLog,
+        save_warned: &AtomicBool,
+    ) {
         match job {
             HotExitJob::Snapshot {
                 app_data_dir,
@@ -145,19 +174,29 @@ impl HotExitWriter {
                 if !dirty.is_empty() && written.get(&root) == Some(&fingerprint) {
                     return;
                 }
-                // Errors are intentionally ignored: an unwritable app-data
-                // directory must not affect the editor.
-                if let Ok(report) = hot_exit::save(&app_data_dir, &root, &dirty) {
-                    if report.saved > 0 {
-                        written.insert(root, fingerprint);
-                    } else {
-                        written.remove(&root);
+                match hot_exit::save(&app_data_dir, &root, &dirty) {
+                    Ok(report) => {
+                        save_warned.store(false, Ordering::SeqCst);
+                        if report.saved > 0 {
+                            written.insert(root, fingerprint);
+                        } else {
+                            written.remove(&root);
+                        }
+                    }
+                    Err(error) => {
+                        record_hot_exit_save_warning_to(log, save_warned, &root, &error);
                     }
                 }
             }
             HotExitJob::Prune { app_data_dir } => {
-                let _ =
-                    hot_exit::prune_stale(&app_data_dir, HOT_EXIT_MAX_AGE, hot_exit::now_unix_ms());
+                if let Err(error) =
+                    hot_exit::prune_stale(&app_data_dir, HOT_EXIT_MAX_AGE, hot_exit::now_unix_ms())
+                {
+                    crate::crash_log::record_warning(
+                        "hot_exit_prune",
+                        &format!("Failed to prune stale hot-exit snapshots: {error}"),
+                    );
+                }
             }
         }
     }
@@ -202,6 +241,31 @@ impl HotExitWriter {
                 .unwrap_or_else(|poison| poison.into_inner());
             state = guard;
         }
+    }
+}
+
+fn record_hot_exit_save_warning_to(
+    log: &EventLog,
+    save_warned: &AtomicBool,
+    root: &std::path::Path,
+    error: &impl std::fmt::Display,
+) {
+    crate::crash_log::record_warning(
+        "hot_exit_save",
+        &format!(
+            "Failed to save hot-exit recovery snapshot for '{}': {error}",
+            skarn_fs::display_path(root)
+        ),
+    );
+    if !save_warned.swap(true, Ordering::SeqCst) {
+        log.push(
+            FrontendEvent::Toast(ToastDto {
+                severity: ToastSeverity::Warning,
+                message: format!("Unsaved-edit recovery backup could not be written: {error}"),
+            }),
+            None,
+            None,
+        );
     }
 }
 
@@ -403,9 +467,9 @@ impl SkarnRuntime {
     }
 
     /// Write the current dirty set synchronously. Empty means "all clean":
-    /// the snapshot is removed instead of being left behind. Every failure is
-    /// ignored; a close or a workspace switch must never fail because of the
-    /// recovery file.
+    /// the snapshot is removed instead of being left behind. A close or a
+    /// workspace switch never fails because of the recovery file, but failures
+    /// are logged and emit one deduplicated warning toast until a save succeeds.
     pub(super) fn hot_exit_save_sync(&self) {
         let Some((root, dirty)) = self.hot_exit_dirty_buffers() else {
             return;
@@ -413,7 +477,10 @@ impl SkarnRuntime {
         let app_data_dir = self.hot_exit_app_data_dir();
         // Stop an older background write from landing after this snapshot.
         self.hot_exit_writer.quiesce();
-        let _ = hot_exit::save(&app_data_dir, &root, &dirty);
+        match hot_exit::save(&app_data_dir, &root, &dirty) {
+            Ok(_) => self.hot_exit_writer.clear_save_warning(),
+            Err(error) => self.hot_exit_writer.record_save_warning(&root, &error),
+        }
     }
 
     /// Restore snapshots for the freshly opened workspace.
@@ -431,9 +498,19 @@ impl SkarnRuntime {
         let app_data_dir = self.hot_exit_app_data_dir();
         let restore = match hot_exit::restore(&app_data_dir, &root) {
             Ok(Some(restore)) => restore,
-            // No snapshot, corrupt file, foreign root or I/O failure: recovery
-            // is skipped and startup continues normally.
-            Ok(None) | Err(_) => return report,
+            // No snapshot: startup continues normally.
+            Ok(None) => return report,
+            // Corrupt file, foreign root or I/O failure: log and continue normally.
+            Err(error) => {
+                crate::crash_log::record_warning(
+                    "hot_exit_restore",
+                    &format!(
+                        "Failed to restore hot-exit snapshot for '{}': {error}",
+                        skarn_fs::display_path(&root)
+                    ),
+                );
+                return report;
+            }
         };
 
         for path in restore.missing_files {
@@ -452,7 +529,15 @@ impl SkarnRuntime {
         if report.restored.is_empty() {
             // Every entry was stale or missing: remove the snapshot so the
             // same warning is not raised on every start.
-            let _ = hot_exit::cleanup_workspace(&app_data_dir, &root);
+            if let Err(error) = hot_exit::cleanup_workspace(&app_data_dir, &root) {
+                crate::crash_log::record_warning(
+                    "hot_exit_cleanup",
+                    &format!(
+                        "Failed to clean up stale hot-exit snapshot for '{}': {error}",
+                        skarn_fs::display_path(&root)
+                    ),
+                );
+            }
         } else {
             // Replace the snapshot with the buffers that actually restored,
             // which also drops discarded entries and refreshes the digests.
@@ -500,7 +585,17 @@ impl SkarnRuntime {
             .as_deref()
             .is_some_and(|expected| hot_exit::digest_bytes(opened.text.as_bytes()) == expected);
         if !disk_matches {
-            let _ = self.with_workspace(|workspace| workspace.close_buffer(&opened.buffer_id));
+            if let Err(err) =
+                self.with_workspace(|workspace| workspace.close_buffer(&opened.buffer_id))
+            {
+                crate::crash_log::record_warning(
+                    "hot_exit_close_stale_buffer",
+                    &format!(
+                        "Failed to close stale hot-exit buffer '{}': {}",
+                        buffer.path, err.message
+                    ),
+                );
+            }
             return Err(changed);
         }
         if opened.text == buffer.text {
@@ -515,15 +610,34 @@ impl SkarnRuntime {
             })
             .is_err()
         {
-            let _ = self.with_workspace(|workspace| workspace.close_buffer(&opened.buffer_id));
+            if let Err(err) =
+                self.with_workspace(|workspace| workspace.close_buffer(&opened.buffer_id))
+            {
+                crate::crash_log::record_warning(
+                    "hot_exit_close_failed_replay",
+                    &format!(
+                        "Failed to close unreplayable hot-exit buffer '{}': {}",
+                        buffer.path, err.message
+                    ),
+                );
+            }
             return Err(format!(
                 "Unsaved edits for '{}' could not be replayed and were discarded.",
                 buffer.path
             ));
         }
         if let Some(selection) = buffer.selection.clone() {
-            let _ = self
-                .with_workspace(|workspace| workspace.set_selection(&opened.buffer_id, selection));
+            if let Err(err) = self
+                .with_workspace(|workspace| workspace.set_selection(&opened.buffer_id, selection))
+            {
+                crate::crash_log::record_warning(
+                    "hot_exit_restore_selection",
+                    &format!(
+                        "Failed to restore selection for '{}': {}",
+                        buffer.path, err.message
+                    ),
+                );
+            }
         }
         match self.with_workspace(|workspace| workspace.buffer(&opened.buffer_id)) {
             Ok(snapshot) => Ok(Some(snapshot)),
@@ -585,7 +699,9 @@ impl SkarnRuntime {
 
 #[test]
 fn hot_exit_worker_releases_its_owner_and_observes_shutdown() {
-    let writer = HotExitWriter::new();
+    let core_id = skarn_protocol::CoreInstanceId::new(Uuid::new_v4().to_string()).unwrap();
+    let log = Arc::new(EventLog::new(core_id));
+    let writer = HotExitWriter::new(log);
     let weak = Arc::downgrade(&writer);
     let state = Arc::clone(&writer.state);
     let dir = tempfile::tempdir().unwrap();

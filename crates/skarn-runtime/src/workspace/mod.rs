@@ -29,7 +29,7 @@ mod trust;
 #[cfg(test)]
 mod tests;
 
-pub use buffers::{BufferRefreshOutcome, SkippedBufferRefresh};
+pub use buffers::BufferRefreshOutcome;
 pub use errors::{WorkspaceError, WsResult};
 pub use git::GitNetwork;
 pub use search::search_root;

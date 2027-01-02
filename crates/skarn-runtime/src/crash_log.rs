@@ -110,6 +110,26 @@ pub fn format_stall_record(context: &str, elapsed_ms: u128, timestamp: &str) -> 
     )
 }
 
+/// Record a non-fatal durability or persistence warning in `<app-data>/logs/skarn.log`.
+/// Silenced in unit tests to avoid touching the user's app-data log directory.
+pub fn record_warning(context: &str, message: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let record = format_warning_record(context, message, &format_timestamp(SystemTime::now()));
+    let _ = append_record(&log_dir(), &record);
+}
+
+/// Pure formatter for [`record_warning`].
+pub fn format_warning_record(context: &str, message: &str, timestamp: &str) -> String {
+    format!(
+        "----- Skarn warning {timestamp} -----\n\
+         Context: {context}\n\
+         Message: {message}\n\
+         ----- end warning -----\n\n"
+    )
+}
+
 /// Format one panic record. Pure so the hook's output shape is testable
 /// without inducing a real panic.
 pub fn format_panic_record(
@@ -396,5 +416,18 @@ mod tests {
         assert!(out.contains("Context: dispatch_result:Discriminant(3)"));
         assert!(out.contains("ElapsedMs: 2450"));
         assert!(out.contains("----- end stall -----"));
+    }
+
+    #[test]
+    fn warning_record_contains_context_message_and_timestamp() {
+        let out = format_warning_record(
+            "hot_exit_save",
+            "permission denied",
+            "2026-12-31T08:16:54.000Z",
+        );
+        assert!(out.contains("----- Skarn warning 2026-12-31T08:16:54.000Z -----"));
+        assert!(out.contains("Context: hot_exit_save"));
+        assert!(out.contains("Message: permission denied"));
+        assert!(out.contains("----- end warning -----"));
     }
 }
