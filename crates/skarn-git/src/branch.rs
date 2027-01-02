@@ -153,6 +153,10 @@ impl GitRepo {
     ) -> Result<PathBuf, GitError> {
         validate_branch_name(branch_name)?;
         if worktree_name.trim().is_empty()
+            || worktree_name == "."
+            || worktree_name == ".."
+            || worktree_name.starts_with('-')
+            || worktree_name.chars().any(char::is_control)
             || worktree_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         {
             return Err(GitError::InvalidName {
@@ -171,18 +175,25 @@ impl GitRepo {
             })?
             .peel_to_commit()?;
         let branch = self.repo.branch(branch_name, &head_commit, false)?;
-        let branch_ref = branch.into_reference();
+        let mut branch_ref = branch.into_reference();
         if let Some(parent) = target_dir.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                GitError::Other(format!(
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                let _ = branch_ref.delete();
+                return Err(GitError::Other(format!(
                     "cannot create worktree parent directory `{}`: {err}",
                     path::normalize(parent).display()
-                ))
-            })?;
+                )));
+            }
         }
         let mut opts = git2::WorktreeAddOptions::new();
         opts.reference(Some(&branch_ref));
-        let wt = self.repo.worktree(worktree_name, target_dir, Some(&opts))?;
+        let wt = match self.repo.worktree(worktree_name, target_dir, Some(&opts)) {
+            Ok(wt) => wt,
+            Err(err) => {
+                let _ = branch_ref.delete();
+                return Err(err.into());
+            }
+        };
         Ok(path::normalize(wt.path()))
     }
 }

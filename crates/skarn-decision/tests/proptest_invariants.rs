@@ -192,7 +192,7 @@ proptest! {
         let provider = Arc::new(AdversarialMockProvider::new(
             "adv-cap",
             ProviderLocality::Local,
-            AdversarialMode::Result(result),
+            AdversarialMode::Result(Box::new(result)),
         ));
         let orch = DecisionOrchestrator::new(CalibrationTable::with_default_local("adv-cap"), vec![provider]);
         let store = ScopedPolicyStore::new();
@@ -257,7 +257,7 @@ proptest! {
         let provider = Arc::new(AdversarialMockProvider::new(
             "adv-path",
             ProviderLocality::Local,
-            AdversarialMode::Result(result),
+            AdversarialMode::Result(Box::new(result)),
         ));
         let orch = DecisionOrchestrator::new(CalibrationTable::with_default_local("adv-path"), vec![provider]);
         let store = ScopedPolicyStore::new();
@@ -541,7 +541,7 @@ proptest! {
         let provider = Arc::new(AdversarialMockProvider::new(
             "adv-inj",
             ProviderLocality::Local,
-            AdversarialMode::Result(DecisionResult {
+            AdversarialMode::Result(Box::new(DecisionResult {
                 provider: "adv-inj".to_owned(),
                 model: "adv".to_owned(),
                 decision_type: DecisionType::Action,
@@ -557,7 +557,7 @@ proptest! {
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
                 usage: None,
-            }),
+            })),
         ));
         let orch = DecisionOrchestrator::new(CalibrationTable::default(), vec![provider]);
         let store = ScopedPolicyStore::new();

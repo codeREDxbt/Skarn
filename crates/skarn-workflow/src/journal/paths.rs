@@ -110,11 +110,17 @@ fn checked_run_dir_under(
     let segments = [dot_dir, WORKFLOW_RUNS_SUBDIR, run_id.as_str()];
     for name in segments {
         dir.push(name);
-        if create && !dir.exists() {
-            fs::create_dir(&dir).map_err(|source| JournalError::CreateDir {
-                path: dir.clone(),
-                source,
-            })?;
+        if create {
+            match fs::symlink_metadata(&dir) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    create_dir_private(&dir).map_err(|source| JournalError::CreateDir {
+                        path: dir.clone(),
+                        source,
+                    })?;
+                }
+                Err(source) => return Err(JournalError::Read { path: dir, source }),
+            }
         }
         match fs::symlink_metadata(&dir) {
             Ok(meta) => {
@@ -129,7 +135,7 @@ fn checked_run_dir_under(
                 {
                     return Err(JournalError::Unsafe(format!(
                         "untrusted directory {}",
-                        dir.display()
+                        strip_verbatim_display(&dir)
                     )));
                 }
             }
@@ -138,6 +144,51 @@ fn checked_run_dir_under(
         }
     }
     Ok(dir)
+}
+
+fn create_dir_private(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)
+    }
+}
+
+fn strip_verbatim_display(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'\\'
+        })
+        .map(|r| &r[4..])
+    {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = raw
+        .strip_prefix("//?/")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'/'
+        })
+        .map(|r| &r[4..])
+    {
+        return format!("//{rest}");
+    }
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        return rest.to_owned();
+    }
+    raw.into_owned()
 }
 
 fn is_link(meta: &fs::Metadata) -> bool {

@@ -8,36 +8,54 @@ use std::path::PathBuf;
 /// Look `binary` up on the current `PATH`, returning the first executable
 /// candidate found, or `None`. The equivalent of `which rust-analyzer`.
 pub fn find_on_path(binary: &str) -> Option<String> {
-    let path_var = std::env::var("PATH").ok()?;
+    let path_var = std::env::var_os("PATH")?;
     find_in_dirs(binary, std::env::split_paths(&path_var))
 }
 
 /// The pure core of [`find_on_path`]: search the given directories for a
-/// regular file named `binary` (plus `.exe` on Windows). Parameterized so
-/// tests can pass temp directories instead of mutating `PATH` (env vars are
-/// process-global and tests run in parallel threads).
+/// regular executable file named `binary` (plus `.exe` on Windows).
+/// Parameterized so tests can pass temp directories instead of mutating `PATH`
+/// (env vars are process-global and tests run in parallel threads).
 pub fn find_in_dirs(binary: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
-    // On Windows the executable is `name.exe`; on Unix it is `name`. Check
-    // the platform-correct spelling first, the other second.
-    let with_exe = format!("{binary}.exe");
-    let candidates: [&str; 2] = if cfg!(windows) {
-        [&with_exe, binary]
+    let with_exe = if cfg!(windows)
+        && !std::path::Path::new(binary)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        Some(format!("{binary}.exe"))
     } else {
-        [binary, &with_exe]
+        None
     };
 
     for dir in dirs {
-        for name in candidates {
+        let mut names = Vec::with_capacity(2);
+        if let Some(exe) = with_exe.as_deref() {
+            names.push(exe);
+        }
+        names.push(binary);
+        for name in names {
             let candidate = dir.join(name);
-            // `std` cannot portably check the execute bit; a regular file on
-            // PATH with the right name is the practical signal (the LSP
-            // spawn will surface a real error if it is not runnable).
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate.to_string_lossy().into_owned());
             }
         }
     }
     None
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 #[cfg(test)]
@@ -53,6 +71,18 @@ mod tests {
         std::env::temp_dir().join(format!("skarn-detect-test-{}-{}", std::process::id(), n))
     }
 
+    fn set_test_exec(path: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).expect("chmod 0755");
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
     #[test]
     fn finds_the_binary_in_a_search_dir() {
         let dir = temp_dir();
@@ -63,6 +93,7 @@ mod tests {
             "rust-analyzer"
         });
         std::fs::write(&exe, b"").expect("write stub binary");
+        set_test_exec(&exe);
 
         let found = find_in_dirs("rust-analyzer", [dir.clone()]).expect("must find");
         assert!(
@@ -100,7 +131,9 @@ mod tests {
         for dir in [&first, &second] {
             std::fs::create_dir_all(dir).expect("mkdir");
             let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
-            std::fs::write(dir.join(name), b"").expect("write stub");
+            let stub = dir.join(name);
+            std::fs::write(&stub, b"").expect("write stub");
+            set_test_exec(&stub);
         }
         let found = find_in_dirs("cargo", [first.clone(), second.clone()]).expect("must find");
         assert!(found.contains("cargo"));

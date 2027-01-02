@@ -58,14 +58,17 @@ pub(super) fn scan_builtin_bounded(
             continue;
         }
         let path = entry.path();
-        // A single multi-GB artefact is never editor text; skip it instead of
-        // streaming it for minutes (rg applies the same policy).
-        if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_SCANNED_FILE_BYTES) {
-            continue;
-        }
         let Ok(file) = std::fs::File::open(path) else {
             continue; // unreadable (locked, permissions): skip, not fail
         };
+        // A single multi-GB artefact is never editor text; skip it instead of
+        // streaming it for minutes (rg applies the same policy).
+        if file
+            .metadata()
+            .is_ok_and(|meta| meta.len() > MAX_SCANNED_FILE_BYTES)
+        {
+            continue;
+        }
         let first_hit = hits.len();
         let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
         let mut line_bytes = Vec::new();
@@ -79,8 +82,8 @@ pub(super) fn scan_builtin_bounded(
             }
             match read_bounded_line(&mut reader, &mut line_bytes, MAX_SCANNED_LINE_BYTES) {
                 Ok(None) => break,
-                Ok(Some(overflow)) => {
-                    scanned = scanned.saturating_add(line_bytes.len() as u64 + 1);
+                Ok(Some((overflow, bytes_read))) => {
+                    scanned = scanned.saturating_add(bytes_read);
                     // An over-long line is not represented as a hit; keep
                     // scanning the rest of the file (huge generated files
                     // must not disappear).
@@ -91,7 +94,6 @@ pub(super) fn scan_builtin_bounded(
                 }
                 Err(_) => break, // read error: the rest of this file is unknown
             }
-            scanned = scanned.saturating_add(line_bytes.len() as u64 + 1);
             if line_bytes.contains(&0) {
                 hits.truncate(first_hit); // binary: retract this file's hits
                 continue 'files;
@@ -110,7 +112,7 @@ pub(super) fn scan_builtin_bounded(
                 total_bytes = total_bytes.saturating_add(hit.line_text.len());
                 hits.push(hit);
                 if hits.len() >= MAX_HITS || total_bytes >= MAX_TOTAL_HIT_BYTES {
-                    break;
+                    break 'files;
                 }
             }
         }
@@ -136,22 +138,27 @@ pub(super) fn bounded_hit(mut hit: SearchHit) -> SearchHit {
 }
 
 /// Read one newline-terminated line into `buf`, never keeping more than
-/// `limit` bytes. Returns `None` at end of input, `Some(true)` when the
-/// line exceeded the limit (it was consumed and dropped), and
-/// `Some(false)` for a stored line. The line may be returned without its
-/// trailing newline at end of file; callers trim `\r\n` themselves.
+/// `limit` bytes. Returns `None` at end of input, or `Some((overflow,
+/// bytes_read))` where `overflow` is `true` when the line exceeded `limit`
+/// (it was consumed and dropped) and `bytes_read` is the total number of
+/// raw bytes consumed from `reader`.
 pub(super) fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     limit: usize,
-) -> std::io::Result<Option<bool>> {
+) -> std::io::Result<Option<(bool, u64)>> {
     buf.clear();
     let mut overflow = false;
     let mut saw_any = false;
+    let mut bytes_read = 0u64;
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
-            return Ok(if saw_any { Some(overflow) } else { None });
+            return Ok(if saw_any {
+                Some((overflow, bytes_read))
+            } else {
+                None
+            });
         }
         let take = available
             .iter()
@@ -170,9 +177,10 @@ pub(super) fn read_bounded_line<R: std::io::BufRead>(
             .get(take.saturating_sub(1))
             .is_some_and(|byte| *byte == b'\n');
         reader.consume(take);
+        bytes_read = bytes_read.saturating_add(take as u64);
         saw_any = true;
         if ended {
-            return Ok(Some(overflow));
+            return Ok(Some((overflow, bytes_read)));
         }
     }
 }
@@ -274,16 +282,25 @@ pub(super) fn find_matches(
 }
 
 /// Every non-empty match of `regex` in `line`, as half-open char columns.
+/// Advances a single monotonic cursor so dense matches on long lines stay O(N).
 pub(super) fn find_regex_matches(line: &str, regex: &Regex) -> Vec<MatchSpan> {
     let mut spans = Vec::new();
+    let mut cursor_byte = 0usize;
+    let mut cursor_char = 0usize;
     for found in regex.find_iter(line) {
         if found.start() == found.end() {
             continue; // zero-width match: nothing to highlight
         }
-        let (Some(start), Some(end)) = (
-            byte_to_char(line, found.start()),
-            byte_to_char(line, found.end()),
-        ) else {
+        let Some(start) =
+            advance_byte_to_char(line, found.start(), &mut cursor_byte, &mut cursor_char)
+        else {
+            continue;
+        };
+        if start >= MAX_HIT_LINE_CHARS {
+            break;
+        }
+        let Some(end) = advance_byte_to_char(line, found.end(), &mut cursor_byte, &mut cursor_char)
+        else {
             continue;
         };
         spans.push(MatchSpan { start, end });
@@ -291,8 +308,30 @@ pub(super) fn find_regex_matches(line: &str, regex: &Regex) -> Vec<MatchSpan> {
     spans
 }
 
+/// Advance `(cursor_byte, cursor_char)` forward to `byte` in `line`.
+/// Restarts from 0 only if `byte < *cursor_byte` (unsorted input).
+pub(super) fn advance_byte_to_char(
+    line: &str,
+    byte: usize,
+    cursor_byte: &mut usize,
+    cursor_char: &mut usize,
+) -> Option<usize> {
+    if byte > line.len() || !line.is_char_boundary(byte) {
+        return None;
+    }
+    if byte < *cursor_byte {
+        *cursor_byte = 0;
+        *cursor_char = 0;
+    }
+    let slice = &line[*cursor_byte..byte];
+    *cursor_char += slice.chars().count();
+    *cursor_byte = byte;
+    Some(*cursor_char)
+}
+
 /// Convert a byte offset in `line` to a char index; `None` when the
 /// offset is out of bounds or lands mid-char.
+#[cfg(test)]
 pub(super) fn byte_to_char(line: &str, byte: usize) -> Option<usize> {
     if byte > line.len() {
         return None;

@@ -264,6 +264,16 @@ impl SnapshotRechecker {
             });
         }
 
+        if !crate::validator::same_path(
+            Path::new(&snapshot.workspace_root),
+            reader.workspace_root(),
+        ) {
+            return Err(DriftReason::PathInvalid {
+                path: snapshot.workspace_root.clone(),
+                reason: "workspace root changed since snapshot capture".to_owned(),
+            });
+        }
+
         let root = canonical_root(reader.workspace_root());
         let mut to_check = BTreeSet::new();
         for key in snapshot.document_versions.keys() {

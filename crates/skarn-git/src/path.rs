@@ -13,15 +13,41 @@ use crate::GitError;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Strip the `\\?\` / `\\?\UNC\` extended-length prefix Windows APIs can
-/// produce, so user-visible paths and git's workdir compare equal.
+/// Strip the `\\?\` / `\\?\UNC\` extended-length prefix (and forward-slash
+/// equivalents) Windows APIs can produce, so user-visible paths and git's
+/// workdir compare equal. Non-UTF-8 Unix paths without a prefix are returned
+/// untouched.
 pub(crate) fn normalize(path: &Path) -> PathBuf {
     let text = path.as_os_str().to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+    if let Some(rest) = text
+        .strip_prefix(r"\\?\")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'\\'
+        })
+        .map(|r| &r[4..])
+    {
         return PathBuf::from(format!(r"\\{rest}"));
     }
-    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    PathBuf::from(stripped)
+    if let Some(rest) = text
+        .strip_prefix("//?/")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'/'
+        })
+        .map(|r| &r[4..])
+    {
+        return PathBuf::from(format!("//{rest}"));
+    }
+    if let Some(rest) = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix("//?/"))
+    {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
 }
 
 /// Repo-relative path with `/` separators (libgit2's path form; a no-op on
@@ -144,13 +170,29 @@ fn strip_workdir_components(workdir: &Path, absolute: &Path) -> Option<PathBuf> 
     None
 }
 
+fn is_git_dir_component(part: &std::ffi::OsStr) -> bool {
+    let text = part.to_string_lossy();
+    let trimmed = if cfg!(windows) {
+        text.trim_end_matches(['.', ' '])
+    } else {
+        text.as_ref()
+    };
+    trimmed.eq_ignore_ascii_case(".git")
+}
+
+fn contains_git_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(part) => is_git_dir_component(part),
+        _ => false,
+    })
+}
+
 fn clean_relative(rel: &Path, original: &Path) -> Result<PathBuf, GitError> {
     let mut out = PathBuf::new();
     for component in rel.components() {
         match component {
             Component::Normal(part) => {
-                let text = part.to_string_lossy();
-                if text.eq_ignore_ascii_case(".git") {
+                if is_git_dir_component(part) {
                     // Never let a caller address the repository metadata:
                     // that is never a user file and a write there is not a
                     // work-tree operation.
@@ -170,8 +212,8 @@ fn clean_relative(rel: &Path, original: &Path) -> Result<PathBuf, GitError> {
 }
 
 /// Canonicalize the deepest existing ancestor of `workdir/clean` and require
-/// it to stay under the canonical work tree. A path whose parents do not exist
-/// yet is accepted on the lexical check alone (there is nothing to traverse).
+/// it to stay under the canonical work tree without traversing into `.git` or
+/// through a dangling symlink.
 fn verify_canonical(workdir: &Path, clean: &Path, original: &Path) -> Result<(), GitError> {
     let workdir_canon = fs::canonicalize(workdir)
         .map(|path| normalize(&path))
@@ -179,22 +221,40 @@ fn verify_canonical(workdir: &Path, clean: &Path, original: &Path) -> Result<(),
     let workdir_folded = fold(&workdir_canon);
     let mut probe = workdir_canon.join(clean);
     loop {
-        if !is_within(&workdir_folded, &fold(&probe)) && fold(&probe) != workdir_folded {
+        if !is_within(&workdir_folded, &fold(&probe)) {
             // Walked above the work tree without finding an existing entry:
             // the lexical check already passed, so there is nothing to
             // resolve.
             return Ok(());
         }
-        if let Ok(canon) = fs::canonicalize(&probe) {
-            let canon = normalize(&canon);
-            if is_within(&workdir_folded, &fold(&canon)) {
+        match fs::canonicalize(&probe) {
+            Ok(canon) => {
+                let canon = normalize(&canon);
+                if !is_within(&workdir_folded, &fold(&canon)) {
+                    return Err(escape(original));
+                }
+                if let Some(rel) = strip_workdir_components(&workdir_canon, &canon) {
+                    if contains_git_component(&rel) {
+                        return Err(escape(original));
+                    }
+                }
                 return Ok(());
             }
-            return Err(escape(original));
-        }
-        match probe.parent() {
-            Some(parent) => probe = parent.to_path_buf(),
-            None => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Reject dangling symlinks (whose target may lie outside the
+                // work tree or inside `.git` and would be created on write).
+                if let Ok(meta) = fs::symlink_metadata(&probe) {
+                    if meta.file_type().is_symlink() {
+                        return Err(escape(original));
+                    }
+                }
+                match probe.parent() {
+                    Some(parent) => probe = parent.to_path_buf(),
+                    None => return Ok(()),
+                }
+            }
+            // Fail closed on ELOOP, PermissionDenied, or other metadata errors.
+            Err(_) => return Err(escape(original)),
         }
     }
 }
@@ -308,5 +368,46 @@ mod tests {
         } else {
             assert_eq!(output, PathBuf::from(r"a\b.txt"));
         }
+    }
+
+    #[test]
+    fn normalize_handles_case_insensitive_unc_and_forward_slashes() {
+        assert_eq!(
+            normalize(Path::new(r"\\?\Unc\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize(Path::new("//?/unc/server/share/repo")),
+            PathBuf::from("//server/share/repo")
+        );
+        assert_eq!(
+            normalize(Path::new("//?/C:/repo/src")),
+            PathBuf::from("C:/repo/src")
+        );
+    }
+
+    #[test]
+    fn rejects_git_component_and_dangling_symlink() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        if cfg!(windows) {
+            assert!(clean_relative(Path::new(".git./config"), Path::new(".git./config")).is_err());
+            assert!(clean_relative(Path::new(".git /config"), Path::new(".git /config")).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dangling = ws.path().join("dangling");
+            symlink(outside.path().join("new.txt"), &dangling).expect("dangling symlink");
+            assert!(checked_relative(ws.path(), Path::new("dangling")).is_err());
+
+            let git_dir = ws.path().join(".git");
+            fs::create_dir_all(&git_dir).expect("mkdir .git");
+            let git_link = ws.path().join("sneaky");
+            symlink(&git_dir, &git_link).expect("symlink to .git");
+            assert!(checked_relative(ws.path(), Path::new("sneaky/config")).is_err());
+        }
+        #[cfg(not(unix))]
+        let _ = (ws, outside);
     }
 }

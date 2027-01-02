@@ -180,6 +180,14 @@ impl GitRepo {
                         GitError::Other(format!("cannot create `{}`: {err}", rel.display()))
                     })?;
                 }
+                if fs::symlink_metadata(&abs).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    fs::remove_file(&abs).map_err(|err| {
+                        GitError::Other(format!(
+                            "cannot replace symlink `{}`: {err}",
+                            rel.display()
+                        ))
+                    })?;
+                }
                 fs::write(&abs, blob.content()).map_err(|err| {
                     GitError::Other(format!("cannot write `{}`: {err}", rel.display()))
                 })?;

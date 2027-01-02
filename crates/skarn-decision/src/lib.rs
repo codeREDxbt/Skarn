@@ -92,6 +92,11 @@ pub fn scrub_secrets_with_keys(input: &str, registered_keys: &[&str]) -> String 
 
     working = redact_prefix_tokens(&working, "sk-", 4, is_token_char);
     working = redact_prefix_tokens(&working, "AIza", 8, is_token_char);
+    working = redact_prefix_tokens(&working, "gsk_", 8, is_token_char);
+    working = redact_prefix_tokens(&working, "hf_", 8, is_alnum_or_underscore);
+    working = redact_prefix_tokens(&working, "AKIA", 12, is_alnum_or_underscore);
+    working = redact_prefix_tokens(&working, "ya29.", 10, is_token_char);
+    working = redact_prefix_tokens(&working, "glpat-", 10, is_token_char);
     working = redact_prefix_tokens(&working, "ghp_", 10, is_alnum_or_underscore);
     working = redact_prefix_tokens(&working, "github_pat_", 10, is_alnum_or_underscore);
     working = redact_prefix_tokens(&working, "xoxb-", 6, is_token_char);
@@ -101,10 +106,17 @@ pub fn scrub_secrets_with_keys(input: &str, registered_keys: &[&str]) -> String 
     working = redact_case_insensitive_scheme(&working, "bearer ");
     working = redact_case_insensitive_scheme(&working, "basic ");
     working = redact_header_or_kv(&working, "authorization");
+    working = redact_header_or_kv(&working, "proxy-authorization");
     working = redact_header_or_kv(&working, "x-api-key");
     working = redact_header_or_kv(&working, "x-goog-api-key");
+    working = redact_header_or_kv(&working, "x-auth-token");
     working = redact_header_or_kv(&working, "api_key");
+    working = redact_header_or_kv(&working, "api-key");
     working = redact_header_or_kv(&working, "apikey");
+    working = redact_header_or_kv(&working, "access_token");
+    working = redact_header_or_kv(&working, "access-token");
+    working = redact_header_or_kv(&working, "auth_token");
+    working = redact_header_or_kv(&working, "client_secret");
     working = scrub_image_data_urls(&working);
 
     working

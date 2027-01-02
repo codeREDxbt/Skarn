@@ -40,11 +40,8 @@
     "apps/skarn-gpui/src/updates/release_notes.rs": 1,
     "crates/skarn-ai/src/agent/session/store.rs": 1,
     "crates/skarn-ai/src/agent/subagent_turn.rs": 2,
-    "crates/skarn-decision/src/orchestrator/evaluate.rs": 1,
     "crates/skarn-decision/src/orchestrator/mod.rs": 1,
     "crates/skarn-decision/src/policy.rs": 1,
-    "crates/skarn-decision/src/providers.rs": 1,
-    "crates/skarn-decision/src/validator/schema.rs": 12,
     "crates/skarn-git/src/worktree.rs": 1,
     "crates/skarn-runtime/src/plane_installer/installer.rs": 1,
     "crates/skarn-runtime/src/plane_installer/login_task.rs": 1,
@@ -52,7 +49,6 @@
     "crates/skarn-runtime/src/sessions/prompt.rs": 1,
     "crates/skarn-runtime/src/sessions/rules_and_storage.rs": 2,
     "crates/skarn-runtime/src/state/lifecycle.rs": 1,
-    "crates/skarn-runtime/src/terminal/mod.rs": 1,
-    "crates/skarn-settings/src/settings/paths.rs": 2
+    "crates/skarn-runtime/src/terminal/mod.rs": 1
   }
 }

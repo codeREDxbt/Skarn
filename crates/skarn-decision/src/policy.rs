@@ -27,7 +27,13 @@ impl CalibrationTable {
     /// or `High`/`Critical` risk actions.
     pub const FAIL_CLOSED_THRESHOLD: f64 = 1.01;
 
-    pub fn insert(&mut self, entry: CalibrationEntry) {
+    pub fn insert(&mut self, mut entry: CalibrationEntry) {
+        if !entry.min_raw_confidence.is_finite()
+            || entry.min_raw_confidence < 0.0
+            || entry.min_raw_confidence > 1.0
+        {
+            entry.min_raw_confidence = Self::FAIL_CLOSED_THRESHOLD;
+        }
         self.entries.insert(
             (entry.provider_id.clone(), entry.action_class, entry.risk),
             entry,
@@ -152,13 +158,16 @@ impl ScopedPolicyStore {
     }
 
     /// Reconstruct from persisted project grants, filtering out any malformed
-    /// `AllowSession` entries or `AllowProject` entries targeting `High`/`Critical`.
+    /// `AllowOnce`/`AllowSession` entries or `AllowProject` entries targeting `High`/`Critical`.
     pub fn load_persisted(entries: Vec<ScopedGrantEntry>) -> Self {
         let grants = entries
             .into_iter()
             .filter(|e| {
-                !(matches!(e.decision, GrantDecision::AllowSession)
-                    || matches!(e.decision, GrantDecision::AllowProject)
+                !e.target_pattern.trim().is_empty()
+                    && !(matches!(
+                        e.decision,
+                        GrantDecision::AllowOnce | GrantDecision::AllowSession
+                    ) || matches!(e.decision, GrantDecision::AllowProject)
                         && e.max_risk >= RiskLevel::High)
             })
             .collect();
@@ -211,10 +220,14 @@ impl ScopedPolicyStore {
 }
 
 fn pattern_matches(pattern: &str, target: &str) -> bool {
-    let pat = pattern.trim();
-    if pat == "*" || pat.is_empty() {
+    let pat = pattern.trim().replace('\\', "/");
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "*" {
         return true;
     }
+    let target = target.replace('\\', "/");
     if let Some(prefix) = pat.strip_suffix('*') {
         return target.starts_with(prefix);
     }
@@ -458,16 +471,17 @@ impl RulesLoader {
             }
         }
 
-        let ws_candidates = [
-            workspace_root.join("AGENTS.md"),
-            workspace_root.join(".skarn").join("rules"),
-        ];
+        let ws_candidates = ["AGENTS.md", ".skarn/rules"];
 
-        for path in ws_candidates {
-            if path.is_file() {
+        for rel in ws_candidates {
+            let display_path = workspace_root.join(rel);
+            let Ok(resolved) = crate::validator::resolve_rooted(workspace_root, rel) else {
+                continue;
+            };
+            if resolved.is_file() {
                 if !workspace_trusted {
                     sources.push(RuleSource {
-                        path: path.to_string_lossy().into_owned(),
+                        path: display_path.to_string_lossy().into_owned(),
                         scope: RuleScope::Workspace,
                         active: false,
                         reason: Some("workspace_untrusted".to_owned()),
@@ -475,14 +489,14 @@ impl RulesLoader {
                     });
                     continue;
                 }
-                if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok(bytes) = std::fs::read(&resolved) {
                     let bounded = &bytes[..bytes.len().min(Self::MAX_RULE_BYTES)];
                     let text = String::from_utf8_lossy(bounded);
                     let digest = sha256_bytes(bounded);
                     combined.push_str(&text);
                     combined.push('\n');
                     sources.push(RuleSource {
-                        path: path.to_string_lossy().into_owned(),
+                        path: display_path.to_string_lossy().into_owned(),
                         scope: RuleScope::Workspace,
                         active: true,
                         reason: None,
@@ -713,5 +727,51 @@ mod tests {
             let parsed: PermissionMode = serde_json::from_str(raw).expect(raw);
             assert_eq!(parsed, expected, "alias {raw}");
         }
+    }
+
+    #[test]
+    fn phase3b_policy_fail_closed_hardening() {
+        assert!(!pattern_matches("", "src/main.rs"));
+        assert!(pattern_matches("src/*", r"src\main.rs"));
+
+        let loaded = ScopedPolicyStore::load_persisted(vec![
+            ScopedGrantEntry {
+                action_class: ActionClass::FileEdit,
+                target_pattern: "".to_owned(),
+                decision: GrantDecision::AllowProject,
+                max_risk: RiskLevel::Low,
+            },
+            ScopedGrantEntry {
+                action_class: ActionClass::FileEdit,
+                target_pattern: "*".to_owned(),
+                decision: GrantDecision::AllowOnce,
+                max_risk: RiskLevel::Low,
+            },
+        ]);
+        assert!(loaded.entries().is_empty());
+
+        let mut cal = CalibrationTable::default();
+        cal.insert(CalibrationEntry {
+            provider_id: "p".to_owned(),
+            action_class: ActionClass::ReadInspect,
+            risk: RiskLevel::Low,
+            min_raw_confidence: f64::NAN,
+            calibrated_accuracy: 1.0,
+        });
+        assert!(
+            !cal.is_calibrated_pass("p", ActionClass::ReadInspect, RiskLevel::Low, 1.0)
+                .0
+        );
+        cal.insert(CalibrationEntry {
+            provider_id: "p".to_owned(),
+            action_class: ActionClass::ReadInspect,
+            risk: RiskLevel::Low,
+            min_raw_confidence: -1.0,
+            calibrated_accuracy: 1.0,
+        });
+        assert!(
+            !cal.is_calibrated_pass("p", ActionClass::ReadInspect, RiskLevel::Low, 0.99)
+                .0
+        );
     }
 }

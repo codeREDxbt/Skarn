@@ -43,6 +43,10 @@ impl DecisionCancelToken {
     pub async fn cancelled(&self) {
         loop {
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            // Register the waiter BEFORE checking the atomic flag so a cancel()
+            // racing between is_cancelled() and the first poll cannot lose the wakeup.
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }
@@ -239,10 +243,9 @@ impl DecisionProvider for ScriptedMockProvider {
 }
 
 #[derive(Clone, Debug)]
-#[allow(clippy::large_enum_variant)]
 pub enum AdversarialMode {
     RawJson(String),
-    Result(DecisionResult),
+    Result(Box<DecisionResult>),
     Error(ProviderError),
     Sleep(Duration),
 }
@@ -308,7 +311,7 @@ impl DecisionProvider for AdversarialMockProvider {
                     usage: None,
                 }),
             },
-            AdversarialMode::Result(res) => Ok(res.clone()),
+            AdversarialMode::Result(res) => Ok((**res).clone()),
             AdversarialMode::Error(err) => Err(err.clone()),
             AdversarialMode::Sleep(dur) => {
                 tokio::select! {

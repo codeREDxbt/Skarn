@@ -318,7 +318,17 @@ impl WorktreeManager {
             }
             args.push("--".to_owned());
             args.push(wt_canon.to_string_lossy().into_owned());
-            let _ = run_git_command(&repo_canon, &args, "worktree_remove", WORKTREE_TIMEOUT);
+            if let Err(err) =
+                run_git_command(&repo_canon, &args, "worktree_remove", WORKTREE_TIMEOUT)
+            {
+                let unregistered = err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("is not a working tree");
+                if !force && !unregistered {
+                    return Err(err);
+                }
+            }
         }
 
         if wt_canon.exists() {
@@ -363,7 +373,7 @@ impl WorktreeManager {
         let repo = git2::Repository::discover(repo_root).map_err(|_| GitError::NotAGitRepo {
             path: path::normalize(repo_root).display().to_string(),
         })?;
-        let common_dir = canonical_or_normalized(repo.path());
+        let common_dir = canonical_or_normalized(repo.commondir());
         drop(repo);
 
         let admin_dir = common_dir.join("worktrees");
@@ -380,6 +390,9 @@ impl WorktreeManager {
             ))
         })?;
         for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                continue;
+            }
             let entry_dir = entry.path();
             if !entry_dir.is_dir() {
                 continue;
@@ -600,13 +613,19 @@ fn remove_dir_resilient(dir: &Path) -> Result<(), GitError> {
 #[cfg(windows)]
 #[allow(clippy::permissions_set_readonly_false)] // Windows-only: clears DOS read-only flag on git objects/packfiles before removal.
 fn clear_readonly_recursive(dir: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     if let Ok(meta) = fs::symlink_metadata(dir) {
         let mut perms = meta.permissions();
         if perms.readonly() {
             perms.set_readonly(false);
             let _ = fs::set_permissions(dir, perms);
         }
-        if meta.is_dir() && !meta.file_type().is_symlink() {
+        // Skip both symlinks and NTFS junctions/mount points (reparse points).
+        if meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        {
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     clear_readonly_recursive(&entry.path());

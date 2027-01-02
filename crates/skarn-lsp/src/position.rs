@@ -13,8 +13,13 @@ use skarn_core::{Buffer, Position};
 
 /// Our (code-point) position → the LSP wire position, against full text.
 pub fn to_lsp(text: &str, pos: Position) -> lsp_types::Position {
-    let line_text = nth_line(text, pos.line);
-    lsp_types::Position::new(pos.line as u32, char_col_to_utf16(line_text, pos.col))
+    let last = line_count(text).saturating_sub(1);
+    let line = pos.line.min(last);
+    let line_text = nth_line(text, line);
+    lsp_types::Position::new(
+        u32::try_from(line).unwrap_or(u32::MAX),
+        char_col_to_utf16(line_text, pos.col),
+    )
 }
 
 /// The LSP wire position → our (code-point) position, against full text.
@@ -35,8 +40,12 @@ pub fn to_core(text: &str, lsp: lsp_types::Position) -> Position {
 
 /// The buffer variant of [`to_lsp`] (reads the line off the rope).
 pub fn to_lsp_buffer(buffer: &Buffer, pos: Position) -> lsp_types::Position {
-    let line_text = buffer.line(pos.line).unwrap_or_default();
-    lsp_types::Position::new(pos.line as u32, char_col_to_utf16(&line_text, pos.col))
+    let line = pos.line.min(buffer.line_count().saturating_sub(1));
+    let line_text = buffer.line(line).unwrap_or_default();
+    lsp_types::Position::new(
+        u32::try_from(line).unwrap_or(u32::MAX),
+        char_col_to_utf16(&line_text, pos.col),
+    )
 }
 
 /// The buffer variant of [`to_core`].
@@ -69,16 +78,18 @@ fn char_col_to_utf16(line: &str, col: usize) -> u32 {
 }
 
 /// UTF-16 unit offset → code-point column (clamped; an offset that lands
-/// inside a surrogate pair rounds down to the containing character).
+/// inside a surrogate pair rounds up to the next character boundary).
 fn utf16_col_to_char(line: &str, units: u32) -> usize {
     let mut seen = 0u32;
+    let mut count = 0usize;
     for (col, ch) in line.chars().enumerate() {
         if seen >= units {
             return col;
         }
-        seen += ch.len_utf16() as u32;
+        seen = seen.saturating_add(ch.len_utf16() as u32);
+        count = col + 1;
     }
-    line.chars().count()
+    count
 }
 
 #[cfg(test)]

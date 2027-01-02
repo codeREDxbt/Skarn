@@ -67,9 +67,33 @@ impl OsCredentialStore {
     fn map_err(err: keyring::Error) -> CredentialError {
         match err {
             keyring::Error::NoEntry => CredentialError::NoEntry,
-            other => CredentialError::Other(other.to_string()),
+            keyring::Error::BadEncoding(_) => {
+                CredentialError::Other("keyring entry had invalid encoding".into())
+            }
+            keyring::Error::TooLong(field, _) => {
+                CredentialError::Other(format!("keyring field `{field}` exceeded length limit"))
+            }
+            keyring::Error::Invalid(field, _) => {
+                CredentialError::Other(format!("keyring field `{field}` was invalid"))
+            }
+            keyring::Error::PlatformFailure(_) => {
+                CredentialError::Other("keyring platform failure".into())
+            }
+            keyring::Error::NoStorageAccess(_) => {
+                CredentialError::Other("keyring storage unavailable".into())
+            }
+            _ => CredentialError::Other("keyring operation failed".into()),
         }
     }
+}
+
+/// Serialize OS keyring migration/set/delete calls within this process so a
+/// concurrent read-migration cannot race with Disconnect or a key update.
+fn keyring_op_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl CredentialStore for OsCredentialStore {
@@ -126,24 +150,14 @@ fn fallback_read_in(dir: &Path, user: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Write `key` (trimmed) as the fallback copy for `user` inside `dir`.
+/// Write `key` (trimmed) atomically as the fallback copy for `user` inside `dir`
+/// (`0o600` on Unix via [`crate::settings::write_atomic`]).
 fn fallback_write_in(dir: &Path, user: &str, key: &str) -> Result<(), SkarnError> {
     let Some(path) = fallback_path_in(dir, user) else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            SkarnError::Config(format!(
-                "could not create the fallback key directory: {err}"
-            ))
-        })?;
-    }
-    std::fs::write(&path, key.trim()).map_err(|err| {
-        SkarnError::Config(format!(
-            "could not write the fallback key file {}: {err}",
-            path.display()
-        ))
-    })
+    crate::settings::write_atomic(&path, key.trim().as_bytes())
+        .map_err(|err| SkarnError::Config(format!("could not write the fallback key file: {err}")))
 }
 
 /// Write the live fallback copy for `user` (settings dir).
@@ -164,8 +178,7 @@ fn fallback_delete_in(dir: &Path, user: &str) -> Result<(), SkarnError> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(SkarnError::Config(format!(
-            "could not remove the fallback key file {}: {err}",
-            path.display()
+            "could not remove the fallback key file: {err}"
         ))),
     }
 }
@@ -308,7 +321,13 @@ fn store_key(
                 }
                 return Ok(());
             }
-            Err(err) => format!("keyring write failed: {err}"),
+            Err(err) => {
+                let msg = match OsCredentialStore::map_err(err) {
+                    CredentialError::NoEntry => "no entry".into(),
+                    CredentialError::Other(m) => m,
+                };
+                format!("keyring write failed: {msg}")
+            }
         },
         Err(SkarnError::Config(message)) => message,
         Err(other) => other.to_string(),
@@ -320,6 +339,7 @@ fn store_key(
 /// Read the stored API key. `Ok(None)` = nothing stored yet (first run,
 /// or after Disconnect).
 pub fn api_key_get() -> Result<Option<String>, SkarnError> {
+    let _guard = keyring_op_guard();
     let new_dir = crate::Settings::settings_dir().ok();
     let old_dir = crate::settings::legacy_settings_dir_if_active();
     migrate_and_get_in(
@@ -335,6 +355,7 @@ pub fn api_key_get() -> Result<Option<String>, SkarnError> {
 /// Store (overwrite) the API key — the Connect flow's final step, after
 /// validation succeeded.
 pub fn api_key_set(key: &str) -> Result<(), SkarnError> {
+    let _guard = keyring_op_guard();
     store_key(ENTRY, key, entry_for(SERVICE, ENTRY))
 }
 
@@ -342,6 +363,7 @@ pub fn api_key_set(key: &str) -> Result<(), SkarnError> {
 /// Phase R5: the agent's web_search tool reads it through the shell's
 /// turn-request seam; settings.json never carries it.
 pub fn brave_key_get() -> Result<Option<String>, SkarnError> {
+    let _guard = keyring_op_guard();
     let new_dir = crate::Settings::settings_dir().ok();
     let old_dir = crate::settings::legacy_settings_dir_if_active();
     migrate_and_get_in(
@@ -364,6 +386,7 @@ pub fn migrate_legacy_credentials() -> Result<(), SkarnError> {
 /// Store (overwrite) the Brave Search API key — the Agent section's
 /// field, on commit.
 pub fn brave_key_set(key: &str) -> Result<(), SkarnError> {
+    let _guard = keyring_op_guard();
     store_key(BRAVE_ENTRY, key, entry_for(SERVICE, BRAVE_ENTRY))
 }
 
@@ -373,11 +396,18 @@ fn delete_key(user: &str) -> Result<(), SkarnError> {
     // after Disconnect.
     fallback_delete(user)?;
     if let Some(old_dir) = crate::settings::legacy_settings_dir_if_active() {
-        let _ = fallback_delete_in(&old_dir, user);
+        fallback_delete_in(&old_dir, user)?;
     }
     match entry_for(SERVICE, user)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
-        Err(err) => return Err(SkarnError::Config(format!("keyring delete failed: {err}"))),
+        Err(err) => {
+            let safe = OsCredentialStore::map_err(err);
+            let msg = match safe {
+                CredentialError::NoEntry => "no entry".into(),
+                CredentialError::Other(m) => m,
+            };
+            return Err(SkarnError::Config(format!("keyring delete failed: {msg}")));
+        }
     }
     if let Ok(legacy) = entry_for(LEGACY_SERVICE, user) {
         let _ = legacy.delete_credential();
@@ -387,11 +417,13 @@ fn delete_key(user: &str) -> Result<(), SkarnError> {
 
 /// Remove the stored Brave Search API key. A missing entry is a no-op.
 pub fn brave_key_delete() -> Result<(), SkarnError> {
+    let _guard = keyring_op_guard();
     delete_key(BRAVE_ENTRY)
 }
 
 /// Remove the stored API key (Disconnect). A missing entry is a no-op.
 pub fn api_key_delete() -> Result<(), SkarnError> {
+    let _guard = keyring_op_guard();
     delete_key(ENTRY)
 }
 

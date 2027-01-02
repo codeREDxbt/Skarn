@@ -205,11 +205,11 @@ impl Settings {
     /// Insert or promote `path` to the front of `recent_projects`, keeping at
     /// most [`MAX_RECENT_PROJECTS`] unique entries ordered newest-first.
     pub fn record_recent_project(&mut self, path: &Path, now_ms: u64) {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let raw_path = canonical.to_string_lossy().into_owned();
+        let normalized = normalize_workspace_path(path);
+        let raw_path = normalized.to_string_lossy().into_owned();
         let norm_new = normalize_project_key(&raw_path);
         let alt_norm = normalize_project_key(&path.to_string_lossy());
-        let name = project_basename(&canonical);
+        let name = project_basename(&normalized);
         self.recent_projects.retain(|entry| {
             let key = normalize_project_key(&entry.path);
             key != norm_new && key != alt_norm
@@ -238,7 +238,11 @@ impl Settings {
     /// equivalent existing entry. Returns the normalized path.
     pub fn trust_workspace(&mut self, path: &Path) -> PathBuf {
         let normalized = normalize_workspace_path(path);
-        let key = normalize_project_key(&normalized.to_string_lossy());
+        let text = normalized.to_string_lossy();
+        if text.trim().is_empty() {
+            return normalized;
+        }
+        let key = normalize_project_key(&text);
         self.trusted_workspaces
             .retain(|entry| normalize_workspace_key(entry) != key);
         self.trusted_workspaces.push(normalized.clone());

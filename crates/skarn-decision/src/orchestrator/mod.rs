@@ -114,15 +114,15 @@ impl DecisionOrchestrator {
         executor: Option<&dyn ActionExecutor>,
         cancel: &DecisionCancelToken,
     ) -> DecisionOutcome {
-        self.evaluate_internal(
+        self.evaluate_internal(evaluate::EvalContext {
             request,
-            None,
+            tier1_proposal: None,
             state_reader,
             policy_store,
             approval,
             executor,
             cancel,
-        )
+        })
         .await
     }
 
@@ -139,7 +139,7 @@ impl DecisionOrchestrator {
         executor: Option<&dyn ActionExecutor>,
         cancel: &DecisionCancelToken,
     ) -> DecisionOutcome {
-        self.evaluate_internal(
+        self.evaluate_internal(evaluate::EvalContext {
             request,
             tier1_proposal,
             state_reader,
@@ -147,7 +147,7 @@ impl DecisionOrchestrator {
             approval,
             executor,
             cancel,
-        )
+        })
         .await
     }
 }

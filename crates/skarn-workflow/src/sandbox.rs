@@ -343,6 +343,7 @@ fn evaluate(
     let mut ctx = Context::default();
     ctx.runtime_limits_mut()
         .set_loop_iteration_limit(limits.max_loop_iterations);
+    ctx.runtime_limits_mut().set_recursion_limit(128);
     harden_realm(&mut ctx)?;
     facade::install(&mut ctx, Rc::clone(facade)).map_err(engine_error)?;
 
@@ -625,6 +626,12 @@ impl Scan<'_> {
                 if quote == b'`' && literal.contains("${") {
                     return Err(WorkflowError::NonLiteralCommand {
                         found: "a template literal with `${}`".to_owned(),
+                    });
+                }
+                self.skip_trivia();
+                if !matches!(self.peek(), Some(b',' | b')')) {
+                    return Err(WorkflowError::NonLiteralCommand {
+                        found: self.snippet(),
                     });
                 }
                 Ok(Some(literal))

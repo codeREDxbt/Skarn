@@ -24,14 +24,24 @@ pub mod tree;
 /// paths are returned borrowed without allocation.
 pub fn strip_verbatim_prefix(raw: &str) -> Cow<'_, str> {
     if let Some(rest) = raw
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+        .strip_prefix(r"\\?\")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'\\'
+        })
+        .map(|r| &r[4..])
     {
         return Cow::Owned(format!(r"\\{rest}"));
     }
     if let Some(rest) = raw
-        .strip_prefix("//?/UNC/")
-        .or_else(|| raw.strip_prefix("//?/unc/"))
+        .strip_prefix("//?/")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'/'
+        })
+        .map(|r| &r[4..])
     {
         return Cow::Owned(format!("//{rest}"));
     }
@@ -48,6 +58,9 @@ pub fn strip_verbatim_prefix(raw: &str) -> Cow<'_, str> {
 pub fn strip_verbatim_path(path: &Path) -> PathBuf {
     let raw = path.as_os_str().to_string_lossy();
     let stripped = strip_verbatim_prefix(&raw);
+    if stripped.len() == raw.len() {
+        return path.to_path_buf();
+    }
     PathBuf::from(stripped.as_ref())
 }
 
@@ -86,6 +99,10 @@ mod tests {
         );
         assert_eq!(
             strip_verbatim_prefix(r"\\?\unc\fileserver\team\proj"),
+            r"\\fileserver\team\proj"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\Unc\fileserver\team\proj"),
             r"\\fileserver\team\proj"
         );
         assert_eq!(strip_verbatim_prefix("//?/C:/foo/bar"), "C:/foo/bar");

@@ -276,21 +276,37 @@ mod cases {
         let mut buf = Vec::new();
         assert_eq!(
             read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
-            Some(true),
-            "the 64-byte line overflows"
+            Some((true, 65)),
+            "the 64-byte line overflows and reports consumed byte count"
         );
         assert!(buf.is_empty());
         assert_eq!(
             read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
-            Some(false)
+            Some((false, 7))
         );
         assert_eq!(buf, b"needle\n");
         assert_eq!(
             read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
-            Some(true),
+            Some((true, 71)),
             "the last overlong line is consumed"
         );
         assert_eq!(read_bounded_line(&mut reader, &mut buf, 32).unwrap(), None);
+    }
+
+    #[test]
+    fn json_parser_enforces_depth_u64_bounds_and_unpaired_surrogates() {
+        use super::super::json::Json;
+        let deep = "[".repeat(40) + &"]".repeat(40);
+        assert!(Json::parse(&deep).is_err(), "deeply nested JSON must fail");
+
+        assert_eq!(Json::parse("1e30").unwrap().as_u64(), None);
+        assert_eq!(Json::parse("42").unwrap().as_u64(), Some(42));
+
+        assert_eq!(
+            Json::parse(r#""\uD83D\u0041""#).unwrap().as_str(),
+            Some("\u{FFFD}A"),
+            "unpaired high surrogate must not swallow following \\u0041"
+        );
     }
 
     #[test]

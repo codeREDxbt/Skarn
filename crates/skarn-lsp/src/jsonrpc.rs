@@ -77,17 +77,20 @@ pub fn classify(value: Value) -> Option<Incoming> {
             params: object.get("params").cloned().unwrap_or(Value::Null),
         }),
         (Some(id), None) => {
-            let outcome = if let Some(error) = object.get("error").and_then(Value::as_object) {
-                Err(RpcError {
+            let outcome = match object.get("error") {
+                Some(Value::Object(error)) => Err(RpcError {
                     code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
                     message: error
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
-                })
-            } else {
-                Ok(object.get("result").cloned().unwrap_or(Value::Null))
+                }),
+                Some(other) => Err(RpcError {
+                    code: -32603,
+                    message: format!("malformed error payload: {other}"),
+                }),
+                None => Ok(object.get("result").cloned().unwrap_or(Value::Null)),
             };
             Some(Incoming::Response { id, outcome })
         }

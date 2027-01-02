@@ -30,7 +30,9 @@ pub struct CorruptLine {
 pub struct LoadedJournal {
     /// The file that was read (whether or not it existed).
     pub path: PathBuf,
-    /// Valid records in file order.
+    /// Readable JSONL records in file order (malformed known-kind payloads are
+    /// kept for sequence continuity and also listed in `corrupt`, while
+    /// [`ResumePlan`] skips them and `load_verified` rejects them).
     pub entries: Vec<JournalEntry>,
     /// Damaged lines and malformed known-kind payloads, in file order.
     pub corrupt: Vec<CorruptLine>,
@@ -80,8 +82,10 @@ pub(super) fn parse_journal(path: &Path, bytes: &[u8]) -> LoadedJournal {
         }
         match serde_json::from_slice::<JournalEntry>(line) {
             Ok(entry) => {
-                // A known kind with a malformed payload is damage too: the
-                // record is readable, but resume cannot use it.
+                // A known kind with a malformed payload is damage too: keep it
+                // in `corrupt` (so `load_verified` fails closed and `ResumePlan`
+                // skips it) while retaining the envelope in `entries` so
+                // `next_seq` never reuses the sequence number.
                 if let Some(Err(detail)) = event_from_entry(&entry) {
                     loaded.corrupt.push(CorruptLine {
                         line: line_number,
@@ -183,7 +187,12 @@ impl ResumePlan {
                     // A retried ask is paid twice; the plan keeps the spend
                     // truthfully and the latest result for replay.
                     plan.tokens = plan.tokens.saturating_add(*tokens);
-                    plan.spent_usd += *cost_usd;
+                    if cost_usd.is_finite() && *cost_usd >= 0.0 {
+                        let next = plan.spent_usd + *cost_usd;
+                        if next.is_finite() {
+                            plan.spent_usd = next;
+                        }
+                    }
                     plan.finished_asks.insert(
                         step_id.clone(),
                         AskOutcome {

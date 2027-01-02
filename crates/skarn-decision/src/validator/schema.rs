@@ -3,7 +3,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::types::{DecisionRequest, DecisionResult, DecisionType, ValidationError};
+use crate::types::{
+    DecisionRequest, DecisionResult, DecisionType, ProviderUsage, RiskLevel, ValidationError,
+};
 
 use super::path::{canonical_root, is_secret_path, rel_display, resolve_rooted, same_path};
 use super::registry::{ActionRegistry, ValidatedAction, ValidatedDecision};
@@ -11,34 +13,39 @@ use super::{MAX_CONTENT_BYTES, MAX_EVIDENCE_REFS, MAX_PATH_LEN, MAX_RAW_PAYLOAD_
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawDecisionResultGuard {
-    #[allow(dead_code)]
-    provider: serde_json::Value,
-    #[allow(dead_code)]
-    model: serde_json::Value,
-    #[allow(dead_code)]
-    decision_type: serde_json::Value,
-    #[allow(dead_code)]
+struct StrictDecisionResult {
+    provider: String,
+    model: String,
+    decision_type: DecisionType,
     value: serde_json::Value,
-    #[allow(dead_code)]
-    probabilities: serde_json::Value,
-    #[allow(dead_code)]
-    raw_confidence: serde_json::Value,
-    #[allow(dead_code)]
-    evidence_refs: serde_json::Value,
-    #[allow(dead_code)]
-    risk: serde_json::Value,
-    #[allow(dead_code)]
-    latency_ms: serde_json::Value,
+    probabilities: std::collections::BTreeMap<String, f64>,
+    raw_confidence: f64,
+    evidence_refs: Vec<String>,
+    risk: RiskLevel,
+    latency_ms: u64,
+    reasoning_summary: Option<String>,
+    validation_errors: Vec<ValidationError>,
     #[serde(default)]
-    #[allow(dead_code)]
-    reasoning_summary: serde_json::Value,
-    #[serde(default)]
-    #[allow(dead_code)]
-    validation_errors: serde_json::Value,
-    #[serde(default)]
-    #[allow(dead_code)]
-    usage: serde_json::Value,
+    usage: Option<ProviderUsage>,
+}
+
+impl From<StrictDecisionResult> for DecisionResult {
+    fn from(strict: StrictDecisionResult) -> Self {
+        Self {
+            provider: strict.provider,
+            model: strict.model,
+            decision_type: strict.decision_type,
+            value: strict.value,
+            probabilities: strict.probabilities,
+            raw_confidence: strict.raw_confidence,
+            evidence_refs: strict.evidence_refs,
+            risk: strict.risk,
+            latency_ms: strict.latency_ms,
+            reasoning_summary: strict.reasoning_summary,
+            validation_errors: strict.validation_errors,
+            usage: strict.usage,
+        }
+    }
 }
 
 /// Strictly parse raw JSON from a decision provider, rejecting malformed JSON,
@@ -51,20 +58,15 @@ pub fn parse_provider_json_strict(raw: &str) -> Result<DecisionResult, Vec<Valid
             "provider JSON exceeds maximum payload size",
         )]);
     }
-    let _: RawDecisionResultGuard = serde_json::from_str(raw).map_err(|e| {
-        vec![ValidationError::new(
-            "invalid_json",
-            "payload",
-            format!("invalid or unknown fields in provider JSON: {e}"),
-        )]
-    })?;
-    serde_json::from_str::<DecisionResult>(raw).map_err(|e| {
-        vec![ValidationError::new(
-            "invalid_schema",
-            "payload",
-            format!("provider JSON failed DecisionResult schema: {e}"),
-        )]
-    })
+    serde_json::from_str::<StrictDecisionResult>(raw)
+        .map(DecisionResult::from)
+        .map_err(|e| {
+            vec![ValidationError::new(
+                "invalid_schema",
+                "payload",
+                format!("provider JSON failed strict DecisionResult schema: {e}"),
+            )]
+        })
 }
 
 pub fn validate_decision_result(
@@ -308,7 +310,13 @@ fn validate_action_value(
 
         if matches!(
             action_id,
-            "read_file" | "write_file" | "edit_file" | "delete_file"
+            "read_file"
+                | "write_file"
+                | "edit_file"
+                | "delete_file"
+                | "list_dir"
+                | "fuzzy_find"
+                | "search_files"
         ) && is_secret_path(&rel)
         {
             return Err(vec![ValidationError::new(
@@ -491,36 +499,81 @@ fn validate_action_arg_types(
     }
 }
 
-/// Simple read-only command allowlist with strict control-operator rejection.
+/// Simple read-only command allowlist with strict control-operator and flag rejection.
 pub fn is_simple_allowlisted_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let forbidden = ['\0', '\n', '\r', ';', '|', '&', '`', '>', '<', '$'];
-    if trimmed.chars().any(|c| forbidden.contains(&c)) {
+    let forbidden = [
+        '\0', '\n', '\r', ';', '|', '&', '`', '>', '<', '$', '%', '(', ')', '"', '\'',
+    ];
+    if trimmed
+        .chars()
+        .any(|c| forbidden.contains(&c) || c.is_control())
+    {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    const ALLOW_PREFIXES: &[&str] = &[
-        "git status",
-        "git diff",
-        "git log",
-        "git show",
-        "git branch",
-        "cargo check",
-        "cargo test",
-        "cargo clippy",
-        "ls",
-        "dir",
-        "pwd",
-        "echo",
-    ];
-    ALLOW_PREFIXES.iter().any(|prefix| {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            rest.is_empty() || rest.starts_with(char::is_whitespace)
-        } else {
-            false
-        }
-    })
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some((&first, rest)) = tokens.split_first() else {
+        return false;
+    };
+    let first_lc = first.to_ascii_lowercase();
+    let has_dangerous_flag = |args: &[&str]| {
+        args.iter().any(|arg| {
+            let a = arg.to_ascii_lowercase();
+            a == "-c"
+                || a == "-o"
+                || a.starts_with("--output")
+                || a == "--ext-diff"
+                || a.starts_with("--exec")
+                || a.starts_with("--manifest-path")
+                || a.starts_with("--target-dir")
+                || a.starts_with("--config")
+        })
+    };
+    let has_external_path = |args: &[&str]| {
+        args.iter().any(|arg| {
+            arg.starts_with('/') || arg.starts_with('\\') || arg.contains("..") || arg.contains(':')
+        })
+    };
+    match first_lc.as_str() {
+        "pwd" => rest.is_empty(),
+        "echo" => true,
+        "ls" | "dir" => !has_external_path(rest),
+        "git" => match rest.split_first() {
+            Some((&sub, args)) => match sub.to_ascii_lowercase().as_str() {
+                "status" | "diff" | "log" | "show" => !has_dangerous_flag(args),
+                "branch" => args.iter().all(|arg| {
+                    matches!(
+                        *arg,
+                        "--show-current"
+                            | "-a"
+                            | "--all"
+                            | "-r"
+                            | "--remotes"
+                            | "-l"
+                            | "--list"
+                            | "-v"
+                            | "-vv"
+                            | "--verbose"
+                            | "--no-color"
+                            | "--color=never"
+                    )
+                }),
+                _ => false,
+            },
+            None => false,
+        },
+        "cargo" => match rest.split_first() {
+            Some((&sub, args)) => {
+                matches!(
+                    sub.to_ascii_lowercase().as_str(),
+                    "check" | "test" | "clippy"
+                ) && !has_dangerous_flag(args)
+            }
+            None => false,
+        },
+        _ => false,
+    }
 }

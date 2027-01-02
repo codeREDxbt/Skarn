@@ -15,11 +15,15 @@ pub(super) enum Json {
     Object(Vec<(String, Json)>),
 }
 
+/// Maximum nesting depth permitted by [`Json::parse`].
+const MAX_JSON_DEPTH: usize = 32;
+
 impl Json {
     pub(super) fn parse(src: &str) -> Result<Json, String> {
         let mut parser = JsonParser {
             src: src.as_bytes(),
             at: 0,
+            depth: 0,
         };
         let value = parser.value()?;
         parser.skip_ws();
@@ -38,7 +42,12 @@ impl Json {
 
     pub(super) fn as_u64(&self) -> Option<u64> {
         match self {
-            Json::Number(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+            // `u64::MAX as f64` rounds up to `2^64`, so strict `<` prevents saturating casts.
+            Json::Number(n)
+                if n.is_finite() && *n >= 0.0 && *n < (u64::MAX as f64) && n.fract() == 0.0 =>
+            {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -73,6 +82,7 @@ pub(super) fn lookup<'a>(fields: &'a [(String, Json)], key: &str) -> Option<&'a 
 struct JsonParser<'a> {
     src: &'a [u8],
     at: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -126,11 +136,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn array(&mut self) -> Result<Json, String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting exceeds {MAX_JSON_DEPTH}"));
+        }
         self.expect(b'[')?;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.at += 1;
+            self.depth -= 1;
             return Ok(Json::Array(items));
         }
         loop {
@@ -140,6 +155,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.at += 1,
                 Some(b']') => {
                     self.at += 1;
+                    self.depth -= 1;
                     return Ok(Json::Array(items));
                 }
                 _ => return Err(format!("expected `,` or `]` at byte {}", self.at)),
@@ -148,11 +164,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn object(&mut self) -> Result<Json, String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting exceeds {MAX_JSON_DEPTH}"));
+        }
         self.expect(b'{')?;
         let mut fields = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.at += 1;
+            self.depth -= 1;
             return Ok(Json::Object(fields));
         }
         loop {
@@ -168,6 +189,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.at += 1,
                 Some(b'}') => {
                     self.at += 1;
+                    self.depth -= 1;
                     return Ok(Json::Object(fields));
                 }
                 _ => return Err(format!("expected `,` or `}}` at byte {}", self.at)),
@@ -208,7 +230,8 @@ impl<'a> JsonParser<'a> {
                         b'u' => {
                             let first = self.hex4()?;
                             let code = if (0xD800..=0xDBFF).contains(&first) {
-                                // High surrogate: must pair with \uDC00-\uDFFF.
+                                // High surrogate: only consume a following \uXXXX if it is a low surrogate.
+                                let saved = self.at;
                                 if self.src.get(self.at) == Some(&b'\\')
                                     && self.src.get(self.at + 1) == Some(&b'u')
                                 {
@@ -217,7 +240,8 @@ impl<'a> JsonParser<'a> {
                                     if (0xDC00..=0xDFFF).contains(&second) {
                                         0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
                                     } else {
-                                        u32::MAX // invalid → replacement char below
+                                        self.at = saved;
+                                        u32::MAX // unpaired high surrogate -> U+FFFD
                                     }
                                 } else {
                                     u32::MAX

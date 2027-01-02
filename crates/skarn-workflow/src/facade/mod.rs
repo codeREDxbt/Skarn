@@ -159,6 +159,16 @@ impl Facade {
         self.inner.borrow_mut().agents.intern(name, persona)
     }
 
+    fn registered_agent(&self, name: &str) -> Option<AgentRef> {
+        self.inner
+            .borrow()
+            .agents
+            .agents()
+            .iter()
+            .find(|agent| agent.name == name)
+            .cloned()
+    }
+
     fn set_spent(&self, spent_usd: f64) {
         let mut state = self.inner.borrow_mut();
         if state.durable.is_none() {

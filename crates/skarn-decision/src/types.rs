@@ -179,9 +179,11 @@ impl ValidationError {
         field: impl Into<String>,
         message: impl AsRef<str>,
     ) -> Self {
+        let code = code.into();
+        let field = field.into();
         Self {
-            code: code.into(),
-            field: field.into(),
+            code: scrub_secrets(&code),
+            field: scrub_secrets(&field),
             message: scrub_secrets(message.as_ref()),
         }
     }

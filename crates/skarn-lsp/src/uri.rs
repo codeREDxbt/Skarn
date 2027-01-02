@@ -43,18 +43,26 @@ pub fn path_to_uri(path: &Path) -> String {
 /// `file://` URI string → filesystem path. `None` for non-file URIs or
 /// paths that are not absolute (we never resolve relative LSP URIs).
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
+    let rest = if uri.len() >= 7 && uri.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+        &uri[7..]
+    } else {
+        return None;
+    };
     let (path_part, _fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let (path_part, _query) = path_part.split_once('?').unwrap_or((path_part, ""));
-    let decoded = percent_decode(path_part);
+    let decoded = percent_decode(path_part)?;
     let decoded = strip_verbatim(&decoded);
     // `file:///C:/x` → "C:/x" (Windows drive); `file:///home/x` → "/home/x".
-    // On Windows a leading "/C:/" is the same drive-letter form.
-    let path = if let Some(drive) = decoded
-        .strip_prefix('/')
-        .filter(|s| s.as_bytes().get(1) == Some(&b':'))
-    {
-        drive.to_owned()
+    // Only treat `/X:/` as a Windows drive path on Windows with an ASCII letter.
+    let path = if cfg!(windows) {
+        if let Some(drive) = decoded.strip_prefix('/').filter(|s| {
+            let b = s.as_bytes();
+            b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+        }) {
+            drive.to_owned()
+        } else {
+            decoded.into_owned()
+        }
     } else {
         decoded.into_owned()
     };
@@ -63,19 +71,37 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// Strip Windows' verbatim prefix from slash-separated path text:
-/// `//?/C:/x` → `C:/x`, `//?/UNC/server/share` → `//server/share`. The
-/// prefix comes from `std::fs::canonicalize`, but language servers speak the
-/// plain drive/UNC form, so both directions drop it before encoding or
-/// decoding. Non-Windows builds (and plain paths) pass through unchanged.
+/// `//?/C:/x` → `C:/x`, `//?/UNC/server/share` → `//server/share`
+/// (case-insensitive `UNC`, plus backslash form `\\?\`). Plain paths pass
+/// through unchanged.
 fn strip_verbatim(slashed: &str) -> Cow<'_, str> {
-    #[cfg(windows)]
+    if let Some(rest) = slashed
+        .strip_prefix("//?/")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'/'
+        })
+        .map(|r| &r[4..])
     {
-        if let Some(rest) = slashed.strip_prefix("//?/UNC/") {
-            return Cow::Owned(format!("//{rest}"));
-        }
-        if let Some(rest) = slashed.strip_prefix("//?/") {
-            return Cow::Owned(rest.to_owned());
-        }
+        return Cow::Owned(format!("//{rest}"));
+    }
+    if let Some(rest) = slashed
+        .strip_prefix(r"\\?\")
+        .filter(|r| {
+            r.len() >= 4
+                && r.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && r.as_bytes()[3] == b'\\'
+        })
+        .map(|r| &r[4..])
+    {
+        return Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = slashed
+        .strip_prefix("//?/")
+        .or_else(|| slashed.strip_prefix(r"\\?\"))
+    {
+        return Cow::Borrowed(rest);
     }
     Cow::Borrowed(slashed)
 }
@@ -101,7 +127,7 @@ fn is_uri_safe(byte: u8) -> bool {
         )
 }
 
-fn percent_decode(text: &str) -> String {
+fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -121,7 +147,10 @@ fn percent_decode(text: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    if out.contains(&0) {
+        return None;
+    }
+    String::from_utf8(out).ok()
 }
 
 /// URIs always use `/`; on Windows convert back to the platform separator.

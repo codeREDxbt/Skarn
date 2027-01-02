@@ -27,10 +27,11 @@ pub(super) struct RestartState {
 
 impl Manager {
     pub(super) async fn restart(&mut self, language: LanguageId) {
-        // A manual restart is an explicit user action: clear the crash streak
-        // and supersede any pending backoff timer.
+        // A manual restart is an explicit user action: clear the crash streak,
+        // retry the missing-server lookup, and supersede any pending backoff timer.
         self.restarts.remove(&language);
-        if let Some(client) = self.sessions.remove(&language) {
+        self.missing_notified.remove(&language);
+        if let Some((_, client)) = self.sessions.remove(&language) {
             client.shutdown();
         }
         self.ensure_session(language).await;
@@ -141,7 +142,7 @@ impl Manager {
                 doc.version = 0;
                 doc.sent_text = text.clone();
             }
-            if let Some(client) = self.sessions.get(&language) {
+            if let Some(client) = self.session_client(language) {
                 let _ = client
                     .did_open(&path_to_uri(&path), language.as_str(), &text, 0)
                     .await;
@@ -189,17 +190,20 @@ impl Manager {
                 return;
             }
         };
-        // The actor reports on the shared bus, tagged with its language.
+        // The actor reports on the shared bus, tagged with its language and session id.
+        let session_id = self.alloc_session_id();
         let (relay_tx, mut relay_rx) = unbounded_channel::<ClientEvent>();
         let bus_tx = self.client_tx.clone();
         tokio::spawn(async move {
             while let Some(event) = relay_rx.recv().await {
-                let _ = bus_tx.send((language, event));
+                if bus_tx.send((language, session_id, event)).is_err() {
+                    break;
+                }
             }
         });
         let root = self.config.root.as_deref();
         let client = LspClient::spawn_io(spec.name, launched, root, relay_tx);
-        self.sessions.insert(language, client);
+        self.sessions.insert(language, (session_id, client));
     }
 }
 

@@ -42,29 +42,15 @@ struct TrackedAttempt {
     replayed: bool,
 }
 
+use std::io::Read;
+
 pub(super) fn load_records_at(
     path: &Path,
     run_id: &str,
 ) -> Result<Vec<ToolEffectRecord>, WorkflowError> {
     check_file(path).map_err(ledger_error)?;
-    let size = match fs::metadata(path) {
-        Ok(metadata) => metadata.len(),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(ledger_error(format!(
-                "cannot inspect {}: {source}",
-                path.display()
-            )))
-        }
-    };
-    if size > MAX_LEDGER_BYTES {
-        return Err(ledger_error(format!(
-            "{} is {size} bytes, over the {MAX_LEDGER_BYTES}-byte cap",
-            path.display()
-        )));
-    }
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => {
             return Err(ledger_error(format!(
@@ -73,6 +59,16 @@ pub(super) fn load_records_at(
             )))
         }
     };
+    let mut bytes = Vec::new();
+    file.take(MAX_LEDGER_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| ledger_error(format!("cannot read {}: {source}", path.display())))?;
+    if bytes.len() as u64 > MAX_LEDGER_BYTES {
+        return Err(ledger_error(format!(
+            "{} exceeds the {MAX_LEDGER_BYTES}-byte cap",
+            path.display()
+        )));
+    }
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         ledger_error(format!(
             "{} is not UTF-8; the ledger is corrupt",
@@ -134,13 +130,11 @@ pub(super) fn load_records_at(
                         path.display()
                     )));
                 }
-                if record.attempt != 1
-                    && !effects
-                        .get(record.effect_id.as_str())
-                        .is_some_and(|previous| {
-                            previous.attempt.checked_add(1) == Some(record.attempt)
-                        })
-                {
+                let expected_attempt = match effects.get(record.effect_id.as_str()) {
+                    Some(previous) => previous.attempt.checked_add(1),
+                    None => Some(1),
+                };
+                if expected_attempt != Some(record.attempt) {
                     return Err(ledger_error(format!(
                         "{} starts attempt {} out of order at line {line_number}",
                         path.display(),

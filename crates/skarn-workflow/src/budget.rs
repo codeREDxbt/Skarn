@@ -157,7 +157,9 @@ impl Budget {
     /// spend is never allowed.
     #[must_use]
     pub fn allows(&self, spent_usd: f64) -> bool {
-        spent_usd <= self.max_cost_usd + CAP_TOLERANCE_USD
+        spent_usd.is_finite()
+            && spent_usd >= 0.0
+            && spent_usd <= self.max_cost_usd + CAP_TOLERANCE_USD
     }
 
     /// The between-steps gate over the spend this budget has charged.
@@ -191,15 +193,22 @@ impl Budget {
         if !cost_usd.is_finite() || cost_usd < 0.0 {
             return Err(BudgetError::InvalidCharge { cost_usd });
         }
+        let next = self.spent_usd + cost_usd;
+        if !next.is_finite() {
+            return Err(BudgetError::InvalidCharge { cost_usd });
+        }
         self.tokens = self.tokens.saturating_add(tokens);
-        self.spent_usd += cost_usd;
+        self.spent_usd = next;
         self.check()
     }
 
-    /// How much room is left, given `spent_usd` (never negative).
+    /// How much room is left, given `spent_usd` (never negative or above cap).
     #[must_use]
     pub fn remaining(&self, spent_usd: f64) -> f64 {
-        (self.max_cost_usd - spent_usd).max(0.0)
+        if !spent_usd.is_finite() {
+            return 0.0;
+        }
+        (self.max_cost_usd - spent_usd).clamp(0.0, self.max_cost_usd)
     }
 
     /// How much room is left against this budget's own spend.
@@ -386,5 +395,15 @@ mod tests {
             budget.charge(1, 0.1).expect("under cap");
         }
         assert!(budget.check().is_ok());
+    }
+
+    #[test]
+    fn allows_and_remaining_reject_negative_and_non_finite_spend() {
+        let budget = Budget::new(1.0);
+        assert!(!budget.allows(-0.01));
+        assert!(!budget.allows(f64::NAN));
+        assert!(!budget.allows(f64::INFINITY));
+        assert_eq!(budget.remaining(-5.0), 1.0);
+        assert_eq!(budget.remaining(f64::NAN), 0.0);
     }
 }

@@ -149,7 +149,7 @@ impl GitRepo {
     pub fn stage(&self, path: &Path) -> Result<(), GitError> {
         let rel = checked_relative(&self.workdir, path)?;
         let mut index = self.repo.index()?;
-        if self.workdir.join(&rel).exists() {
+        if std::fs::symlink_metadata(self.workdir.join(&rel)).is_ok() {
             index.add_path(&rel)?;
         } else {
             index.remove_path(&rel)?;
@@ -203,9 +203,10 @@ impl GitRepo {
             if parent_commits.iter().any(|commit| commit.id() == *oid) {
                 continue;
             }
-            if let Ok(commit) = self.repo.find_commit(*oid) {
-                parent_commits.push(commit);
-            }
+            let commit = self.repo.find_commit(*oid).map_err(|err| {
+                GitError::Other(format!("cannot read MERGE_HEAD commit {oid}: {err}"))
+            })?;
+            parent_commits.push(commit);
         }
 
         let nothing_staged = match parent_commits.first() {
@@ -253,6 +254,7 @@ impl GitRepo {
         let index = self.repo.index()?;
         let mut options = git2::DiffOptions::new();
         options
+            .disable_pathspec_match(true)
             .pathspec(rel.to_string_lossy().into_owned())?
             .include_untracked(true)
             .recurse_untracked_dirs(true)
@@ -299,6 +301,7 @@ impl GitRepo {
         };
         let mut options = git2::DiffOptions::new();
         options
+            .disable_pathspec_match(true)
             .pathspec(rel.to_string_lossy().into_owned())?
             .max_size(MAX_DIFF_BYTES as i64);
         let diff =
@@ -392,6 +395,27 @@ fn collect_file_diff(diff: &git2::Diff<'_>, path: PathBuf) -> Result<FileDiff, G
     Ok(out)
 }
 
+/// The checked-out branch name (or unborn symbolic branch name under
+/// `refs/heads/`). Returns `None` on detached HEAD instead of a formatted
+/// `(short_id)` label.
+pub(crate) fn checked_out_branch(repo: &git2::Repository) -> Option<String> {
+    match repo.head() {
+        Ok(head) => head
+            .is_branch()
+            .then(|| head.shorthand().ok().map(str::to_owned))
+            .flatten(),
+        Err(_) => {
+            let head_ref = repo.find_reference("HEAD").ok()?;
+            head_ref
+                .symbolic_target()
+                .ok()
+                .flatten()?
+                .strip_prefix("refs/heads/")
+                .map(str::to_owned)
+        }
+    }
+}
+
 /// The checked-out branch, the short id for a detached HEAD, or the
 /// unborn branch name read from HEAD's symbolic target.
 pub(crate) fn branch_name(repo: &git2::Repository) -> Option<String> {
@@ -403,15 +427,7 @@ pub(crate) fn branch_name(repo: &git2::Repository) -> Option<String> {
                 head.target().map(|oid| format!("({})", short_id(oid)))
             }
         }
-        Err(_) => {
-            let head_ref = repo.find_reference("HEAD").ok()?;
-            head_ref
-                .symbolic_target()
-                .ok()
-                .flatten()?
-                .strip_prefix("refs/heads/")
-                .map(str::to_owned)
-        }
+        Err(_) => checked_out_branch(repo),
     }
 }
 

@@ -127,13 +127,18 @@ impl Buffer {
         )
     }
 
-    /// Length of `line` in characters, excluding the line terminator.
-    /// `line` is clamped into range; out-of-range returns 0.
+    /// Length of `line` in characters, excluding trailing `\r`/`\n` terminators.
+    /// Returns `0` if `line` is out of range.
     pub fn line_len(&self, line: usize) -> usize {
-        match self.line(line) {
-            Some(s) => s.chars().count(),
-            None => 0,
+        if line >= self.line_count() {
+            return 0;
         }
+        let slice = self.rope.line(line);
+        let mut len = slice.len_chars();
+        while len > 0 && matches!(slice.char(len - 1), '\n' | '\r') {
+            len -= 1;
+        }
+        len
     }
 
     /// Insert `text` at `pos` (clamped into the buffer).
